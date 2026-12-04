@@ -53,7 +53,7 @@ npm run dev
 - **Supabase**: apply `supabase/migrations/`, deploy `supabase/functions/api/index.ts` as the Edge Function `api` with JWT verification off (it authenticates every request itself), and set two Edge Function secrets:
   - `D3_MASTER_KEY`: 32+ random characters. Encrypts everything in the database. If it is lost, all operatives must re-enlist.
   - `D3_FOUNDER_INVITE`: 20 to 128 random characters. The one-time invitation for the first operative, who becomes station chief. Delete the secret once the chief has enlisted.
-- **Vercel**: deploy the contents of `dist/` as a static site. `vercel.json` sets the security headers and proxies `/api/*` to the Edge Function.
+- **Vercel**: the project is linked to this repository and builds on every push to `main` (`npm ci`, `npm run build`, output `dist/`; all set in `vercel.json`, which also sets the security headers and proxies `/api/*` to the Edge Function). Lifecycle scripts stay disabled during the install.
 
 ## Plugging in an SMS provider later
 

@@ -34,7 +34,6 @@ const css = outputs.find((f) => f.endsWith('.css'));
 const html = (await readFile(at('web/index.html'), 'utf8')).replace('%APP_JS%', js).replace('%APP_CSS%', css);
 await writeFile(at('dist/index.html'), html);
 await cp(at('public'), at('dist'), { recursive: true });
-await cp(at('vercel.json'), at('dist/vercel.json'));
 
 // 2. Agent SDK / CLI (served at /agent/d3dr0p.mjs)
 await build({
