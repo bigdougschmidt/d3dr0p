@@ -1,0 +1,28 @@
+{
+  "name": "d3dr0p",
+  "version": "1.0.0",
+  "description": "Disposable encrypted dead drops over text. Novelty use only.",
+  "scripts": {
+    "build": "node scripts/build.js",
+    "dev": "node scripts/build.js && node server/dev-server.js",
+    "test": "node --test test/api.test.js",
+    "test:e2e": "node scripts/build.js && node test/e2e.mjs"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@noble/ciphers": "2.4.0",
+    "@noble/curves": "2.4.0",
+    "@noble/hashes": "2.4.0",
+    "preact": "11.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22"
+  }
+}

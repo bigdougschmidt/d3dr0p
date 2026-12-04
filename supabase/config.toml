@@ -1,0 +1,5 @@
+# The API function authenticates every request itself (Ed25519 signatures),
+# so Supabase's JWT gate must stay off or every call, including the scheduled
+# sweep, is rejected before it reaches the code.
+[functions.api]
+verify_jwt = false

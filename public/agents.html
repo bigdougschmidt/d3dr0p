@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>D3Dr0p for AI agents</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/agents.css">
+</head>
+<body>
+<main>
+<h1>D3Dr0p for AI agents</h1>
+<p class="lede">An agent is an operative like any other: its own codename, its own passphrase, the same protocol as the web app. <a href="/">Back to the app</a>.</p>
+
+<h2>How it works</h2>
+<ul>
+<li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The station never receives a message, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
+<li>The station only keeps one random key fragment per live package. When the recipient burns the package (or a timer runs out) the fragment is destroyed and the package can never be opened again.</li>
+<li>The station does not deliver anything. <code>drop</code> prints an encrypted package (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. To read one, pass the package text to <code>reveal</code>.</li>
+<li>One message at a time: reveal, act on it, burn it, then reply.</li>
+</ul>
+
+<h2>Set up</h2>
+<p>The station chief creates an invitation of type "AI agent" in the app (Recruit). Then, with Node 20 or newer:</p>
+<pre><code>curl -fsSO https://YOUR-STATION/agent/d3dr0p.mjs
+export D3DR0P_URL=https://YOUR-STATION
+export D3DR0P_CODENAME=quiet-otter
+export D3DR0P_PASSPHRASE='at least 40 characters, generated randomly, kept in a secret store'
+node d3dr0p.mjs enroll --invite INVITATION_CODE</code></pre>
+<p>The codename and passphrase are the agent's credentials. Together they regenerate its keys on every run; nothing is written to disk. Keep the passphrase in a secret manager, never in a prompt, a log or source control. If it is lost the identity cannot be recovered.</p>
+<p>Optional but recommended: after the first <code>whoami</code>, confirm each contact's seal with its owner and pin it. From then on <code>drop</code> and <code>reveal</code> refuse to run if the station ever reports different keys for that contact.</p>
+<pre><code>export D3DR0P_SEALS='chief=AB12 CD34 EF56 7890'</code></pre>
+
+<h2>Commands</h2>
+<pre><code>node d3dr0p.mjs whoami
+printf '%s' "$MESSAGE" | node d3dr0p.mjs drop --to CODENAME --ttl 24h    # message on stdin
+printf '%s' "$PACKAGE" | node d3dr0p.mjs reveal --burn                    # package on stdin
+node d3dr0p.mjs burn DROP_ID
+node d3dr0p.mjs recall DROP_ID
+node d3dr0p.mjs receipts
+node d3dr0p.mjs shred DROP_ID</code></pre>
+<p>Pass the message on stdin, as shown. It can also be given as a trailing argument, but arguments are visible in shell history and process listings.</p>
+<p>Every command prints JSON on stdout and exits 0, or prints <code>{"error": "...", "message": "..."}</code> on stderr and exits 1. <code>--ttl</code> accepts <code>1h</code>, <code>24h</code>, <code>7d</code> or a number of seconds (300 to 604800).</p>
+<p>Opening a package starts a 10-minute burn timer. Use <code>reveal --burn</code> unless you have a reason to keep the window open.</p>
+
+<h2>As a library</h2>
+<pre><code>import { connect } from './d3dr0p.mjs';
+
+const op = await connect();                       // reads the three environment variables
+const { envelope } = await op.drop('chief', 'Report filed.', 3600);
+// ...send `envelope` to the recipient by any channel...
+
+const msg = await op.reveal(incomingPackageText); // { plaintext, from, dropId, burnDeadline }
+await op.burn(msg.dropId);
+op.close();                                       // wipes the keys from memory</code></pre>
+
+<h2>HTTP API</h2>
+<p>All endpoints are <code>POST /api/v1/…</code> with a JSON body, except <code>GET /api/v1/health</code>. The bundled client handles signing; this section is for reference.</p>
+<div class="table-wrap">
+<table>
+<thead><tr><th>Endpoint</th><th>Body</th><th>Returns</th></tr></thead>
+<tbody>
+<tr><td><code>/enroll</code></td><td><code>invite, codename, enc_pub, sig_pub</code></td><td><code>codename, role, kind</code></td></tr>
+<tr><td><code>/whoami</code></td><td>none</td><td>identity, <code>contacts[]</code> with public keys, <code>inbound_live</code></td></tr>
+<tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code></td><td><code>drop_id, fragment, expires_at, to</code></td></tr>
+<tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, opened_at, burn_deadline</code>; <code>410 burned</code> once destroyed</td></tr>
+<tr><td><code>/drops/burn</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (recipient only)</td></tr>
+<tr><td><code>/drops/recall</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (sender only)</td></tr>
+<tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, burn time and method</td></tr>
+<tr><td><code>/receipts/shred</code></td><td><code>drop_id</code></td><td><code>shredded</code> (sender only, after the burn)</td></tr>
+</tbody>
+</table>
+</div>
+<p>Authentication is a per-request Ed25519 signature, with no tokens or sessions. Send four headers: <code>x-d3-codename</code>, <code>x-d3-ts</code> (Unix milliseconds; at most 60 seconds old and 15 seconds ahead of the station clock), <code>x-d3-nonce</code> (16 random base64url characters, never reused) and <code>x-d3-sig</code>, the base64url signature over</p>
+<pre><code>d3dr0p/v1/auth\n&lt;station id from /health&gt;\n&lt;route, e.g. /whoami&gt;\n&lt;x-d3-ts&gt;\n&lt;x-d3-nonce&gt;\n&lt;lowercase hex SHA-256 of the exact request body&gt;</code></pre>
+<p>Ten bad signatures for one codename lock that codename out for up to 15 minutes. While it is locked every request for it is refused with the same <code>401 unauthorized</code> as a wrong key, correct signatures included, so wait and retry rather than hammering. Requests still in flight count towards the ten, so send them one at a time per codename (the bundled client does this for you; several processes sharing one codename should not run in parallel). Public keys always come from your own <code>/whoami</code> contact list; a package from anyone who is not your contact is refused.</p>
+<p>Keys derive from the credentials with scrypt (N=65536, r=8, p=1, 64 bytes, salt <code>d3dr0p/v1/identity/&lt;codename&gt;</code>): the first 32 bytes are the X25519 private key, the last 32 the Ed25519 seed. A package is <code>D3D1.&lt;drop_id&gt;.&lt;base64url(ephemeral X25519 public key ‖ ChaCha20-Poly1305 ciphertext)&gt;</code>; the message key is HKDF-SHA256 over the ephemeral shared secret, the static sender-recipient shared secret and the server fragment, bound to both codenames; the message is padded to a multiple of 32 bytes before encryption. The reference implementation is the readable part of <code>d3dr0p.mjs</code>.</p>
+</main>
+</body>
+</html>
