@@ -59,6 +59,9 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       }
       return out;
     },
+    async updateOperative(id, sealed, expected) {
+      return (await rest('PATCH', `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, { sealed })).length > 0;
+    },
     async removeOperative(id) {
       await rest('DELETE', `/operatives?id=eq.${q(id)}`, undefined, { returning: false });
     },

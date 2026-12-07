@@ -59,7 +59,7 @@ export function Wire({ text, from = 'CONTROL' }) {
 
 export function Field({
   label, hint, value, onInput, masked = false, multiline = false, rows = 4, maxLength, prose = false,
-  placeholder, action, onEnter, inputRef, mono = false,
+  placeholder, action, onEnter, inputRef, mono = false, numeric = false,
 }) {
   const name = useMemo(randomName, []);
   const [reveal, setReveal] = useState(false);
@@ -70,6 +70,7 @@ export function Field({
     // Message text keeps the phone's on-device autocorrect, but never browser
     // spellcheck (some desktop browsers send spellchecked text to a server).
     ...(prose ? { autocorrect: 'on', autocapitalize: 'sentences' } : {}),
+    ...(numeric ? { inputmode: 'numeric' } : {}),
     id: name,
     name,
     class: cls,

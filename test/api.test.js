@@ -6,7 +6,10 @@ import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
 import { createVault } from '../server/vault.js';
 import { createClient, ApiError } from '../core/client.js';
-import { deriveIdentity, randomToken, parseEnvelope, openDrop, signRequest, b64u, publicIdentity } from '../core/crypto.js';
+import {
+  deriveIdentity, deriveIdentityFromPasskey, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop,
+  signRequest, b64u, publicIdentity,
+} from '../core/crypto.js';
 
 const remote = process.env.D3_TEST_URL;
 let clock = Date.now();
@@ -414,6 +417,113 @@ test('ledger cap bounds how many rows one operative can create', { skip: remote 
   }, (e) => e.status === 429);
   assert.ok(made <= 60, `stopped after ${made}`);
   for (const r of (await client.receipts(asset)).sent) await client.shredReceipt(asset, r.drop_id);
+});
+
+test('passkey identity: PIN rules, and keys that need both the passkey secret and the PIN', async () => {
+  for (const weak of ['123456', '654321', '000000', '121212', '123123', '12345', '12ab56']) assert.ok(pinProblem(weak), weak);
+  assert.equal(pinProblem('482913'), null);
+  const secret = randomBytes(32);
+  const a = await deriveIdentityFromPasskey('Night-Owl', secret, '482913');
+  const again = await deriveIdentityFromPasskey('night-owl', secret, '48 29 13');
+  assert.deepEqual(a.sigPub, again.sigPub, 'same passkey and PIN give the same keys');
+  assert.notDeepEqual(a.sigPub, (await deriveIdentityFromPasskey('night-owl', secret, '482914')).sigPub, 'another PIN gives other keys');
+  assert.notDeepEqual(a.sigPub, (await deriveIdentityFromPasskey('night-owl', randomBytes(32), '482913')).sigPub, 'another passkey gives other keys');
+  await assert.rejects(deriveIdentityFromPasskey('night-owl', secret.slice(0, 16), '482913'));
+  await assert.rejects(deriveIdentityFromPasskey('night-owl', secret, '111111'));
+});
+
+test('key rotation: old key signs, new key proves itself, packages in flight are destroyed', { skip: remote && 'local only' }, async () => {
+  const toAsset = await client.makeDrop(chief, { to: names.asset, plaintext: 'sealed for the old keys' });
+  const fromAsset = await client.makeDrop(asset, { to: names.chief, plaintext: 'also for the old keys' });
+  const staleContacts = (await client.whoami(chief)).contacts;
+  const oldSeal = staleContacts.find((c) => c.codename === names.asset).fingerprint;
+  const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '482913');
+  const ts = String(clock);
+  const body = (o) => JSON.stringify({ ...publicIdentity(next), ts, proof: signRotation(next, { station, ts }), ...o });
+  // only the owner can rotate, and only to a key they hold
+  const impostor = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '482913');
+  assert.equal((await raw(asset, '/identity/rotate', body({ proof: signRotation(impostor, { station, ts }) }))).status, 400, 'proof by another key');
+  assert.equal((await raw(asset, '/identity/rotate', body({ proof: signRotation(next, { station: 'other-station-id', ts }) }))).status, 400, 'proof for another station');
+  assert.equal((await raw(asset, '/identity/rotate', body({ ts: String(clock - 5 * 60e3) }))).status, 400, 'stale proof');
+  assert.equal((await raw(asset, '/identity/rotate', body({ enc_pub: b64u(new Uint8Array(32)) }))).status, 400, 'degenerate key');
+  assert.equal((await raw(asset, '/identity/rotate', JSON.stringify({ ...publicIdentity(asset), ts, proof: signRotation(asset, { station, ts }) }))).status, 400, 'same keys');
+  assert.equal((await raw(chief, '/identity/rotate', body())).status, 400, 'proof is bound to the codename');
+  assert.equal((await raw(next, '/identity/rotate', body())).status, 401, 'the new key cannot authorise its own rotation');
+  assert.equal((await client.whoami(asset)).codename, names.asset, 'nothing changed so far');
+  // the real thing
+  const res = await client.rotateKeys(asset, next);
+  assert.deepEqual(res, { codename: names.asset, rotated: true, destroyed: 2 });
+  await rejects(client.whoami(asset), 401, 'unauthorized');
+  await rejects(client.rotateKeys(asset, next), 401, 'unauthorized');
+  const me = await client.whoami(next);
+  assert.equal(me.codename, names.asset);
+  assert.equal(me.contacts[0].codename, names.chief, 'contacts survive');
+  // both packages are ash, and say why
+  assert.equal(storedDrop(toAsset.dropId).fragment, null);
+  await rejects(client.revealDrop(next, toAsset.envelope), 410, 'burned');
+  const receipts = (await client.receipts(chief)).sent.find((d) => d.drop_id === toAsset.dropId);
+  assert.equal(receipts.burn_method, 'keys_changed');
+  assert.equal(storedDrop(fromAsset.dropId).burn_method, 'keys_changed');
+  // a sender still holding the old key is stopped before making an unreadable package
+  const before = backend._tables.drops.size;
+  await rejects(client.makeDrop(chief, { to: names.asset, plaintext: 'to a stale key', contacts: staleContacts }), 409, 'stale_contact');
+  assert.equal(backend._tables.drops.size, before);
+  const fresh = (await client.whoami(chief)).contacts;
+  assert.notEqual(fresh.find((c) => c.codename === names.asset).fingerprint, oldSeal, 'the seal changes with the keys');
+  const d = await client.makeDrop(chief, { to: names.asset, plaintext: 'for the new keys', contacts: fresh });
+  assert.equal((await client.revealDrop(next, d.envelope)).plaintext, 'for the new keys');
+  await client.burnDrop(next, d.dropId);
+  for (const r of (await client.receipts(chief)).sent) await client.shredReceipt(chief, r.drop_id);
+  for (const r of (await client.receipts(next)).sent) await client.shredReceipt(next, r.drop_id);
+  asset = next;
+});
+
+test('key rotation races: one of two rivals wins; a drop slipped in under the old key does not survive', { skip: remote && 'local only' }, async () => {
+  const second = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  // two key changes at once: exactly one takes, and the loser's keys open nothing
+  const b = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '730164');
+  const c = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '915273');
+  const [c1, c2] = [second(), second()];
+  await c1.health(); await c2.health();
+  const settled = await Promise.allSettled([c1.rotateKeys(asset, b), c2.rotateKeys(asset, c)]);
+  assert.deepEqual(settled.map((r) => r.status).sort(), ['fulfilled', 'rejected']);
+  const lost = settled.find((r) => r.status === 'rejected').reason;
+  assert.equal(lost.status, 409);
+  assert.equal(lost.code, 'conflict');
+  const winner = settled[0].status === 'fulfilled' ? b : c;
+  const loser = winner === b ? c : b;
+  assert.equal((await client.whoami(winner)).codename, names.asset);
+  await rejects(client.whoami(loser), 401, 'unauthorized');
+  const old = asset; // someone still holds the keys that have just been replaced...
+  asset = winner;
+
+  // ...and has a drop on its way in while the owner changes keys again. The
+  // request passed its signature check before the change; its row lands after.
+  tick(16 * 60e3); // the failed sign-in above has aged out
+  const contacts = (await client.whoami(asset)).contacts;
+  const realInsert = backend.insertDrop;
+  let release; let arrived;
+  const gate = new Promise((r) => { release = r; });
+  const atInsert = new Promise((r) => { arrived = r; });
+  backend.insertDrop = async (row) => { arrived(); await gate; return realInsert.call(backend, row); };
+  const slipped = second().makeDrop(asset, { to: names.chief, plaintext: 'wire the money', contacts });
+  await atInsert;
+  backend.insertDrop = realInsert;
+  const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '264801');
+  const before = backend._tables.drops.size;
+  assert.equal((await second().rotateKeys(asset, next)).destroyed, 0);
+  release();
+  await rejects(slipped, 401, 'unauthorized');
+  assert.equal(backend._tables.drops.size, before, 'the late drop was removed again');
+  void old;
+  asset = next;
+
+  // the same on the other side: the recipient changes keys while a drop for them is being filed
+  const chiefContacts = (await client.whoami(chief)).contacts;
+  backend.insertDrop = async (row) => { backend.insertDrop = realInsert; await client.rotateKeys(asset, winner); asset = winner; return realInsert.call(backend, row); };
+  await rejects(second().makeDrop(chief, { to: names.asset, plaintext: 'sealed for keys that just went', contacts: chiefContacts }), 409, 'stale_contact');
+  assert.equal(backend._tables.drops.size, before);
+  tick(16 * 60e3);
 });
 
 test('the chief can retire an operative; everything about them is removed', { skip: remote && 'local only' }, async () => {

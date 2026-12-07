@@ -3285,6 +3285,7 @@ function randomId(len = 10) {
 function randomToken(bytes = 32) {
   return b64u(randomBytes(bytes));
 }
+var PASSKEY_PRF_INPUT = sha256(utf8(`${PROTOCOL}/passkey-prf`));
 function fragmentFingerprint(fragmentB64) {
   return sha256hex(unb64u(fragmentB64)).slice(0, 16).toUpperCase();
 }
@@ -3320,6 +3321,21 @@ ${sha256hex(body)}`);
 function verifyRequest(sigPubB64, fields, sigB64) {
   try {
     return ed25519.verify(unb64u(sigB64), authMessage(fields), unb64u(sigPubB64), { zip215: false });
+  } catch {
+    return false;
+  }
+}
+function rotationMessage({ station, codename, enc_pub, sig_pub, ts }) {
+  return utf8(`${PROTOCOL}/rotate
+${station}
+${codename}
+${enc_pub}
+${sig_pub}
+${ts}`);
+}
+function verifyRotation(fields, proofB64) {
+  try {
+    return ed25519.verify(unb64u(proofB64), rotationMessage(fields), unb64u(fields.sig_pub), { zip215: false });
   } catch {
     return false;
   }
@@ -3759,12 +3775,52 @@ function createHandler({
       await backend.removeOperative(target.id);
       return json(200, { retired: target.codename });
     },
+    // Replace this operative's keys (moving to a passkey, changing a PIN).
+    // Signed with the current key like any request, and carrying a proof made
+    // with the new one. Every package still in flight to or from this
+    // operative was sealed for the old keys, so all of them are destroyed.
+    async "/identity/rotate"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { enc_pub, sig_pub, proof } = body;
+      const ts = String(body.ts ?? "");
+      if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, "bad_request", "Malformed public keys.");
+      if (enc_pub === me.enc_pub || sig_pub === me.sig_pub) throw new HttpError(400, "bad_request", "The new keys must differ from the current ones.");
+      const age = now() - Number(ts);
+      const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
+      if (!fresh || typeof proof !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(proof) || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, ts }, proof)) {
+        throw new HttpError(400, "bad_proof", "The new key did not prove itself.");
+      }
+      const busy = new HttpError(409, "conflict", "Your keys changed while this request was on its way. Sign in again.");
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
+      const { id, ...record } = current;
+      if (!await backend.updateOperative(id, vault.seal("operative", id, { ...record, enc_pub, sig_pub }), row.sealed)) throw busy;
+      let destroyed = 0;
+      try {
+        const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];
+        for (const row2 of rows) {
+          let was = null;
+          const drop = await mutateDrop(row2.id_ix, (d) => {
+            was = d.burned_at;
+            return d.burned_at ? d : { ...d, fragment: null, burned_at: iso(now()), burn_method: "keys_changed" };
+          }).catch(() => null);
+          if (drop && !was && drop.burn_method === "keys_changed") destroyed++;
+        }
+      } catch (e) {
+        console.error("d3dr0p rotate cleanup:", e?.message ?? e);
+      }
+      return json(200, { codename: me.codename, rotated: true, destroyed });
+    },
     async "/drops/create"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const toName = String(body.to ?? "").toLowerCase();
       const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
       if (!to || to.id === me.id || !await linked(me.id, to.id)) {
         throw new HttpError(404, "no_such_contact", "You have no contact by that codename.");
+      }
+      if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
+        throw new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
       }
       const ttl = body.ttl_seconds == null ? DEFAULT_TTL_S : body.ttl_seconds;
       if (!Number.isInteger(ttl) || ttl < MIN_TTL_S || ttl > MAX_TTL_S) {
@@ -3800,6 +3856,13 @@ function createHandler({
       if (after) {
         await backend.removeDrop(row.id_ix, 0);
         throw after;
+      }
+      const [meNow, toNow] = await Promise.all([operativeById(me.id), operativeById(to.id)]);
+      const mineChanged = !meNow || meNow.sig_pub !== me.sig_pub || meNow.enc_pub !== me.enc_pub;
+      if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub) {
+        await backend.removeDrop(row.id_ix, 0).catch(() => {
+        });
+        throw mineChanged ? new HttpError(401, "unauthorized", "Unknown operative or wrong cover key.") : new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
       }
       return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
     },
@@ -4001,6 +4064,9 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
         out.push(...await rest("GET", `/operatives?id=in.(${ids.slice(i, i + 50).map(q).join(",")})`));
       }
       return out;
+    },
+    async updateOperative(id, sealed, expected) {
+      return (await rest("PATCH", `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, { sealed })).length > 0;
     },
     async removeOperative(id) {
       await rest("DELETE", `/operatives?id=eq.${q(id)}`, void 0, { returning: false });

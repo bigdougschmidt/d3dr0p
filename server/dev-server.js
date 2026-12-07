@@ -55,7 +55,8 @@ export async function startDevServer({ port = 0, now } = {}) {
     }
   });
   await new Promise((r) => server.listen(port, '127.0.0.1', r));
-  return { server, backend, founderInvite, url: `http://127.0.0.1:${server.address().port}` };
+  // "localhost", not the bare address: passkeys only work on a named site.
+  return { server, backend, founderInvite, url: `http://localhost:${server.address().port}` };
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

@@ -2,7 +2,7 @@
 // Every call is signed with the operative's Ed25519 key; there are no
 // sessions, cookies or tokens to store.
 import {
-  b64u, randomBytes, signRequest, publicIdentity, sealDrop, openDrop, parseEnvelope,
+  b64u, randomBytes, signRequest, signRotation, publicIdentity, sealDrop, openDrop, parseEnvelope,
   fragmentFingerprint, keyFingerprint, normalizeCodename, utf8, MAX_MESSAGE_BYTES,
 } from './crypto.js';
 
@@ -120,6 +120,17 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     retireOperative: (identity, codename) => call(identity, '/operatives/retire', { codename }),
 
     /**
+     * Replace this operative's keys with `next` (same codename). Packages in
+     * flight to or from them are destroyed by the station.
+     */
+    async rotateKeys(identity, next) {
+      if (clockOffset === null) await health();
+      const ts = String(Date.now() + clockOffset);
+      const { enc_pub, sig_pub } = publicIdentity(next);
+      return call(identity, '/identity/rotate', { enc_pub, sig_pub, ts, proof: signRotation(next, { station, ts }) });
+    },
+
+    /**
      * Reserve a drop, encrypt locally, return the envelope. Plaintext never
      * leaves this process. The recipient's key comes from the caller's own
      * contact list (pass `contacts` to avoid a second round trip).
@@ -130,7 +141,9 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       if (size === 0) throw new Error('Nothing to encrypt.');
       if (size > MAX_MESSAGE_BYTES) throw new Error('Message is too long for a single drop.');
       const recipient = await contactFor(identity, to, contacts);
-      const drop = await call(identity, '/drops/create', { to: recipient.codename, ttl_seconds: ttlSeconds });
+      const drop = await call(identity, '/drops/create', {
+        to: recipient.codename, ttl_seconds: ttlSeconds, to_enc_pub: recipient.enc_pub,
+      });
       const envelope = sealDrop({
         plaintext, dropId: drop.drop_id, fragmentB64: drop.fragment, sender: identity, recipient,
       });

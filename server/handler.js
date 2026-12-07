@@ -7,7 +7,7 @@
 // ciphertext either. Everything it does keep is encrypted by vault.js before
 // it reaches the database.
 import {
-  CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, isSoundEncPub, isSoundSigPub, b64u, randomBytes,
+  CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, b64u, randomBytes,
   randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
@@ -419,12 +419,60 @@ export function createHandler({
       return json(200, { retired: target.codename });
     },
 
+    // Replace this operative's keys (moving to a passkey, changing a PIN).
+    // Signed with the current key like any request, and carrying a proof made
+    // with the new one. Every package still in flight to or from this
+    // operative was sealed for the old keys, so all of them are destroyed.
+    async '/identity/rotate'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { enc_pub, sig_pub, proof } = body;
+      const ts = String(body.ts ?? '');
+      if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
+      if (enc_pub === me.enc_pub || sig_pub === me.sig_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
+      const age = now() - Number(ts);
+      const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
+      if (!fresh || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(proof)
+        || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, ts }, proof)) {
+        throw new HttpError(400, 'bad_proof', 'The new key did not prove itself.');
+      }
+      // Swap the record only if it is still the one this request was checked
+      // against: two key changes racing each other cannot both succeed.
+      const busy = new HttpError(409, 'conflict', 'Your keys changed while this request was on its way. Sign in again.');
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
+      const { id, ...record } = current;
+      if (!(await backend.updateOperative(id, vault.seal('operative', id, { ...record, enc_pub, sig_pub }), row.sealed))) throw busy;
+      // The keys are changed; nothing below may make this request look failed.
+      let destroyed = 0;
+      try {
+        const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];
+        for (const row of rows) {
+          let was = null;
+          const drop = await mutateDrop(row.id_ix, (d) => {
+            was = d.burned_at;
+            return d.burned_at ? d : { ...d, fragment: null, burned_at: iso(now()), burn_method: 'keys_changed' };
+          }).catch(() => null);
+          if (drop && !was && drop.burn_method === 'keys_changed') destroyed++;
+        }
+      } catch (e) {
+        console.error('d3dr0p rotate cleanup:', e?.message ?? e); // leftovers expire on their own timers
+      }
+      return json(200, { codename: me.codename, rotated: true, destroyed });
+    },
+
     async '/drops/create'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const toName = String(body.to ?? '').toLowerCase();
       const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
       if (!to || to.id === me.id || !(await linked(me.id, to.id))) {
         throw new HttpError(404, 'no_such_contact', 'You have no contact by that codename.');
+      }
+      // The sender says which key it is about to encrypt to. If the contact
+      // has changed keys since the sender last looked, stop before a package
+      // is made that could never be opened.
+      if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
+        throw new HttpError(409, 'stale_contact', 'Your contact has changed keys since you last checked in.');
       }
       const ttl = body.ttl_seconds == null ? DEFAULT_TTL_S : body.ttl_seconds;
       if (!Number.isInteger(ttl) || ttl < MIN_TTL_S || ttl > MAX_TTL_S) {
@@ -455,6 +503,16 @@ export function createHandler({
       if (after) {
         await backend.removeDrop(row.id_ix, 0);
         throw after;
+      }
+      // Look at both operatives again with the drop on file: a key change
+      // either sees this drop and destroys it, or is seen here.
+      const [meNow, toNow] = await Promise.all([operativeById(me.id), operativeById(to.id)]);
+      const mineChanged = !meNow || meNow.sig_pub !== me.sig_pub || meNow.enc_pub !== me.enc_pub;
+      if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub) {
+        await backend.removeDrop(row.id_ix, 0).catch(() => {}); // if the key change got to it first it is already ash
+        throw mineChanged
+          ? new HttpError(401, 'unauthorized', 'Unknown operative or wrong cover key.')
+          : new HttpError(409, 'stale_contact', 'Your contact has changed keys since you last checked in.');
       }
       return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
     },

@@ -24,6 +24,7 @@ export const BURN_METHODS = {
   recalled_by_sender: 'Recalled by the sender',
   expired_unread: 'Self-destructed unread (timer ran out)',
   auto_burn_timer: 'Self-destructed 10 minutes after it was read',
+  keys_changed: 'Destroyed when one side changed their keys',
 };
 
 export function when(isoTime) {
@@ -56,6 +57,9 @@ export function explain(e) {
       }
       case 'not_found': return 'No package with that id is addressed to you. It may already be ash.';
       case 'no_such_contact': return 'You have no contact by that codename.';
+      case 'stale_contact': return 'Your contact has changed their keys (a new PIN or a new phone). Their seal is different now: check it with them, then send again.';
+      case 'conflict': return 'Your keys changed while that was on its way. Lock the safehouse and sign in again.';
+      case 'bad_proof': return 'The new key could not be confirmed. Try again.';
       case 'too_many': return e.message;
       case 'replayed': return 'That request was already used. Try again.';
       case 'not_configured': return 'This station is not open yet: it has no master key.';

@@ -103,6 +103,65 @@ export async function deriveIdentity(codenameRaw, passphraseRaw) {
   };
 }
 
+// ---- passkey identities ------------------------------------------------------
+// A second way to hold an identity, with nothing long to remember: the keys
+// are derived from a secret that only the operative's passkey can produce
+// (released by Face ID or the like) together with a short PIN. The passkey
+// secret is 32 random bytes, so nobody without the device can even start
+// guessing; the PIN means the device and its unlock code are still not enough.
+
+export const MIN_PIN = 6;
+export const MAX_PIN = 12;
+/** The fixed input every D3Dr0p passkey is asked to evaluate (WebAuthn PRF extension). */
+export const PASSKEY_PRF_INPUT = sha256(utf8(`${PROTOCOL}/passkey-prf`));
+
+export function normalizePin(raw) {
+  return String(raw ?? '').replace(/\s+/g, '');
+}
+
+/** Human-readable problem with a PIN, or null if it is acceptable. */
+export function pinProblem(raw) {
+  const pin = normalizePin(raw);
+  if (!/^\d*$/.test(pin)) return 'A PIN is digits only.';
+  if (pin.length < MIN_PIN) return `PIN must be at least ${MIN_PIN} digits.`;
+  if (pin.length > MAX_PIN) return `PIN must be at most ${MAX_PIN} digits.`;
+  const steps = new Set();
+  for (let i = 1; i < pin.length; i++) steps.add((Number(pin[i]) - Number(pin[i - 1]) + 10) % 10);
+  // one repeated digit, or a straight run up or down (123456, 987654, 890123)
+  if (steps.size === 1 && [0, 1, 9].includes([...steps][0])) return 'That PIN is too easy to guess.';
+  const half = pin.length / 2;
+  if (new Set(pin).size <= 2 || (Number.isInteger(half) && pin.slice(0, half) === pin.slice(half))) {
+    return 'That PIN is too easy to guess.';
+  }
+  return null;
+}
+
+/**
+ * Derive an identity from a passkey secret and a PIN. Deterministic, like
+ * deriveIdentity: nothing is stored anywhere, the same passkey and PIN always
+ * give the same keys, and a different PIN gives unrelated ones.
+ */
+export async function deriveIdentityFromPasskey(codenameRaw, passkeySecret, pinRaw) {
+  const codename = normalizeCodename(codenameRaw);
+  if (!CODENAME_RE.test(codename)) throw new Error('Codename must be 3-24 characters: letters, digits, - or _.');
+  if (!(passkeySecret instanceof Uint8Array) || passkeySecret.length !== 32) throw new Error('The passkey did not release a usable secret.');
+  const problem = pinProblem(pinRaw);
+  if (problem) throw new Error(problem);
+  const salt = concat(utf8(`${PROTOCOL}/identity-passkey/${codename}\n`), passkeySecret);
+  const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
+  salt.fill(0);
+  const encPriv = seed.slice(0, 32);
+  const sigPriv = seed.slice(32, 64);
+  seed.fill(0);
+  return {
+    codename,
+    encPriv,
+    sigPriv,
+    encPub: x25519.getPublicKey(encPriv),
+    sigPub: ed25519.getPublicKey(sigPriv),
+  };
+}
+
 /** Zero the private halves of an identity. */
 export function wipeIdentity(id) {
   if (!id) return;
@@ -170,6 +229,27 @@ export function verifyRequest(sigPubB64, fields, sigB64) {
   try {
     // zip215: false = strict RFC 8032 verification (rejects small-order tricks)
     return ed25519.verify(unb64u(sigB64), authMessage(fields), unb64u(sigPubB64), { zip215: false });
+  } catch {
+    return false;
+  }
+}
+
+// ---- key rotation ----------------------------------------------------------
+// Replacing an operative's keys takes two signatures: the request itself is
+// signed with the old key (as every request is), and it carries this proof,
+// signed with the new key, that whoever asks really holds the new one.
+
+function rotationMessage({ station, codename, enc_pub, sig_pub, ts }) {
+  return utf8(`${PROTOCOL}/rotate\n${station}\n${codename}\n${enc_pub}\n${sig_pub}\n${ts}`);
+}
+
+export function signRotation(newIdentity, { station, ts }) {
+  return b64u(ed25519.sign(rotationMessage({ station, ts, ...publicIdentity(newIdentity) }), newIdentity.sigPriv));
+}
+
+export function verifyRotation(fields, proofB64) {
+  try {
+    return ed25519.verify(unb64u(proofB64), rotationMessage(fields), unb64u(fields.sig_pub), { zip215: false });
   } catch {
     return false;
   }

@@ -26,6 +26,13 @@ export function createMemoryBackend() {
     async operativesByIds(ids) {
       return ids.map((id) => copy(operatives.get(id))).filter(Boolean);
     },
+    /** Replace an operative's sealed record if it still holds `expected`; says whether it did. */
+    async updateOperative(id, sealed, expected) {
+      const o = operatives.get(id);
+      if (!o || o.sealed !== expected) return false;
+      o.sealed = sealed;
+      return true;
+    },
     /** Remove an operative and everything that refers to them (FK cascade in Postgres). */
     async removeOperative(id) {
       operatives.delete(id);

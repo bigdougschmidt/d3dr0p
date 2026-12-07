@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, createClient } from '../core/client.js';
 import {
-  deriveIdentity, wipeIdentity, passphraseProblem, normalizePassphrase, normalizeCodename,
-  parseEnvelope, utf8, MIN_PASSPHRASE, CODENAME_RE, MAX_MESSAGE_BYTES,
+  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, passphraseProblem, pinProblem, normalizePassphrase,
+  normalizePin, normalizeCodename, parseEnvelope, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
+import { UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
 import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, Stamp, TextButton, Wire } from './kit.jsx';
 import { BURN_METHODS, countersign, explain, suggestCodename, until, when } from './lingo.js';
 
@@ -17,6 +18,10 @@ const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
 const MAX_CHARS = 1000;
 const PUBLIC_VIEWS = ['gate', 'enlist'];
+const UNLOCK_CAPS = UNLOCK.toUpperCase();
+/** A private copy of an identity's keys, for one operation that must outlive a lock. */
+const copyIdentity = (id) => ({ ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice() });
+const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
 const TTLS = [
   { label: '1 hour', seconds: 3600 },
   { label: '24 hours', seconds: 86400 },
@@ -77,7 +82,8 @@ function readLink() {
 const packageLink = (envelope) => `${location.origin}/#${envelope}`;
 
 export function App() {
-  const [session, setSession] = useState(null); // { identity, me }
+  // passkey: { credentialId } when the keys came from a passkey + PIN, null for a cover key
+  const [session, setSession] = useState(null); // { identity, me, passkey }
   const [boot] = useState(readLink);
   const [view, setView] = useState(() => (boot.invite ? { name: 'enlist', invite: boot.invite } : { name: 'gate' }));
   // A package that arrived by link and has not been opened yet. Held in memory only.
@@ -160,9 +166,20 @@ export function App() {
     return () => removeEventListener('hashchange', onHash);
   }, []);
 
-  const enter = (identity, me, next) => {
+  // Inside the safehouse a PIN or cover key is checked on the device, where
+  // the station's guessing limit cannot see it: three wrong ones lock up, and
+  // the next try happens at the door, where every guess is counted.
+  const misses = useRef(0);
+  const proofFailed = (message) => {
+    misses.current += 1;
+    if (misses.current >= 3) { misses.current = 0; lock('Safehouse locked after three wrong tries.'); return null; }
+    return new Error(message);
+  };
+  const proofPassed = () => { misses.current = 0; };
+  const enter = (identity, me, next, passkey = null) => {
+    misses.current = 0;
     setFlash('');
-    setSession({ identity, me });
+    setSession({ identity, me, passkey });
     // Signing in from a package link opens that package: the sign-in is the proof of identity.
     setView(next ?? (pendingRef.current ? { name: 'retrieve', auto: true } : { name: 'home' }));
   };
@@ -175,13 +192,26 @@ export function App() {
   // sign-in is still the current one.
   const alive = (identity) => sessionRef.current !== null && (!identity || sessionRef.current.identity === identity);
   // Late callbacks from before a lock must not navigate anywhere.
+  /** The station has accepted new keys for this operative: carry on with them. */
+  const rekey = async (next, passkey) => {
+    const now = sessionRef.current;
+    if (!now) { wipeIdentity(next); return; } // locked meanwhile
+    const old = now.identity;
+    sessionRef.current = { ...now, identity: next, passkey }; // at once, so a lock from here on wipes the new keys
+    setSession((s) => (s ? { ...s, identity: next, passkey } : s));
+    wipeIdentity(old);
+    try {
+      const me = await api.whoami(next);
+      setSession((s) => (s && s.identity === next ? { ...s, me } : s));
+    } catch { /* the next screen refreshes it */ }
+  };
   const go = (name, extra = {}) => {
     if (!alive() && !PUBLIC_VIEWS.includes(name)) return;
     setView({ name, ...extra });
   };
   const scrubReveal = () => setView((v) => (v.name === 'revealed' ? { ...v, drop: { ...v.drop, plaintext: '' } } : v));
   const clearPending = () => setPending(null);
-  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending };
+  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending, rekey, proofFailed, proofPassed };
   const shown = !session && !PUBLIC_VIEWS.includes(view.name) ? 'gate' : view.name; // never a blank or stale screen when locked
 
   let screen;
@@ -196,6 +226,7 @@ export function App() {
     case 'burned': screen = <Burned {...ctx} receipt={view.receipt} from={view.from} />; break;
     case 'ledger': screen = <Ledger {...ctx} />; break;
     case 'recruit': screen = <Recruit {...ctx} />; break;
+    case 'keys': screen = <Rekey {...ctx} />; break;
     default: screen = <Gate flash={flash} waiting={Boolean(pending)} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
   }
 
@@ -225,11 +256,38 @@ export function App() {
 // ---------------------------------------------------------------------------
 
 function Gate({ flash, waiting, onEnter, onEnlist }) {
+  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'coverkey');
   const [codename, setCodename] = useState('');
   const [key, setKey] = useState('');
+  const [pin, setPin] = useState('');
   const [sign] = useState(countersign);
-  const { busy, error, run } = useAction();
-  useForgetful(() => setKey(''));
+  const { busy, error, run, setError } = useAction();
+  useForgetful(() => { setKey(''); setPin(''); });
+  const go = waiting ? 'ENTER & OPEN THE PACKAGE' : 'ENTER THE SAFEHOUSE';
+
+  // Passkey: the device hands over the codename and a secret after Face ID;
+  // the PIN turns that secret into the keys. Nothing else is typed.
+  const unlock = () => run(async () => {
+    const digits = normalizePin(pin);
+    if (!/^\d+$/.test(digits) || digits.length < MIN_PIN || digits.length > MAX_PIN) {
+      throw new Error(`Enter your PIN first (${MIN_PIN} to ${MAX_PIN} digits).`);
+    }
+    const { codename: name, credentialId, secret } = await usePasskey();
+    let identity;
+    try {
+      if (!name) throw new Error('That passkey does not belong to a D3Dr0p operative.');
+      identity = await deriveIdentityFromPasskey(name, secret, digits);
+      const me = await api.whoami(identity);
+      setPin('');
+      onEnter(identity, me, undefined, { credentialId });
+    } catch (e) {
+      wipeIdentity(identity);
+      if (e instanceof ApiError && e.code === 'unauthorized') {
+        throw new Error(`Control does not recognise that PIN for ${name}. After ten wrong tries a codename is refused for 15 minutes, right PIN or not.`);
+      }
+      throw e;
+    } finally { secret.fill(0); }
+  });
 
   const submit = () => run(async () => {
     const identity = await deriveIdentity(codename, key);
@@ -247,37 +305,140 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
         <p class="tagline">Dead drops for the digitally discreet.</p>
       </div>
       <Wire text={flash || (waiting ? 'A package is waiting. Identify yourself to open it.' : 'Identify yourself.')} />
-      <Field label="Codename" value={codename} onInput={setCodename} maxLength={24} onEnter={submit} />
-      <Field
-        label="Cover key"
-        value={key}
-        onInput={setKey}
-        masked
-        maxLength={2000}
-        onEnter={submit}
-        action={<PasteButton onPaste={setKey} />}
-        hint="Never stored, never sent. You enter it every time."
-      />
-      <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!codename || !key} onClick={submit}>{waiting ? 'ENTER & OPEN THE PACKAGE' : 'ENTER THE SAFEHOUSE'}</Btn>
+      {mode === 'passkey' ? (
+        <>
+          <Field
+            label="PIN"
+            value={pin}
+            onInput={setPin}
+            masked
+            numeric
+            maxLength={MAX_PIN + 4}
+            onEnter={unlock}
+            hint={`Then ${UNLOCK} does the rest. The PIN is never stored and never sent.`}
+          />
+          <Notice>{error}</Notice>
+          <Btn busy={busy} disabled={!pin} onClick={unlock}>{go}</Btn>
+          <button type="button" class="link link-block" onClick={() => { setMode('coverkey'); setError(''); }}>Signed up with a cover key? Use it instead →</button>
+        </>
+      ) : (
+        <>
+          <Field label="Codename" value={codename} onInput={setCodename} maxLength={24} onEnter={submit} />
+          <Field
+            label="Cover key"
+            value={key}
+            onInput={setKey}
+            masked
+            maxLength={2000}
+            onEnter={submit}
+            action={<PasteButton onPaste={setKey} />}
+            hint="Never stored, never sent. You enter it every time."
+          />
+          <Notice>{error}</Notice>
+          <Btn busy={busy} disabled={!codename || !key} onClick={submit}>{go}</Btn>
+          {passkeysAvailable() && (
+            <button type="button" class="link link-block" onClick={() => { setMode('passkey'); setError(''); }}>← Use {UNLOCK} and a PIN</button>
+          )}
+        </>
+      )}
       <button type="button" class="link link-block" onClick={onEnlist}>Holding an invitation? Report for enlistment →</button>
       <p class="countersign">Today's countersign: “{sign}”</p>
     </section>
   );
 }
 
+/** Two PIN fields and the rule they must satisfy; throws a readable error. */
+function checkedPin(pin, again) {
+  const problem = pinProblem(pin);
+  if (problem) throw new Error(problem);
+  if (normalizePin(pin) !== normalizePin(again)) throw new Error('The two PINs do not match.');
+  return normalizePin(pin);
+}
+
+/**
+ * Get the secret out of a passkey that was just created. Some devices hand it
+ * over at creation; others want one more glance, and may insist that it
+ * starts from a fresh tap. Returns null in that last case.
+ */
+async function freshSecret(made) {
+  if (made.secret) {
+    const secret = made.secret;
+    made.secret = null; // used once; never kept
+    return secret;
+  }
+  try { return (await usePasskey({ credentialId: made.credentialId })).secret; } catch { return null; }
+}
+
 function Enlist({ invite: initial, onDone, onBack }) {
+  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'coverkey');
   const [invite, setInvite] = useState(initial ?? '');
-  const [codename, setCodename] = useState('');
+  const [codename, setCodename] = useState(suggestCodename);
   const [key, setKey] = useState('');
   const [again, setAgain] = useState('');
+  const [pin, setPin] = useState('');
+  const [pinAgain, setPinAgain] = useState('');
+  const [confirm, setConfirm] = useState(false); // passkey exists, waiting for one more glance
+  const made = useRef(null); // { codename, credentialId, secret }
   const { busy, error, run, setError } = useAction();
-  useForgetful(() => { setKey(''); setAgain(''); });
+  useForgetful(() => { setKey(''); setAgain(''); setPin(''); setPinAgain(''); });
   const len = normalizePassphrase(key).length;
 
-  const submit = () => run(async () => {
+  const checkedName = () => {
     const name = normalizeCodename(codename);
     if (!CODENAME_RE.test(name)) throw new Error('Codename: 3 to 24 letters, digits, - or _ (must start with a letter or digit).');
+    return name;
+  };
+
+  const withPasskey = () => run(async () => {
+    const name = checkedName();
+    const digits = checkedPin(pin, pinAgain);
+    if (made.current && made.current.codename !== name) {
+      // A passkey made for a codename that was then changed is of no use,
+      // unless the station may already have enlisted it (an answer was lost).
+      if (!made.current.unsure) forgetPasskey(made.current.credentialId);
+      made.current = null;
+    }
+    if (!made.current) made.current = { codename: name, ...(await createPasskey(name)) };
+    const { credentialId } = made.current;
+    const secret = await freshSecret(made.current);
+    if (!secret) {
+      setConfirm(true);
+      throw new Error(`Passkey created. One more glance to finish: tap CONFIRM WITH ${UNLOCK_CAPS}.`);
+    }
+    let identity;
+    let entered = false;
+    try {
+      identity = await deriveIdentityFromPasskey(name, secret, digits);
+      // Until the station says a clear no, this passkey may belong to an
+      // enlisted operative (an answer can be lost on the way back).
+      made.current.unsure = true;
+      try {
+        await api.enroll(identity, { invite: invite.trim() });
+      } catch (e) {
+        const refused = e instanceof ApiError && (e.code === 'invalid_invite' || e.code === 'codename_taken');
+        if (!refused) throw e;
+        // Refused, but perhaps only because an earlier try did go through and
+        // its answer was lost: if the station knows these keys, we are in.
+        try {
+          await api.whoami(identity);
+        } catch (probe) {
+          if (probe instanceof ApiError && probe.code === 'unauthorized') made.current.unsure = false; // a clear no, twice
+          throw e;
+        }
+      }
+      const me = await api.whoami(identity);
+      setPin(''); setPinAgain('');
+      made.current = null;
+      entered = true;
+      onDone(identity, me, { name: 'briefing' }, { credentialId });
+    } finally {
+      secret.fill(0);
+      if (!entered) wipeIdentity(identity);
+    }
+  });
+
+  const withCoverKey = () => run(async () => {
+    const name = checkedName();
     const problem = passphraseProblem(key);
     if (problem) throw new Error(problem);
     if (normalizePassphrase(key) !== normalizePassphrase(again)) throw new Error('The two cover keys do not match.');
@@ -290,39 +451,65 @@ function Enlist({ invite: initial, onDone, onBack }) {
     } catch (e) { wipeIdentity(identity); throw e; }
   });
 
+  const passkey = mode === 'passkey';
   return (
     <section class="card card-dark">
       <div class="masthead masthead-tight"><Logo small /><Stamp tone="amber">ENLISTMENT</Stamp></div>
-      <Wire text="A new recruit. Choose a codename and a cover key. We never learn your cover key, so we can never remind you of it." />
+      <Wire text={passkey
+        ? `A new recruit. Keep the codename or change it, choose a PIN, and ${UNLOCK} does the rest. We never learn your PIN, so we can never remind you of it.`
+        : 'A new recruit. Choose a codename and a cover key. We never learn your cover key, so we can never remind you of it.'} />
       <Field label="Invitation code" value={invite} onInput={setInvite} maxLength={128} mono action={<PasteButton onPaste={(t) => setInvite(t.trim())} />} />
       <Field
         label="Codename"
         value={codename}
-        onInput={(v) => { setCodename(v); setError(''); }}
+        onInput={(v) => { setCodename(v); setError(''); setConfirm(false); }}
         maxLength={24}
-        action={<button type="button" class="link" onClick={() => setCodename(suggestCodename())}>SUGGEST</button>}
+        action={<button type="button" class="link" onClick={() => { setCodename(suggestCodename()); setConfirm(false); }}>ANOTHER</button>}
         hint="What your contact will know you as. Not your real name."
       />
-      <Field
-        label="Cover key"
-        value={key}
-        onInput={setKey}
-        masked
-        maxLength={2000}
-        action={<PasteButton onPaste={setKey} />}
-        hint={`${len} / ${MIN_PASSPHRASE} characters minimum`}
-      />
-      <div class={`meter ${len >= MIN_PASSPHRASE ? 'meter-ok' : ''}`} aria-hidden="true">
-        <span style={{ width: `${Math.min(100, (len / MIN_PASSPHRASE) * 100)}%` }} />
-      </div>
-      <p class="tradecraft">
-        <strong>Tradecraft.</strong> Pick something long that hides in plain sight: the full web address of an
-        obscure page you can always find again, plus a twist only you know (an extra word, a changed number). A
-        famous page on its own can be guessed. Lose the key and this identity is gone for good.
-      </p>
-      <Field label="Cover key, once more" value={again} onInput={setAgain} masked maxLength={2000} action={<PasteButton onPaste={setAgain} />} />
-      <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!invite || !codename || !key || !again} onClick={submit}>ENLIST</Btn>
+      {passkey ? (
+        <>
+          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Not your phone's passcode.`} />
+          <Field label="PIN, once more" value={pinAgain} onInput={setPinAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={withPasskey} />
+          <p class="tradecraft">
+            <strong>Tradecraft.</strong> Your keys are made from two things together: a passkey this device keeps
+            behind {UNLOCK}, and your PIN. Someone holding your unlocked phone still needs the PIN; someone who
+            knows the PIN still needs the phone. Forget the PIN, or lose every device that holds the passkey, and
+            this identity is gone for good.
+          </p>
+          <Notice>{error}</Notice>
+          <Btn busy={busy} disabled={!invite || !codename || !pin || !pinAgain} onClick={withPasskey}>
+            {confirm ? `CONFIRM WITH ${UNLOCK_CAPS}` : 'ENLIST'}
+          </Btn>
+          <button type="button" class="link link-block" onClick={() => { setMode('coverkey'); setError(''); }}>Use a long cover key instead →</button>
+        </>
+      ) : (
+        <>
+          <Field
+            label="Cover key"
+            value={key}
+            onInput={setKey}
+            masked
+            maxLength={2000}
+            action={<PasteButton onPaste={setKey} />}
+            hint={`${len} / ${MIN_PASSPHRASE} characters minimum`}
+          />
+          <div class={`meter ${len >= MIN_PASSPHRASE ? 'meter-ok' : ''}`} aria-hidden="true">
+            <span style={{ width: `${Math.min(100, (len / MIN_PASSPHRASE) * 100)}%` }} />
+          </div>
+          <p class="tradecraft">
+            <strong>Tradecraft.</strong> Pick something long that hides in plain sight: the full web address of an
+            obscure page you can always find again, plus a twist only you know (an extra word, a changed number). A
+            famous page on its own can be guessed. Lose the key and this identity is gone for good.
+          </p>
+          <Field label="Cover key, once more" value={again} onInput={setAgain} masked maxLength={2000} action={<PasteButton onPaste={setAgain} />} />
+          <Notice>{error}</Notice>
+          <Btn busy={busy} disabled={!invite || !codename || !key || !again} onClick={withCoverKey}>ENLIST</Btn>
+          {passkeysAvailable() && (
+            <button type="button" class="link link-block" onClick={() => { setMode('passkey'); setError(''); }}>← Use {UNLOCK} and a PIN</button>
+          )}
+        </>
+      )}
       <button type="button" class="link link-block" onClick={onBack}>← Back to the door</button>
     </section>
   );
@@ -335,9 +522,9 @@ function Briefing({ session, go }) {
       <Stamp>BRIEFING</Stamp>
       <h1 class="paper-title">Welcome, {session.me.codename}.</h1>
       <ol class="rules">
-        <li><strong>One message at a time.</strong> You write it, it is encrypted on this device, and you carry it to your contact by text.</li>
+        <li><strong>One message at a time.</strong> You write it, it is encrypted on this device, and one tap sends it to your contact by text.</li>
         <li><strong>Read, then burn.</strong> Once a message is read, its key is destroyed. The text left on the phone can never be opened again.</li>
-        <li><strong>Nothing is kept.</strong> No inbox, no history, no saved logins. Your cover key is asked for every time.</li>
+        <li><strong>Nothing is kept.</strong> No inbox, no history, no saved logins. {session.passkey ? `Your PIN and ${UNLOCK} are asked for every time.` : 'Your cover key is asked for every time.'}</li>
         <li><strong>Leave no trace.</strong> Delete the scrambled texts from your Messages app when you are done.</li>
       </ol>
       <Btn onClick={() => go(chief ? 'recruit' : 'home')}>{chief ? 'RECRUIT YOUR FIRST CONTACT' : 'TO THE SAFEHOUSE'}</Btn>
@@ -390,11 +577,16 @@ function Home({ session, go, refreshMe, pending }) {
         {chief && <Btn kind="ghost" onClick={() => go('recruit')}>RECRUIT</Btn>}
       </div>
       <p class="seal-note">Your seal: {me.fingerprint}. Compare seals with your contact in person once, to be sure nobody is in the middle.</p>
+      {(session.passkey || passkeysAvailable()) && (
+        <button type="button" class="link link-block" onClick={() => go('keys')}>
+          {session.passkey ? 'Change your PIN' : `Switch to ${UNLOCK} and a PIN →`}
+        </button>
+      )}
     </section>
   );
 }
 
-function Compose({ session, go, alive, to, banner }) {
+function Compose({ session, go, alive, refreshMe, to, banner }) {
   const contact = session.me.contacts.find((c) => c.codename === to);
   const [text, setText] = useState('');
   const [ttl, setTtl] = useState(86400);
@@ -408,9 +600,17 @@ function Compose({ session, go, alive, to, banner }) {
     if (!text.trim()) throw new Error('There is nothing to encrypt.');
     if (tooLong) throw new Error('That message is too long for one drop. Trim it and try again.');
     const identity = session.identity;
-    const drop = await api.makeDrop(session.identity, {
-      to: contact.codename, plaintext: text, ttlSeconds: ttl, contacts: session.me.contacts,
-    });
+    let drop;
+    try {
+      drop = await api.makeDrop(session.identity, {
+        to: contact.codename, plaintext: text, ttlSeconds: ttl, contacts: session.me.contacts,
+      });
+    } catch (e) {
+      // The contact re-keyed since this list was fetched: fetch their new key
+      // (and seal) so the operative can check it and send again.
+      if (e instanceof ApiError && e.code === 'stale_contact') { try { await refreshMe(); } catch { /* keep the first error */ } }
+      throw e;
+    }
     if (!alive(identity)) return; // locked (or someone else signed in) while sealing
     setText('');
     go('sealed', { drop });
@@ -475,7 +675,7 @@ function Sealed({ go, drop }) {
   );
 }
 
-function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto }) {
+function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto, proofFailed, proofPassed }) {
   const [pkg, setPkg] = useState(pending ?? '');
   const [key, setKey] = useState('');
   const { busy, error, run } = useAction();
@@ -502,13 +702,29 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
     go('revealed', { drop });
   };
 
+  // Inside the safehouse every reveal asks for proof again: the cover key, or
+  // the PIN and a glance. An open safehouse on its own reads nothing.
   const reveal = () => run(async () => {
     parseEnvelope(pkg); // fail early, before the burn clock can start
-    // Inside the safehouse the cover key is demanded again for every reveal.
-    const proof = await deriveIdentity(session.identity.codename, key);
-    const same = proof.sigPub.every((b, i) => b === session.identity.sigPub[i]);
-    if (!same) { wipeIdentity(proof); throw new Error('That is not your cover key.'); }
-    try { await open(proof, pkg); } finally { wipeIdentity(proof); }
+    let proof = null;
+    if (session.passkey) {
+      // PIN and a glance, exactly as at the door: the keys are made again
+      // from scratch and must come out the same.
+      const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
+      try { proof = await deriveIdentityFromPasskey(session.identity.codename, secret, key); } catch { /* not a possible PIN */ } finally { secret.fill(0); }
+    } else {
+      try { proof = await deriveIdentity(session.identity.codename, key); } catch { /* not a possible cover key */ }
+    }
+    try {
+      if (!alive(session.identity)) return; // locked while proving: the package stays unopened
+      if (!proof || !sameKeys(proof, session.identity)) {
+        const refusal = proofFailed(session.passkey ? 'That is not your PIN.' : 'That is not your cover key.');
+        if (refusal) throw refusal;
+        return; // third miss: the safehouse has locked
+      }
+      proofPassed();
+      await open(proof, pkg);
+    } finally { wipeIdentity(proof); }
   });
 
   // Arrived by tapping a package link and just signed in for it: that
@@ -518,7 +734,7 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
     run(async () => {
       parseEnvelope(pending);
       // Its own copy of the keys, so a lock that lands mid-open can still burn the package.
-      const proof = { ...session.identity, encPriv: session.identity.encPriv.slice(), sigPriv: session.identity.sigPriv.slice() };
+      const proof = copyIdentity(session.identity);
       try { await open(proof, pending); } finally { wipeIdentity(proof); }
     });
   }, []);
@@ -532,9 +748,13 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
     <section class="card card-dark">
       <Wire text={pending ? 'The package from your link is loaded. Prove it is really you.' : 'Paste the package or its link exactly as it arrived. Then prove it is really you.'} />
       <Field label="Package" value={pkg} onInput={setPkg} multiline rows={5} mono maxLength={8000} placeholder="D3D1.…" action={<PasteButton onPaste={setPkg} />} />
-      <Field label="Cover key" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />
+      {session.passkey
+        ? <Field label="PIN" value={key} onInput={setKey} masked numeric maxLength={MAX_PIN + 4} onEnter={reveal} />
+        : <Field label="Cover key" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />}
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!pkg.trim() || !key} onClick={reveal}>DECRYPT</Btn>
+      <Btn busy={busy} disabled={!pkg.trim() || !key} onClick={reveal}>
+        {session.passkey ? `DECRYPT WITH ${UNLOCK_CAPS}` : 'DECRYPT'}
+      </Btn>
       <button type="button" class="link link-block" onClick={() => go('home')}>← Back</button>
     </section>
   );
@@ -753,6 +973,116 @@ function Recruit({ session, go, refreshMe }) {
         </div>
       )}
       <Btn kind="ghost" onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+    </section>
+  );
+}
+
+/**
+ * Change what this operative's keys are made from: move a cover-key identity
+ * onto a passkey and PIN, or give a passkey identity a new PIN. Either way the
+ * keys themselves change, so the station destroys every package in flight.
+ */
+function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
+  // fixed when the screen opens: after a switch-over the session has a passkey too
+  const [changing] = useState(() => Boolean(session.passkey));
+  const [current, setCurrent] = useState(''); // the cover key or PIN in force now
+  const [pin, setPin] = useState('');
+  const [again, setAgain] = useState('');
+  const [confirm, setConfirm] = useState(false);
+  const [done, setDone] = useState(null); // { destroyed }
+  const made = useRef(null); // { credentialId, secret }
+  const { busy, error, run } = useAction();
+  useForgetful(() => { setCurrent(''); setPin(''); setAgain(''); });
+
+  const submit = () => run(async () => {
+    const digits = checkedPin(pin, again);
+    const identity = session.identity;
+    const name = identity.codename;
+    if (changing && normalizePin(current) === digits) throw new Error('That is the PIN you already have.');
+    // The passkey step comes first: the phone only shows its prompt straight after a tap.
+    let credentialId;
+    let secret;
+    if (changing) {
+      ({ credentialId } = session.passkey);
+      ({ secret } = await usePasskey({ credentialId }));
+    } else {
+      if (!made.current) made.current = await createPasskey(name);
+      ({ credentialId } = made.current);
+      secret = await freshSecret(made.current);
+      if (!secret) {
+        setConfirm(true);
+        throw new Error(`Passkey created. One more glance to finish: tap CONFIRM WITH ${UNLOCK_CAPS}.`);
+      }
+    }
+    let prover = null;
+    let next;
+    let adopted = false;
+    try {
+      // An open safehouse is not enough to change the locks: the keys in force
+      // are made again from what the operative knows, and must come out the same.
+      try {
+        prover = changing ? await deriveIdentityFromPasskey(name, secret, current) : await deriveIdentity(name, current);
+      } catch { /* not a possible PIN or cover key */ }
+      if (!alive(identity)) return; // locked meanwhile: nothing was changed
+      if (!prover || !sameKeys(prover, identity)) {
+        const refusal = proofFailed(changing ? 'That is not your current PIN.' : 'That is not your cover key.');
+        if (refusal) throw refusal;
+        return; // third miss: the safehouse has locked
+      }
+      proofPassed();
+      next = await deriveIdentityFromPasskey(name, secret, digits);
+      if (!alive(identity)) return;
+      let res;
+      try {
+        res = await api.rotateKeys(prover, next);
+      } catch (e) {
+        // If the answer was lost on the way back, the station may already have
+        // the new keys (the old ones then stop working). Ask with the new ones.
+        if (e instanceof ApiError && e.code !== 'unauthorized') throw e;
+        try { await api.whoami(next); } catch { throw e; }
+        res = { destroyed: 0 };
+      }
+      adopted = true;
+      made.current = null;
+      await rekey(next, { credentialId });
+      setCurrent(''); setPin(''); setAgain('');
+      setDone(res);
+    } finally {
+      secret.fill(0);
+      wipeIdentity(prover);
+      if (!adopted) wipeIdentity(next);
+    }
+  });
+
+  if (done) {
+    return (
+      <section class="card card-paper">
+        <div><Stamp>RE-KEYED</Stamp></div>
+        <h1 class="paper-title">{changing ? 'New PIN in force.' : `${UNLOCK} and PIN in force.`}</h1>
+        <p class="paper-text">
+          {changing ? 'Your old PIN no longer opens anything.' : 'Your cover key no longer opens anything. From now on: your PIN, then a glance.'}
+          {' '}Your seal has changed, so tell your contact to expect a new one.
+          {done.destroyed > 0 && ` ${done.destroyed === 1 ? 'One package in flight was' : `${done.destroyed} packages in flight were`} destroyed; send again if it mattered.`}
+        </p>
+        <Btn onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+      </section>
+    );
+  }
+  return (
+    <section class="card card-dark">
+      <Wire text={changing
+        ? 'A new PIN means new keys. Anything still in flight to or from you will be destroyed.'
+        : `Trade the long cover key for a PIN and ${UNLOCK}. Same codename, same contacts, new keys: anything still in flight to or from you will be destroyed.`} />
+      {changing
+        ? <Field label="Current PIN" value={current} onInput={setCurrent} masked numeric maxLength={MAX_PIN + 4} />
+        : <Field label="Current cover key" value={current} onInput={setCurrent} masked maxLength={2000} action={<PasteButton onPaste={setCurrent} />} hint="One last time." />}
+      <Field label="New PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Not your phone's passcode.`} />
+      <Field label="New PIN, once more" value={again} onInput={setAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={submit} />
+      <Notice>{error}</Notice>
+      <Btn busy={busy} disabled={!current || !pin || !again} onClick={submit}>
+        {confirm ? `CONFIRM WITH ${UNLOCK_CAPS}` : changing ? 'CHANGE PIN' : `SWITCH TO ${UNLOCK_CAPS} + PIN`}
+      </Btn>
+      <button type="button" class="link link-block" onClick={() => go('home')}>← Back</button>
     </section>
   );
 }
