@@ -141,6 +141,7 @@ textarea.input { resize: vertical; min-height: 6rem; }
   -webkit-tap-highlight-color: transparent;
 }
 .btn-wide { width: 100%; }
+a.btn { display: flex; align-items: center; justify-content: center; box-sizing: border-box; text-align: center; text-decoration: none; }
 .btn:active:not(:disabled) { transform: translateY(1px) scale(0.995); }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .btn-primary { background: var(--signal); color: #06140b; box-shadow: 0 0 0 1px #0006 inset, 0 6px 18px rgba(143, 240, 180, 0.16); }
@@ -244,3 +245,6 @@ textarea.input { resize: vertical; min-height: 6rem; }
   .paper-burning, .paper-burning .ember, .paper-burning .message, .paper-burning .paper-head { animation-duration: 0.01s; }
   .btn, .meter span, .fuse-bar span { transition: none; }
 }
+
+/* the package link is shown for reference only; the buttons carry it */
+.package-small { max-height: 4.6rem; font-size: 0.6875rem; opacity: 0.7; }

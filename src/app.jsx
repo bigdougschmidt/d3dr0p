@@ -1,12 +1,12 @@
 // D3Dr0p web app. One page, no storage: keys live in memory only and are
 // wiped on lock, on idle and when the tab has been away too long.
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
-import { createClient } from '../core/client.js';
+import { ApiError, createClient } from '../core/client.js';
 import {
   deriveIdentity, wipeIdentity, passphraseProblem, normalizePassphrase, normalizeCodename,
   parseEnvelope, utf8, MIN_PASSPHRASE, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
-import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, Stamp, Wire } from './kit.jsx';
+import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, Stamp, TextButton, Wire } from './kit.jsx';
 import { BURN_METHODS, countersign, explain, suggestCodename, until, when } from './lingo.js';
 
 const api = createClient();
@@ -61,16 +61,29 @@ function useForgetful(clear) {
   }, []);
 }
 
+/**
+ * What the link that opened the app carried, if anything: an invitation code
+ * or a whole package. Both ride after the "#", which browsers never send to a
+ * server. The address bar is cleaned straight away.
+ */
+function readLink() {
+  const join = location.hash.match(/^#join=([A-Za-z0-9_-]{16,128})$/);
+  const pkg = location.hash.match(/^#(D3D1\.[0-9A-HJKMNP-TV-Z]{10}\.[A-Za-z0-9_-]{64,4000})$/);
+  if (join || pkg) history.replaceState(null, '', location.pathname);
+  return { invite: join ? join[1] : null, pkg: pkg ? pkg[1] : null };
+}
+
+/** The text that carries a package: a link back to this app with the package after the "#". */
+const packageLink = (envelope) => `${location.origin}/#${envelope}`;
+
 export function App() {
   const [session, setSession] = useState(null); // { identity, me }
-  const [view, setView] = useState(() => {
-    const m = location.hash.match(/^#join=([A-Za-z0-9_-]{16,128})$/);
-    if (m) {
-      history.replaceState(null, '', location.pathname); // keep the code out of the address bar
-      return { name: 'enlist', invite: m[1] };
-    }
-    return { name: 'gate' };
-  });
+  const [boot] = useState(readLink);
+  const [view, setView] = useState(() => (boot.invite ? { name: 'enlist', invite: boot.invite } : { name: 'gate' }));
+  // A package that arrived by link and has not been opened yet. Held in memory only.
+  const [pending, setPending] = useState(boot.pkg);
+  const pendingRef = useRef(pending);
+  pendingRef.current = pending;
   const [flash, setFlash] = useState('');
   const sessionRef = useRef(null);
   const openDropRef = useRef(null); // id of a revealed, not yet burned drop
@@ -130,10 +143,28 @@ export function App() {
 
   useEffect(() => { scrollTo(0, 0); }, [view.name]);
 
-  const enter = (identity, me, next = { name: 'home' }) => {
+  // A link tapped while the app is already open in this tab.
+  useEffect(() => {
+    const onHash = () => {
+      const link = readLink();
+      if (link.pkg) {
+        setPending(link.pkg);
+        // Never pull an open message, a draft or a freshly sealed package off
+        // the screen; the new package waits on the home screen instead.
+        if (sessionRef.current) setView((v) => (['revealed', 'compose', 'sealed'].includes(v.name) ? v : { name: 'retrieve' }));
+      } else if (link.invite && !sessionRef.current) {
+        setView({ name: 'enlist', invite: link.invite });
+      }
+    };
+    addEventListener('hashchange', onHash);
+    return () => removeEventListener('hashchange', onHash);
+  }, []);
+
+  const enter = (identity, me, next) => {
     setFlash('');
     setSession({ identity, me });
-    setView(next);
+    // Signing in from a package link opens that package: the sign-in is the proof of identity.
+    setView(next ?? (pendingRef.current ? { name: 'retrieve', auto: true } : { name: 'home' }));
   };
   const refreshMe = async () => {
     const me = await api.whoami(session.identity);
@@ -149,7 +180,8 @@ export function App() {
     setView({ name, ...extra });
   };
   const scrubReveal = () => setView((v) => (v.name === 'revealed' ? { ...v, drop: { ...v.drop, plaintext: '' } } : v));
-  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal };
+  const clearPending = () => setPending(null);
+  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending };
   const shown = !session && !PUBLIC_VIEWS.includes(view.name) ? 'gate' : view.name; // never a blank or stale screen when locked
 
   let screen;
@@ -159,12 +191,12 @@ export function App() {
     case 'home': screen = <Home {...ctx} />; break;
     case 'compose': screen = <Compose {...ctx} to={view.to} banner={view.banner} />; break;
     case 'sealed': screen = <Sealed {...ctx} drop={view.drop} />; break;
-    case 'retrieve': screen = <Retrieve {...ctx} />; break;
+    case 'retrieve': screen = <Retrieve {...ctx} auto={view.auto} />; break;
     case 'revealed': screen = <Revealed {...ctx} drop={view.drop} />; break;
     case 'burned': screen = <Burned {...ctx} receipt={view.receipt} from={view.from} />; break;
     case 'ledger': screen = <Ledger {...ctx} />; break;
     case 'recruit': screen = <Recruit {...ctx} />; break;
-    default: screen = <Gate flash={flash} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
+    default: screen = <Gate flash={flash} waiting={Boolean(pending)} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
   }
 
   return (
@@ -192,7 +224,7 @@ export function App() {
 
 // ---------------------------------------------------------------------------
 
-function Gate({ flash, onEnter, onEnlist }) {
+function Gate({ flash, waiting, onEnter, onEnlist }) {
   const [codename, setCodename] = useState('');
   const [key, setKey] = useState('');
   const [sign] = useState(countersign);
@@ -214,7 +246,7 @@ function Gate({ flash, onEnter, onEnlist }) {
         <Logo />
         <p class="tagline">Dead drops for the digitally discreet.</p>
       </div>
-      <Wire text={flash || 'Identify yourself.'} />
+      <Wire text={flash || (waiting ? 'A package is waiting. Identify yourself to open it.' : 'Identify yourself.')} />
       <Field label="Codename" value={codename} onInput={setCodename} maxLength={24} onEnter={submit} />
       <Field
         label="Cover key"
@@ -227,7 +259,7 @@ function Gate({ flash, onEnter, onEnlist }) {
         hint="Never stored, never sent. You enter it every time."
       />
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!codename || !key} onClick={submit}>ENTER THE SAFEHOUSE</Btn>
+      <Btn busy={busy} disabled={!codename || !key} onClick={submit}>{waiting ? 'ENTER & OPEN THE PACKAGE' : 'ENTER THE SAFEHOUSE'}</Btn>
       <button type="button" class="link link-block" onClick={onEnlist}>Holding an invitation? Report for enlistment →</button>
       <p class="countersign">Today's countersign: “{sign}”</p>
     </section>
@@ -313,7 +345,7 @@ function Briefing({ session, go }) {
   );
 }
 
-function Home({ session, go, refreshMe }) {
+function Home({ session, go, refreshMe, pending }) {
   const { me } = session;
   const [picked, setTarget] = useState('');
   // contacts can change after a refresh (a recruit just enlisted), so resolve the selection on every render
@@ -350,7 +382,8 @@ function Home({ session, go, refreshMe }) {
           ))}
         </div>
       )}
-      <Btn disabled={!target} onClick={() => go('compose', { to: target })}>MAKE A DROP</Btn>
+      {pending && <Btn onClick={() => go('retrieve')}>OPEN THE PACKAGE FROM YOUR LINK</Btn>}
+      <Btn kind={pending ? 'ghost' : 'primary'} disabled={!target} onClick={() => go('compose', { to: target })}>MAKE A DROP</Btn>
       <Btn kind="paper" onClick={() => go('retrieve')}>RETRIEVE A DROP</Btn>
       <div class="split">
         <Btn kind="ghost" onClick={() => go('ledger')}>BURN LEDGER</Btn>
@@ -419,15 +452,19 @@ function Compose({ session, go, alive, to, banner }) {
 
 function Sealed({ go, drop }) {
   const canShare = typeof navigator.share === 'function';
+  const link = packageLink(drop.envelope);
   return (
     <section class="card card-dark">
       <div class="masthead masthead-tight"><Stamp tone="green">SEALED</Stamp><span class="dropid">DROP {drop.dropId}</span></div>
-      <Wire text={`Package sealed. Carry it to ${drop.to} by text. To everyone else it is line noise.`} />
-      <pre class="package" aria-label="Encrypted package">{drop.envelope}</pre>
-      <CopyButton text={drop.envelope}>COPY PACKAGE</CopyButton>
-      {canShare && (
-        <Btn kind="paper" onClick={() => navigator.share({ text: drop.envelope }).catch(() => {})}>SEND VIA…</Btn>
-      )}
+      <Wire text={`Package sealed. Text it to ${drop.to}: one tap opens it on their side. To everyone else it is line noise.`} />
+      <TextButton text={link}>SEND BY TEXT</TextButton>
+      <div class="split">
+        <CopyButton text={link} kind="ghost">COPY LINK</CopyButton>
+        {canShare && (
+          <Btn kind="ghost" onClick={() => navigator.share({ text: link }).catch(() => {})}>SHARE…</Btn>
+        )}
+      </div>
+      <pre class="package package-small" aria-label="Encrypted package link">{link}</pre>
       <Rows items={[
         ['Burns unread in', until(drop.expiresAt)],
         ['Fragment seal', drop.fingerprint],
@@ -438,34 +475,62 @@ function Sealed({ go, drop }) {
   );
 }
 
-function Retrieve({ session, go, openDropRef, alive }) {
-  const [pkg, setPkg] = useState('');
+function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto }) {
+  const [pkg, setPkg] = useState(pending ?? '');
   const [key, setKey] = useState('');
   const { busy, error, run } = useAction();
 
+  /** Fetch the fragment (the burn clock starts here), decrypt, show. `signer` holds the keys to use. */
+  const open = async (signer, text) => {
+    const identity = session.identity;
+    let drop;
+    try {
+      drop = await api.revealDrop(signer, text, { contacts: session.me.contacts });
+    } catch (e) {
+      // a package that is gone for good should not keep being offered
+      if (e instanceof ApiError && (e.code === 'burned' || e.code === 'not_found')) clearPending();
+      throw e;
+    }
+    if (!alive(identity)) {
+      // The safehouse locked while the package was being opened: destroy it rather than show it.
+      await api.burnDrop(signer, drop.dropId).catch(() => {});
+      return;
+    }
+    openDropRef.current = drop.dropId;
+    clearPending();
+    setPkg(''); setKey('');
+    go('revealed', { drop });
+  };
+
   const reveal = () => run(async () => {
     parseEnvelope(pkg); // fail early, before the burn clock can start
-    // The cover key is demanded again for every reveal, even inside the safehouse.
+    // Inside the safehouse the cover key is demanded again for every reveal.
     const proof = await deriveIdentity(session.identity.codename, key);
     const same = proof.sigPub.every((b, i) => b === session.identity.sigPub[i]);
     if (!same) { wipeIdentity(proof); throw new Error('That is not your cover key.'); }
-    const identity = session.identity;
-    try {
-      const drop = await api.revealDrop(proof, pkg, { contacts: session.me.contacts });
-      if (!alive(identity)) {
-        // The safehouse locked while the package was being opened: destroy it rather than show it.
-        await api.burnDrop(proof, drop.dropId).catch(() => {});
-        return;
-      }
-      openDropRef.current = drop.dropId;
-      setPkg(''); setKey('');
-      go('revealed', { drop });
-    } finally { wipeIdentity(proof); }
+    try { await open(proof, pkg); } finally { wipeIdentity(proof); }
   });
 
+  // Arrived by tapping a package link and just signed in for it: that
+  // sign-in was the proof, so the package opens without asking again.
+  useEffect(() => {
+    if (!auto || !pending) return;
+    run(async () => {
+      parseEnvelope(pending);
+      // Its own copy of the keys, so a lock that lands mid-open can still burn the package.
+      const proof = { ...session.identity, encPriv: session.identity.encPriv.slice(), sigPriv: session.identity.sigPriv.slice() };
+      try { await open(proof, pending); } finally { wipeIdentity(proof); }
+    });
+  }, []);
+  // A link tapped while this screen is already showing fills the field.
+  useEffect(() => { if (pending) setPkg(pending); }, [pending]);
+
+  if (auto && pending && !error) {
+    return <section class="card card-dark"><Wire text="Opening the package…" /></section>;
+  }
   return (
     <section class="card card-dark">
-      <Wire text="Paste the package exactly as it arrived. Then prove it is really you." />
+      <Wire text={pending ? 'The package from your link is loaded. Prove it is really you.' : 'Paste the package or its link exactly as it arrived. Then prove it is really you.'} />
       <Field label="Package" value={pkg} onInput={setPkg} multiline rows={5} mono maxLength={8000} placeholder="D3D1.…" action={<PasteButton onPaste={setPkg} />} />
       <Field label="Cover key" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />
       <Notice>{error}</Notice>
@@ -644,8 +709,9 @@ function Recruit({ session, go, refreshMe }) {
       {fresh && fresh.kind === 'human' && (
         <div class="forged">
           <p class="hint">Text this link to your recruit. It is shown only once.</p>
-          <pre class="package">{link}</pre>
-          <CopyButton text={link}>COPY INVITATION LINK</CopyButton>
+          <TextButton text={link}>SEND INVITATION BY TEXT</TextButton>
+          <CopyButton text={link} kind="ghost">COPY INVITATION LINK</CopyButton>
+          <pre class="package package-small">{link}</pre>
         </div>
       )}
       {fresh && fresh.kind === 'agent' && (

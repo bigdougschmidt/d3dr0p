@@ -73,8 +73,8 @@ try {
   await chief.page.waitForFunction(() => [...document.querySelectorAll('input')].every((el) => el.value !== 'left-behind-key-that-should-not-linger-0123456789'));
 
   // --- founder enlists with the one-time founder invitation
-  await chief.page.goto(`${url}/#join=${founderInvite}`);
-  await chief.page.reload(); // hash-only navigation does not reload on its own
+  await chief.page.goto(`${url}/#join=${founderInvite}`); // same page, new hash: picked up without a reload
+  await chief.page.getByText('Invitation code').first().waitFor();
   assert.equal(new URL(chief.page.url()).hash, '', 'invitation code is removed from the address bar');
   assert.equal(await field(chief.page, 'Invitation code').inputValue(), founderInvite);
   await field(chief.page, 'Codename').fill('Night-Heron');
@@ -110,27 +110,30 @@ try {
   await snap(chief.page, '07-compose');
   await click(chief.page, 'ENCRYPT & SEAL');
   await chief.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  const pkg = (await chief.page.locator('.package').innerText()).trim();
+  const pkgLink = (await chief.page.locator('.package').innerText()).trim();
+  assert.ok(pkgLink.startsWith(`${url}/#D3D1.`), 'the package is a link back to the app');
+  const pkg = pkgLink.split('#')[1];
   assert.match(pkg, /^D3D1\.[0-9A-Z]{10}\.[A-Za-z0-9_-]+$/);
-  assert.ok(!pkg.includes('boathouse'));
+  assert.ok(!pkgLink.includes('boathouse'));
+  // one tap opens Messages with the link already typed in
+  const sms = await chief.page.getByRole('link', { name: 'SEND BY TEXT' }).getAttribute('href');
+  assert.equal(sms, `sms:&body=${encodeURIComponent(pkgLink)}`);
   await chief.page.waitForTimeout(700);
   await snap(chief.page, '08-sealed');
-  await click(chief.page, 'COPY PACKAGE');
-  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkg, 'copy button copies the package');
+  await click(chief.page, 'COPY LINK');
+  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkgLink, 'copy button copies the link');
   await click(chief.page, 'DONE · WIPE THIS SCREEN');
 
-  // --- asset comes back later: signs in fresh, is told a package waits
-  await asset.page.reload();
-  await signIn(asset.page, 'velvet-otter', KEY.asset);
-  await asset.page.getByText('A package is waiting for you').waitFor();
-  await click(asset.page, 'RETRIEVE A DROP');
-  await field(asset.page, 'Package').fill(`${pkg.slice(0, 50)}\n${pkg.slice(50)}`);
-  await field(asset.page, 'Cover key').fill(KEY.chief); // wrong key first
-  await click(asset.page, 'DECRYPT');
-  await asset.page.getByText('That is not your cover key.').waitFor();
+  // --- asset taps the link in the text: the app opens with the package
+  // loaded, the address bar is cleaned, and signing in opens it. No pasting.
+  await asset.page.goto('about:blank'); // as if the phone had put the tab away
+  await asset.page.goto(pkgLink);
+  await asset.page.getByText('A package is waiting. Identify yourself to open it.').waitFor();
+  assert.equal(new URL(asset.page.url()).hash, '', 'the package is removed from the address bar');
+  await snap(asset.page, '09-link-gate');
+  await field(asset.page, 'Codename').fill('velvet-otter');
   await field(asset.page, 'Cover key').fill(KEY.asset);
-  await snap(asset.page, '09-retrieve');
-  await click(asset.page, 'DECRYPT');
+  await click(asset.page, 'ENTER & OPEN THE PACKAGE');
   await asset.page.locator('.stamp', { hasText: 'EYES ONLY' }).waitFor();
   assert.equal(await asset.page.locator('.message').innerText(), secret);
   await asset.page.waitForTimeout(500);
@@ -150,7 +153,8 @@ try {
   await field(asset.page, 'Message for night-heron').fill('Understood. Blue folder, 9pm.');
   await click(asset.page, 'ENCRYPT & SEAL');
   await asset.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  const reply = (await asset.page.locator('.package').innerText()).trim();
+  const replyLink = (await asset.page.locator('.package').innerText()).trim();
+  const reply = replyLink.split('#')[1];
   await click(asset.page, 'DONE · WIPE THIS SCREEN');
 
   // --- chief: receipt shows the burn; then reads and burns the reply
@@ -161,9 +165,17 @@ try {
   await click(chief.page, 'SHRED THIS RECEIPT');
   await chief.page.getByText('No trail. As it should be.').waitFor();
   await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  await click(chief.page, 'RETRIEVE A DROP');
-  await field(chief.page, 'Package').fill(reply);
+  // a link tapped while the safehouse is already open loads the package, but
+  // inside the safehouse the cover key is still asked for (wrong one first)
+  await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply}`);
+  await chief.page.getByText('The package from your link is loaded.').waitFor();
+  assert.equal(new URL(chief.page.url()).hash, '');
+  assert.equal(await field(chief.page, 'Package').inputValue(), reply);
+  await field(chief.page, 'Cover key').fill(KEY.asset);
+  await click(chief.page, 'DECRYPT');
+  await chief.page.getByText('That is not your cover key.').waitFor();
   await field(chief.page, 'Cover key').fill(KEY.chief);
+  await snap(chief.page, '13b-retrieve');
   await click(chief.page, 'DECRYPT');
   await chief.page.getByText('Understood. Blue folder, 9pm.').waitFor();
   await click(chief.page, 'BURN AFTER READING');
@@ -172,8 +184,9 @@ try {
   await snap(chief.page, '14-burned');
 
   // --- the first package is ash: right phone, right key, still unreadable
+  // (pasting still works, and tolerates the whole link broken across lines)
   await click(asset.page, 'RETRIEVE A DROP');
-  await field(asset.page, 'Package').fill(pkg);
+  await field(asset.page, 'Package').fill(`${pkgLink.slice(0, 50)}\n${pkgLink.slice(50)}`);
   await field(asset.page, 'Cover key').fill(KEY.asset);
   await click(asset.page, 'DECRYPT');
   await asset.page.getByText('It may already be ash').waitFor();

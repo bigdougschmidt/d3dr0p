@@ -128,7 +128,9 @@ async function main(argv) {
         const ttl = flags.ttl ? (TTL[flags.ttl] ?? Number(flags.ttl)) : undefined;
         const message = rest.length ? rest.join(' ') : (await readStdin()).replace(/\n$/, '');
         const made = await op.drop(flags.to, message, ttl);
-        out = { package: made.envelope, drop_id: made.dropId, to: made.to, expires_at: made.expiresAt, fingerprint: made.fingerprint };
+        // `link` opens the package in the web app with one tap; `package` is the bare text for other agents.
+        const link = `${process.env.D3DR0P_URL.replace(/\/+$/, '')}/#${made.envelope}`;
+        out = { package: made.envelope, link, drop_id: made.dropId, to: made.to, expires_at: made.expiresAt, fingerprint: made.fingerprint };
         break;
       }
       case 'reveal': {

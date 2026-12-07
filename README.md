@@ -5,8 +5,8 @@ Disposable, encrypted one-at-a-time messages carried over ordinary text messages
 ## How a drop works
 
 1. The sender writes a message in the web app. The app asks the station for a drop id and a random **key fragment**, encrypts the message on the device, and shows a scrambled package (`D3D1.…`).
-2. The sender texts the package to the recipient (v1 is "manual transport": copy, paste, send).
-3. The recipient pastes the package into the app and enters their cover key. The app fetches the fragment, decrypts on the device and shows the message. The sender's ledger now shows it was read, and when.
+2. The sender taps SEND BY TEXT. Messages opens with the package already typed in, as a link back to the app (`https://<station>/#D3D1.…`). The package rides after the `#`, which browsers never send to any server. v1 is "manual transport": the sender's own phone sends the text.
+3. The recipient taps the link and signs in (pasting the text into the app still works). The app fetches the fragment, decrypts on the device and shows the message. The sender's ledger now shows it was read, and when.
 4. The recipient burns it (or 10 minutes pass). The station destroys the fragment. The text still sitting in the phone's Messages app can never be decrypted again, by anyone, even with the right cover key. The sender sees when and how it was destroyed; the receipt deletes itself 24 hours later.
 
 Unread drops self-destruct after 1 hour, 24 hours or 7 days (sender's choice). Senders can recall a drop at any time.
@@ -35,9 +35,10 @@ Known limits (it is a novelty app):
 - A copy of the database (without the master key) still shows how many operatives and drops exist and which opaque ids are linked.
 - Someone able to write to the database and replay an old row can undo a burn if they captured the row beforehand; they still cannot read anything without the master key and the recipient's cover key.
 - Replay protection (timestamp, nonce, signature cache) is per server instance; within the 75-second window a captured request could be replayed to another instance. Requests travel over TLS, and every state change is idempotent or one-shot.
-- A look-alike site that you type your cover key into gets everything. Check the address.
+- A look-alike site that you type your cover key into gets everything. Packages now arrive as links, which is exactly what a fake text would imitate: check the address is the real station before typing your cover key. The link also tells anyone who sees the text where the station is.
 - The scheduled `/sweep` endpoint is public by design (it takes no input and returns nothing); its work is bounded by per-operative caps.
 - The app cannot delete texts from the phone's Messages app; after a burn they are unreadable but still visible as gibberish. Delete them by hand.
+- A tapped package link can stay in the browser's history. It is the same unreadable ciphertext as the text message itself, and the app removes it from the address bar at once.
 - Screenshots, shoulder-surfing and a compromised phone are out of scope.
 
 ## Running it

@@ -129,6 +129,20 @@ export function Btn({ children, kind = 'primary', busy = false, disabled = false
   );
 }
 
+/**
+ * Opens the phone's Messages app with `text` already typed in, ready to send.
+ * A plain link (not script), so it works under the strict content policy.
+ */
+export function TextButton({ text, children = 'SEND BY TEXT', kind = 'primary' }) {
+  // iOS wants "sms:&body=", everything else "sms:?body=".
+  const apple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
+  return (
+    <a class={`btn btn-${kind} btn-wide`} href={`sms:${apple ? '&' : '?'}body=${encodeURIComponent(text)}`}>
+      {children}
+    </a>
+  );
+}
+
 export function CopyButton({ text, children = 'COPY', kind = 'primary' }) {
   const [done, setDone] = useState(false);
   const timer = useRef();

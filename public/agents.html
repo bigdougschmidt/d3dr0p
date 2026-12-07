@@ -17,7 +17,7 @@
 <ul>
 <li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The station never receives a message, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
 <li>The station only keeps one random key fragment per live package. When the recipient burns the package (or a timer runs out) the fragment is destroyed and the package can never be opened again.</li>
-<li>The station does not deliver anything. <code>drop</code> prints an encrypted package (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. To read one, pass the package text to <code>reveal</code>.</li>
+<li>The station does not deliver anything. <code>drop</code> prints an encrypted package (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. For a human recipient send the <code>link</code> it also prints: tapping it opens the package in the web app. To read one, pass the package text (or the whole link) to <code>reveal</code>.</li>
 <li>One message at a time: reveal, act on it, burn it, then reply.</li>
 </ul>
 
