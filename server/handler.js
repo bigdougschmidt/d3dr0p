@@ -25,6 +25,7 @@ const DEFAULT_TTL_S = 24 * 3600;
 const MAX_LIVE_DROPS = 20; // per sender, not yet burned
 const MAX_TRACKED_DROPS = 60; // per sender, including burn receipts awaiting their 24h purge
 const MAX_PENDING_INVITES = 10;
+const MAX_HANDLER_CIRCLE = 3; // a handler's contacts plus open invitations
 const MIN_FOUNDER_INVITE = 20;
 const SWEEP_MIN_INTERVAL_MS = 15 * 1000;
 // Cover-key guessing: after this many bad signatures for one codename the
@@ -111,19 +112,31 @@ export function createHandler({
   const operativeById = async (id) => openOperative((await backend.operativesByIds([id]))[0]);
 
   const channelKey = (a, b) => [a, b].sort().join('|');
+  // Rows in the channels table are one of two things, told apart only inside
+  // the sealed record: a link between two contacts ({ linked: true }), or the
+  // chief's sponsorship of a handler ({ sponsor: <chief id> }), which lets the
+  // chief see and retire the handler but carries no messages.
+  function channelInfo(row) {
+    try { return row ? vault.open('channel', channelKey(row.a, row.b), row.sealed) : null; } catch { return null; }
+  }
   /** A link counts only if the station itself sealed it. */
-  function channelIsGenuine(row) {
-    try { return vault.open('channel', channelKey(row.a, row.b), row.sealed).linked === true; } catch { return false; }
-  }
+  const channelIsGenuine = (row) => channelInfo(row)?.linked === true;
   async function linked(a, b) {
-    const row = await backend.getChannel(a, b);
-    return Boolean(row) && channelIsGenuine(row);
+    return channelIsGenuine(await backend.getChannel(a, b));
   }
-  async function contactsOf(me) {
-    const ids = (await backend.channelsOf(me.id)).filter(channelIsGenuine).map((c) => (c.a === me.id ? c.b : c.a));
-    const rows = await backend.operativesByIds(ids);
-    return rows.map(openOperative).sort((a, b) => a.codename.localeCompare(b.codename));
+  const byCodename = (a, b) => a.codename.localeCompare(b.codename);
+  /** Chiefs and handlers in good standing bring people in. */
+  const recruits = (op) => op?.role === 'admin' || op?.role === 'handler';
+  const others = async (me, rows) => (await backend.operativesByIds(rows.map((c) => (c.a === me.id ? c.b : c.a)))).map(openOperative).sort(byCodename);
+  /** Everyone this operative is tied to: contacts they can exchange drops with, and handlers they sponsor. */
+  async function circleOf(me) {
+    const rows = await backend.channelsOf(me.id);
+    return {
+      contacts: await others(me, rows.filter(channelIsGenuine)),
+      members: await others(me, rows.filter((r) => { const info = channelInfo(r); return info?.linked !== true && info?.sponsor === me.id; })),
+    };
   }
+  const contactsOf = async (me) => (await circleOf(me)).contacts;
 
   const dropIx = (dropId) => vault.index('drop', dropId);
   const dropBind = (row) => `${row.sender}|${row.recipient}`; // sender and recipient columns are authenticated
@@ -132,7 +145,9 @@ export function createHandler({
     ...vault.open('drop', row.id_ix, row.sealed, dropBind(row)),
   });
   const dropRecord = ({ ix, rev, sender, recipient, ...record }) => record;
-  const inviteOf = (row) => vault.open('invite', row.id, row.sealed, row.owner);
+  // An invitation is sealed to its owner and to its code: a database writer cannot hang one code on another invitation.
+  const inviteBind = (owner, codeIx) => `${owner}|${codeIx}`;
+  const inviteOf = (row) => vault.open('invite', row.id, row.sealed, inviteBind(row.owner, row.code_ix));
 
   /** Apply any deadline that has passed. Returns the same object if nothing is due. */
   function settle(d) {
@@ -199,11 +214,14 @@ export function createHandler({
     }
   }
 
+  /** How full a handler's circle is: contacts plus invitations still open. */
+  const circleSize = async (handler) => (await contactsOf(handler)).length + (await pendingInvites(handler)).length;
   async function pendingInvites(me) {
     const out = [];
     for (const row of await backend.invitesByOwner(me.id)) {
-      const inv = inviteOf(row);
-      if (Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
+      let inv = null;
+      try { inv = inviteOf(row); } catch { /* not one the station sealed for this code: treated as gone */ }
+      if (!inv || Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
       else out.push({ id: row.id, ...inv });
     }
     return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -272,7 +290,7 @@ export function createHandler({
     const key = me ? own : vault.index('strike-decoy', String(unb64u(own)[0] % STRIKE_DECOY_BUCKETS));
     const strike = await charge(key);
     const valid = verifyRequest(me ? me.sig_pub : DECOY_SIG_PUB, fields, sig); // always the same work
-    const ok = Boolean(me) && valid && !strike.locked;
+    const ok = Boolean(me) && me.role !== 'retired' && valid && !strike.locked;
     // A good request takes its strike back, and so does one refused by the
     // lock (otherwise the list would grow without bound). A wrong key leaves
     // its strike on file; it deletes nothing, but makes the same call.
@@ -334,14 +352,27 @@ export function createHandler({
       try { inv = inviteOf(peek); } catch { throw badInvite; }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
       useOnce(sig); // only requests carrying a real invitation are remembered
-      if (await backend.operativeByIndex(codenameIx)) throw taken; // only told to holders of a valid invitation
+      // "That codename is in use" is only told to holders of a valid
+      // invitation, and only a few times: each such answer is a strike against
+      // whoever issued the invitation (across all their invitations, so
+      // minting fresh ones buys nothing), and it cannot be used to sweep the
+      // station for codenames.
+      const probe = await charge(vault.index('strike-invite', peek.owner));
+      const exists = Boolean(await backend.operativeByIndex(codenameIx));
+      if (!exists || probe.locked) await backend.removeStrike(probe.id).catch(() => {});
+      if (probe.locked) throw badInvite;
+      if (exists) throw taken;
       const row = await backend.takeInvite(inviteIx); // atomic: exactly one enrolment can claim it
       if (!row) throw badInvite;
       // Trust the row that was actually claimed, not the earlier peek.
       try { inv = inviteOf(row); } catch { throw badInvite; }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
       const id = crypto.randomUUID();
-      const rec = record(inv.kind, 'operative');
+      // A handler's commission can only come from the chief; anything else makes a contact.
+      const owner = await operativeById(row.owner);
+      if (!recruits(owner)) throw badInvite;
+      const commission = inv.grant === 'handler' && owner.role === 'admin';
+      const rec = commission ? record('human', 'handler') : record(inv.kind, 'operative');
       try {
         await backend.insertOperative({ id, codename_ix: codenameIx, sealed: vault.seal('operative', id, rec) });
       } catch (e) {
@@ -351,7 +382,13 @@ export function createHandler({
         throw e;
       }
       try {
-        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id), { linked: true }));
+        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id), commission ? { linked: false, sponsor: row.owner } : { linked: true }));
+        // Look again with the tie on file: if the recruiter was retired
+        // meanwhile, or a handler slipped past the size of their circle by
+        // racing invitations against enrolments, this recruit does not stay.
+        const still = await operativeById(row.owner);
+        if (!recruits(still) || !(await backend.getChannel(row.owner, id))) throw badInvite;
+        if (still.role === 'handler' && (await circleSize(still)) > MAX_HANDLER_CIRCLE) throw badInvite;
       } catch (e) {
         // Never leave an operative behind who is linked to nobody and cannot be retired.
         await backend.removeOperative(id).catch(() => {});
@@ -362,8 +399,8 @@ export function createHandler({
 
     async '/whoami'(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText);
-      const [contacts, inbound] = await Promise.all([
-        contactsOf(me),
+      const [{ contacts, members }, inbound] = await Promise.all([
+        circleOf(me),
         backend.dropsByRecipient(me.id).then(settleRows),
       ]);
       return json(200, {
@@ -371,6 +408,9 @@ export function createHandler({
         role: me.role,
         kind: me.kind,
         contacts: contacts.map((c) => ({ codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub })),
+        // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
+        ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename })) } : {}),
+        ...(me.role === 'handler' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.length + (await pendingInvites(me)).length } } : {}),
         inbound_live: inbound.filter((d) => !d.burned_at).length,
         transport: carrier.name,
         server_time: iso(now()),
@@ -379,17 +419,35 @@ export function createHandler({
 
     async '/invites/create'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (me.role !== 'admin') throw new HttpError(403, 'forbidden', 'Only the station chief can recruit.');
-      const kind = body.kind === 'agent' ? 'agent' : 'human';
+      if (!recruits(me)) throw new HttpError(403, 'forbidden', 'Only a station chief or a handler can recruit.');
+      // 'contact': the recruit can exchange drops with whoever invited them.
+      // 'handler': chief only; the recruit gets a circle of their own instead.
+      const grant = body.grant === 'handler' ? 'handler' : 'contact';
+      if (grant === 'handler' && me.role !== 'admin') throw new HttpError(403, 'forbidden', 'Only the station chief can commission a handler.');
+      const kind = grant === 'contact' && body.kind === 'agent' ? 'agent' : 'human';
       const label = typeof body.label === 'string' ? body.label.trim().slice(0, 40) || null : null;
-      if ((await pendingInvites(me)).length >= MAX_PENDING_INVITES) {
-        throw new HttpError(429, 'too_many', 'Too many open invitations. Revoke one first.');
-      }
+      const full = async (extra) => {
+        const open = (await pendingInvites(me)).length + extra;
+        if (open > MAX_PENDING_INVITES) return new HttpError(429, 'too_many', 'Too many open invitations. Revoke one first.');
+        if (me.role === 'handler' && open + (await contactsOf(me)).length > MAX_HANDLER_CIRCLE) {
+          return new HttpError(429, 'circle_full', `A handler's circle holds ${MAX_HANDLER_CIRCLE}, open invitations included.`);
+        }
+        return null;
+      };
+      const before = await full(1);
+      if (before) throw before;
       const code = randomToken(18);
       const id = crypto.randomUUID();
-      const inv = { kind, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
-      await backend.insertInvite({ id, code_ix: vault.index('invite', code), owner: me.id, sealed: vault.seal('invite', id, inv, me.id) });
-      return json(201, { id, code, kind, label, expires_at: inv.expires_at });
+      const inv = { kind, grant, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
+      const codeIx = vault.index('invite', code);
+      await backend.insertInvite({ id, code_ix: codeIx, owner: me.id, sealed: vault.seal('invite', id, inv, inviteBind(me.id, codeIx)) });
+      // Count again with this invitation on file: parallel requests cannot slip past the limits together.
+      const after = await full(0);
+      if (after) {
+        await backend.removeInvite(id, me.id);
+        throw after;
+      }
+      return json(201, { id, code, kind, grant, label, expires_at: inv.expires_at });
     },
 
     async '/invites/list'(req, route, bodyText) {
@@ -409,14 +467,37 @@ export function createHandler({
     // Their identity, links, pending drops and receipts are all deleted.
     async '/operatives/retire'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (me.role !== 'admin') throw new HttpError(403, 'forbidden', 'Only the station chief can retire an operative.');
+      if (!recruits(me)) throw new HttpError(403, 'forbidden', 'Only a station chief or a handler can retire an operative.');
       const name = String(body.codename ?? '').toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      if (!target || target.id === me.id || !(await linked(me.id, target.id))) {
-        throw new HttpError(404, 'no_such_contact', 'You have no contact by that codename.');
+      const tie = target && target.id !== me.id ? channelInfo(await backend.getChannel(me.id, target.id)) : null;
+      // A recruiter may retire a contact they recruited; the chief may also retire a handler they commissioned.
+      const contact = tie?.linked === true && target.role === 'operative';
+      const member = me.role === 'admin' && tie?.linked !== true && tie?.sponsor === me.id && (target.role === 'handler' || target.role === 'retired');
+      if (!contact && !member) throw new HttpError(404, 'no_such_contact', 'You have no contact by that codename.');
+      let also = 0;
+      if (member) {
+        // A handler takes their circle with them: nobody is left behind linked
+        // to no one. First the handler is marked retired, which stops them
+        // signing in and makes any enrolment still in flight undo itself (it
+        // looks at its recruiter again after filing its tie, so one that got
+        // past that look is already in the list taken below). The handler's
+        // own row goes last: if anything fails on the way, the chief still
+        // sees the handler and can retire them again.
+        if (target.role !== 'retired') {
+          const [row] = await backend.operativesByIds([target.id]);
+          const { id, ...record } = openOperative(row) ?? {};
+          if (!id || !(await backend.updateOperative(id, vault.seal('operative', id, { ...record, role: 'retired' }), row.sealed))) {
+            throw new HttpError(409, 'conflict', 'That handler changed while this was on its way. Try again.');
+          }
+        }
+        for (const inv of await backend.invitesByOwner(target.id)) await backend.removeInvite(inv.id, target.id);
+        for (const c of (await contactsOf(target)).filter((x) => x.role === 'operative')) { await backend.removeOperative(c.id); also++; }
+        await backend.removeOperative(target.id);
+      } else {
+        await backend.removeOperative(target.id);
       }
-      await backend.removeOperative(target.id);
-      return json(200, { retired: target.codename });
+      return json(200, { retired: target.codename, also });
     },
 
     // Replace this operative's keys (moving to a passkey, changing a PIN).

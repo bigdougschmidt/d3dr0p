@@ -3425,6 +3425,7 @@ var DEFAULT_TTL_S = 24 * 3600;
 var MAX_LIVE_DROPS = 20;
 var MAX_TRACKED_DROPS = 60;
 var MAX_PENDING_INVITES = 10;
+var MAX_HANDLER_CIRCLE = 3;
 var MIN_FOUNDER_INVITE = 20;
 var SWEEP_MIN_INTERVAL_MS = 15 * 1e3;
 var THROTTLE_MAX_FAILURES = 10;
@@ -3499,22 +3500,31 @@ function createHandler({
   }
   const operativeById = async (id) => openOperative((await backend.operativesByIds([id]))[0]);
   const channelKey = (a, b) => [a, b].sort().join("|");
-  function channelIsGenuine(row) {
+  function channelInfo(row) {
     try {
-      return vault.open("channel", channelKey(row.a, row.b), row.sealed).linked === true;
+      return row ? vault.open("channel", channelKey(row.a, row.b), row.sealed) : null;
     } catch {
-      return false;
+      return null;
     }
   }
+  const channelIsGenuine = (row) => channelInfo(row)?.linked === true;
   async function linked(a, b) {
-    const row = await backend.getChannel(a, b);
-    return Boolean(row) && channelIsGenuine(row);
+    return channelIsGenuine(await backend.getChannel(a, b));
   }
-  async function contactsOf(me) {
-    const ids = (await backend.channelsOf(me.id)).filter(channelIsGenuine).map((c) => c.a === me.id ? c.b : c.a);
-    const rows = await backend.operativesByIds(ids);
-    return rows.map(openOperative).sort((a, b) => a.codename.localeCompare(b.codename));
+  const byCodename = (a, b) => a.codename.localeCompare(b.codename);
+  const recruits = (op) => op?.role === "admin" || op?.role === "handler";
+  const others = async (me, rows) => (await backend.operativesByIds(rows.map((c) => c.a === me.id ? c.b : c.a))).map(openOperative).sort(byCodename);
+  async function circleOf(me) {
+    const rows = await backend.channelsOf(me.id);
+    return {
+      contacts: await others(me, rows.filter(channelIsGenuine)),
+      members: await others(me, rows.filter((r) => {
+        const info = channelInfo(r);
+        return info?.linked !== true && info?.sponsor === me.id;
+      }))
+    };
   }
+  const contactsOf = async (me) => (await circleOf(me)).contacts;
   const dropIx = (dropId) => vault.index("drop", dropId);
   const dropBind = (row) => `${row.sender}|${row.recipient}`;
   const openDropRow = (row) => ({
@@ -3525,7 +3535,8 @@ function createHandler({
     ...vault.open("drop", row.id_ix, row.sealed, dropBind(row))
   });
   const dropRecord = ({ ix, rev, sender, recipient, ...record }) => record;
-  const inviteOf = (row) => vault.open("invite", row.id, row.sealed, row.owner);
+  const inviteBind = (owner, codeIx) => `${owner}|${codeIx}`;
+  const inviteOf = (row) => vault.open("invite", row.id, row.sealed, inviteBind(row.owner, row.code_ix));
   function settle(d) {
     if (d.burned_at) return d;
     if (!d.opened_at && Date.parse(d.expires_at) <= now()) {
@@ -3586,11 +3597,16 @@ function createHandler({
       if (strikeAge(row) >= THROTTLE_WINDOW_MS) await backend.removeStrike(row.id);
     }
   }
+  const circleSize = async (handler2) => (await contactsOf(handler2)).length + (await pendingInvites(handler2)).length;
   async function pendingInvites(me) {
     const out = [];
     for (const row of await backend.invitesByOwner(me.id)) {
-      const inv = inviteOf(row);
-      if (Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
+      let inv = null;
+      try {
+        inv = inviteOf(row);
+      } catch {
+      }
+      if (!inv || Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
       else out.push({ id: row.id, ...inv });
     }
     return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
@@ -3638,7 +3654,7 @@ function createHandler({
     const key = me ? own : vault.index("strike-decoy", String(unb64u(own)[0] % STRIKE_DECOY_BUCKETS));
     const strike = await charge(key);
     const valid = verifyRequest(me ? me.sig_pub : DECOY_SIG_PUB, fields, sig);
-    const ok = Boolean(me) && valid && !strike.locked;
+    const ok = Boolean(me) && me.role !== "retired" && valid && !strike.locked;
     const refund = ok || strike.locked ? strike.id : crypto.randomUUID();
     await backend.removeStrike(refund).catch(() => backend.removeStrike(refund)).catch(() => {
     });
@@ -3696,7 +3712,12 @@ function createHandler({
       }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
       useOnce(sig);
-      if (await backend.operativeByIndex(codenameIx)) throw taken;
+      const probe = await charge(vault.index("strike-invite", peek.owner));
+      const exists = Boolean(await backend.operativeByIndex(codenameIx));
+      if (!exists || probe.locked) await backend.removeStrike(probe.id).catch(() => {
+      });
+      if (probe.locked) throw badInvite;
+      if (exists) throw taken;
       const row = await backend.takeInvite(inviteIx);
       if (!row) throw badInvite;
       try {
@@ -3706,7 +3727,10 @@ function createHandler({
       }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
       const id = crypto.randomUUID();
-      const rec = record(inv.kind, "operative");
+      const owner = await operativeById(row.owner);
+      if (!recruits(owner)) throw badInvite;
+      const commission = inv.grant === "handler" && owner.role === "admin";
+      const rec = commission ? record("human", "handler") : record(inv.kind, "operative");
       try {
         await backend.insertOperative({ id, codename_ix: codenameIx, sealed: vault.seal("operative", id, rec) });
       } catch (e) {
@@ -3714,7 +3738,10 @@ function createHandler({
         throw e;
       }
       try {
-        await backend.insertChannel(row.owner, id, vault.seal("channel", channelKey(row.owner, id), { linked: true }));
+        await backend.insertChannel(row.owner, id, vault.seal("channel", channelKey(row.owner, id), commission ? { linked: false, sponsor: row.owner } : { linked: true }));
+        const still = await operativeById(row.owner);
+        if (!recruits(still) || !await backend.getChannel(row.owner, id)) throw badInvite;
+        if (still.role === "handler" && await circleSize(still) > MAX_HANDLER_CIRCLE) throw badInvite;
       } catch (e) {
         await backend.removeOperative(id).catch(() => {
         });
@@ -3724,8 +3751,8 @@ function createHandler({
     },
     async "/whoami"(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText);
-      const [contacts, inbound] = await Promise.all([
-        contactsOf(me),
+      const [{ contacts, members }, inbound] = await Promise.all([
+        circleOf(me),
         backend.dropsByRecipient(me.id).then(settleRows)
       ]);
       return json(200, {
@@ -3733,6 +3760,9 @@ function createHandler({
         role: me.role,
         kind: me.kind,
         contacts: contacts.map((c) => ({ codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub })),
+        // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
+        ...me.role === "admin" ? { members: members.map((m) => ({ codename: m.codename })) } : {},
+        ...me.role === "handler" ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.length + (await pendingInvites(me)).length } } : {},
         inbound_live: inbound.filter((d) => !d.burned_at).length,
         transport: carrier.name,
         server_time: iso(now())
@@ -3740,17 +3770,32 @@ function createHandler({
     },
     async "/invites/create"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (me.role !== "admin") throw new HttpError(403, "forbidden", "Only the station chief can recruit.");
-      const kind = body.kind === "agent" ? "agent" : "human";
+      if (!recruits(me)) throw new HttpError(403, "forbidden", "Only a station chief or a handler can recruit.");
+      const grant = body.grant === "handler" ? "handler" : "contact";
+      if (grant === "handler" && me.role !== "admin") throw new HttpError(403, "forbidden", "Only the station chief can commission a handler.");
+      const kind = grant === "contact" && body.kind === "agent" ? "agent" : "human";
       const label = typeof body.label === "string" ? body.label.trim().slice(0, 40) || null : null;
-      if ((await pendingInvites(me)).length >= MAX_PENDING_INVITES) {
-        throw new HttpError(429, "too_many", "Too many open invitations. Revoke one first.");
-      }
+      const full = async (extra) => {
+        const open = (await pendingInvites(me)).length + extra;
+        if (open > MAX_PENDING_INVITES) return new HttpError(429, "too_many", "Too many open invitations. Revoke one first.");
+        if (me.role === "handler" && open + (await contactsOf(me)).length > MAX_HANDLER_CIRCLE) {
+          return new HttpError(429, "circle_full", `A handler's circle holds ${MAX_HANDLER_CIRCLE}, open invitations included.`);
+        }
+        return null;
+      };
+      const before = await full(1);
+      if (before) throw before;
       const code = randomToken(18);
       const id = crypto.randomUUID();
-      const inv = { kind, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
-      await backend.insertInvite({ id, code_ix: vault.index("invite", code), owner: me.id, sealed: vault.seal("invite", id, inv, me.id) });
-      return json(201, { id, code, kind, label, expires_at: inv.expires_at });
+      const inv = { kind, grant, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
+      const codeIx = vault.index("invite", code);
+      await backend.insertInvite({ id, code_ix: codeIx, owner: me.id, sealed: vault.seal("invite", id, inv, inviteBind(me.id, codeIx)) });
+      const after = await full(0);
+      if (after) {
+        await backend.removeInvite(id, me.id);
+        throw after;
+      }
+      return json(201, { id, code, kind, grant, label, expires_at: inv.expires_at });
     },
     async "/invites/list"(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText);
@@ -3766,14 +3811,32 @@ function createHandler({
     // Their identity, links, pending drops and receipts are all deleted.
     async "/operatives/retire"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (me.role !== "admin") throw new HttpError(403, "forbidden", "Only the station chief can retire an operative.");
+      if (!recruits(me)) throw new HttpError(403, "forbidden", "Only a station chief or a handler can retire an operative.");
       const name = String(body.codename ?? "").toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      if (!target || target.id === me.id || !await linked(me.id, target.id)) {
-        throw new HttpError(404, "no_such_contact", "You have no contact by that codename.");
+      const tie = target && target.id !== me.id ? channelInfo(await backend.getChannel(me.id, target.id)) : null;
+      const contact = tie?.linked === true && target.role === "operative";
+      const member = me.role === "admin" && tie?.linked !== true && tie?.sponsor === me.id && (target.role === "handler" || target.role === "retired");
+      if (!contact && !member) throw new HttpError(404, "no_such_contact", "You have no contact by that codename.");
+      let also = 0;
+      if (member) {
+        if (target.role !== "retired") {
+          const [row] = await backend.operativesByIds([target.id]);
+          const { id, ...record } = openOperative(row) ?? {};
+          if (!id || !await backend.updateOperative(id, vault.seal("operative", id, { ...record, role: "retired" }), row.sealed)) {
+            throw new HttpError(409, "conflict", "That handler changed while this was on its way. Try again.");
+          }
+        }
+        for (const inv of await backend.invitesByOwner(target.id)) await backend.removeInvite(inv.id, target.id);
+        for (const c of (await contactsOf(target)).filter((x) => x.role === "operative")) {
+          await backend.removeOperative(c.id);
+          also++;
+        }
+        await backend.removeOperative(target.id);
+      } else {
+        await backend.removeOperative(target.id);
       }
-      await backend.removeOperative(target.id);
-      return json(200, { retired: target.codename });
+      return json(200, { retired: target.codename, also });
     },
     // Replace this operative's keys (moving to a passkey, changing a PIN).
     // Signed with the current key like any request, and carrying a proof made

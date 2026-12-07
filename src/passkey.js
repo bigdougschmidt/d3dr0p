@@ -15,8 +15,14 @@ export const UNLOCK = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'Face ID' :
 const dec = new TextDecoder('utf-8', { fatal: true });
 const PRF = { prf: { eval: { first: PASSKEY_PRF_INPUT } } };
 
+/** iPhone browsers other than Safari handle passkeys their own way; the app is only proven in Safari there. */
+export const OTHER_IOS_BROWSER = /iPhone|iPad|iPod/.test(navigator.userAgent) && /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo|GSA\//.test(navigator.userAgent);
+
 function problem(e) {
-  if (e?.name === 'NotAllowedError') return new Error(`${UNLOCK === 'Face ID' ? 'Face ID' : 'The passkey prompt'} was cancelled or timed out. Try again.`);
+  if (e?.name === 'NotAllowedError') {
+    // `cancelled` lets a screen add its own advice (at the door: this phone may never have been set up)
+    return Object.assign(new Error(`${UNLOCK === 'Face ID' ? 'Face ID' : 'The passkey prompt'} was cancelled or timed out. Try again.`), { cancelled: true });
+  }
   if (e?.name === 'SecurityError') return new Error('Passkeys cannot be used on this address.');
   if (e?.name === 'InvalidStateError') return new Error('This device already holds a passkey for that codename.');
   return e instanceof Error ? e : new Error('The passkey could not be used.');

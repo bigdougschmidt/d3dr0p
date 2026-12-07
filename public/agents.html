@@ -62,7 +62,7 @@ op.close();                                       // wipes the keys from memory<
 <thead><tr><th>Endpoint</th><th>Body</th><th>Returns</th></tr></thead>
 <tbody>
 <tr><td><code>/enroll</code></td><td><code>invite, codename, enc_pub, sig_pub</code></td><td><code>codename, role, kind</code></td></tr>
-<tr><td><code>/whoami</code></td><td>none</td><td>identity, <code>contacts[]</code> with public keys, <code>inbound_live</code></td></tr>
+<tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>contacts[]</code> with public keys, <code>inbound_live</code></td></tr>
 <tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code>, optional <code>to_enc_pub</code></td><td><code>drop_id, fragment, expires_at, to</code>; <code>409 stale_contact</code> if <code>to_enc_pub</code> is no longer the recipient's key (fetch <code>/whoami</code> again, check the new seal)</td></tr>
 <tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, opened_at, burn_deadline</code>; <code>410 burned</code> once destroyed</td></tr>
 <tr><td><code>/drops/burn</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (recipient only)</td></tr>

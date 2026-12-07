@@ -6,7 +6,7 @@ import {
   deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, passphraseProblem, pinProblem, normalizePassphrase,
   normalizePin, normalizeCodename, parseEnvelope, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
-import { UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
+import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
 import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, Stamp, TextButton, Wire } from './kit.jsx';
 import { BURN_METHODS, countersign, explain, suggestCodename, until, when } from './lingo.js';
 
@@ -21,6 +21,12 @@ const PUBLIC_VIEWS = ['gate', 'enlist'];
 const UNLOCK_CAPS = UNLOCK.toUpperCase();
 /** A private copy of an identity's keys, for one operation that must outlive a lock. */
 const copyIdentity = (id) => ({ ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice() });
+const RANK = { admin: 'station chief', handler: 'handler', operative: 'operative' };
+/** Chiefs and handlers bring people in; operatives do not. */
+const recruits = (me) => me.role === 'admin' || me.role === 'handler';
+const SafariNote = () => (OTHER_IOS_BROWSER
+  ? <p class="banner">On iPhone, {UNLOCK} sign-in is only proven in Safari. If it misbehaves in this browser, open this page in Safari.</p>
+  : null);
 const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
 const TTLS = [
   { label: '1 hour', seconds: 3600 },
@@ -239,7 +245,7 @@ export function App() {
           </button>
           <span class="bar-who">
             <span class="bar-name">{session.me.codename}</span>
-            <span class="bar-role">{session.me.role === 'admin' ? 'station chief' : 'operative'}</span>
+            <span class="bar-role">{RANK[session.me.role] ?? 'operative'}</span>
           </span>
           <button type="button" class="btn btn-ghost btn-lock" onClick={() => lock('Safehouse locked.')}>LOCK</button>
         </header>
@@ -264,6 +270,7 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
   const { busy, error, run, setError } = useAction();
   useForgetful(() => { setKey(''); setPin(''); });
   const go = waiting ? 'ENTER & OPEN THE PACKAGE' : 'ENTER THE SAFEHOUSE';
+  const signIn = waiting ? 'SIGN IN & OPEN THE PACKAGE' : `SIGN IN WITH ${UNLOCK_CAPS}`;
 
   // Passkey: the device hands over the codename and a secret after Face ID;
   // the PIN turns that secret into the keys. Nothing else is typed.
@@ -272,7 +279,18 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
     if (!/^\d+$/.test(digits) || digits.length < MIN_PIN || digits.length > MAX_PIN) {
       throw new Error(`Enter your PIN first (${MIN_PIN} to ${MAX_PIN} digits).`);
     }
-    const { codename: name, credentialId, secret } = await usePasskey();
+    let found;
+    try {
+      found = await usePasskey();
+    } catch (e) {
+      // The phone's own sheet (QR code, security key...) is what appears when
+      // it holds no D3Dr0p passkey: say so, and point at the way in.
+      if (e.cancelled) {
+        throw new Error(`No D3Dr0p passkey answered on this phone. If this phone has never been set up, use SET UP THIS PHONE below: the QR code and security key choices your phone offers cannot help. If you only cancelled, try again.`);
+      }
+      throw e;
+    }
+    const { codename: name, credentialId, secret } = found;
     let identity;
     try {
       if (!name) throw new Error('That passkey does not belong to a D3Dr0p operative.');
@@ -305,8 +323,10 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
         <p class="tagline">Dead drops for the digitally discreet.</p>
       </div>
       <Wire text={flash || (waiting ? 'A package is waiting. Identify yourself to open it.' : 'Identify yourself.')} />
+      <SafariNote />
       {mode === 'passkey' ? (
         <>
+          <h2 class="subhead">Already set up on this phone</h2>
           <Field
             label="PIN"
             value={pin}
@@ -315,10 +335,15 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
             numeric
             maxLength={MAX_PIN + 4}
             onEnter={unlock}
-            hint={`Then ${UNLOCK} does the rest. The PIN is never stored and never sent.`}
+            hint={`Your PIN, then ${UNLOCK}. The PIN is never stored and never sent.`}
           />
           <Notice>{error}</Notice>
-          <Btn busy={busy} disabled={!pin} onClick={unlock}>{go}</Btn>
+          <Btn busy={busy} disabled={!pin} onClick={unlock}>{signIn}</Btn>
+          <div class="door-new">
+            <h2 class="subhead">First time on this phone</h2>
+            <p class="hint">You need an invitation. It arrives as a link in a text message: tap it, or paste its code on the next screen, and this phone is ready in a minute.</p>
+            <Btn kind="ghost" onClick={onEnlist}>SET UP THIS PHONE</Btn>
+          </div>
           <button type="button" class="link link-block" onClick={() => { setMode('coverkey'); setError(''); }}>Signed up with a cover key? Use it instead →</button>
         </>
       ) : (
@@ -339,13 +364,16 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
           {passkeysAvailable() && (
             <button type="button" class="link link-block" onClick={() => { setMode('passkey'); setError(''); }}>← Use {UNLOCK} and a PIN</button>
           )}
+          <button type="button" class="link link-block" onClick={onEnlist}>Holding an invitation? Report for enlistment →</button>
         </>
       )}
-      <button type="button" class="link link-block" onClick={onEnlist}>Holding an invitation? Report for enlistment →</button>
       <p class="countersign">Today's countersign: “{sign}”</p>
     </section>
   );
 }
+
+/** The invitation code out of whatever was typed or pasted: the bare code, or a whole text message with the link in it. */
+const inviteFrom = (text) => (text.match(/#join=([A-Za-z0-9_-]{16,128})/)?.[1] ?? text.trim());
 
 /** Two PIN fields and the rule they must satisfy; throws a readable error. */
 function checkedPin(pin, again) {
@@ -458,7 +486,16 @@ function Enlist({ invite: initial, onDone, onBack }) {
       <Wire text={passkey
         ? `A new recruit. Keep the codename or change it, choose a PIN, and ${UNLOCK} does the rest. We never learn your PIN, so we can never remind you of it.`
         : 'A new recruit. Choose a codename and a cover key. We never learn your cover key, so we can never remind you of it.'} />
-      <Field label="Invitation code" value={invite} onInput={setInvite} maxLength={128} mono action={<PasteButton onPaste={(t) => setInvite(t.trim())} />} />
+      <SafariNote />
+      <Field
+        label="Invitation code"
+        value={invite}
+        onInput={(v) => setInvite(inviteFrom(v))}
+        maxLength={300}
+        mono
+        action={<PasteButton onPaste={(t) => setInvite(inviteFrom(t))} />}
+        hint={invite ? undefined : 'No invitation? It comes as a link by text from whoever is bringing you in. Tap that link, or paste it here.'}
+      />
       <Field
         label="Codename"
         value={codename}
@@ -516,7 +553,7 @@ function Enlist({ invite: initial, onDone, onBack }) {
 }
 
 function Briefing({ session, go }) {
-  const chief = session.me.role === 'admin';
+  const chief = recruits(session.me);
   return (
     <section class="card card-paper">
       <Stamp>BRIEFING</Stamp>
@@ -539,7 +576,7 @@ function Home({ session, go, refreshMe, pending }) {
   const target = me.contacts.some((c) => c.codename === picked) ? picked : (me.contacts[0]?.codename ?? '');
   const { error, run } = useAction();
   useEffect(() => { run(refreshMe); }, []);
-  const chief = me.role === 'admin';
+  const chief = recruits(me);
   const waiting = me.inbound_live;
   const status = me.contacts.length === 0
     ? (chief ? 'The safehouse is yours. You have no contacts yet: recruit one.' : 'Your handler has gone quiet. Stand by.')
@@ -891,20 +928,28 @@ function Ledger({ session, go }) {
 }
 
 function Recruit({ session, go, refreshMe }) {
+  const { me } = session;
+  const admin = me.role === 'admin';
   const [retiring, setRetiring] = useState('');
-  const [kind, setKind] = useState('human');
+  const [what, setWhat] = useState('person'); // person | agent | handler
   const [label, setLabel] = useState('');
   const [fresh, setFresh] = useState(null);
   const [pending, setPending] = useState([]);
   const { busy, error, run } = useAction();
-  const reload = async () => setPending((await api.listInvites(session.identity)).invites);
+  const reload = async () => {
+    setPending((await api.listInvites(session.identity)).invites);
+    await refreshMe(); // a recruit may have enlisted, or a place in the circle changed
+  };
   useEffect(() => { run(reload); }, []);
 
   const forge = () => run(async () => {
-    setFresh(await api.createInvite(session.identity, { kind, label }));
+    setFresh(await api.createInvite(session.identity, what === 'handler' ? { grant: 'handler', label } : { kind: what === 'agent' ? 'agent' : 'human', label }));
     setLabel('');
     await reload();
   });
+  const retire = (codename) => (retiring === codename
+    ? run(async () => { await api.retireOperative(session.identity, codename); setRetiring(''); await refreshMe(); })
+    : setRetiring(codename));
   const link = fresh && `${location.origin}/#join=${fresh.code}`;
   const agentSetup = fresh && [
     `curl -fsSO ${location.origin}/agent/d3dr0p.mjs`,
@@ -913,22 +958,28 @@ function Recruit({ session, go, refreshMe }) {
     "export D3DR0P_PASSPHRASE='<40+ characters, kept secret>'",
     `node d3dr0p.mjs enroll --invite ${fresh.code}`,
   ].join('\n');
+  const choices = [['person', 'My contact'], ['agent', 'An AI agent'], ...(admin ? [['handler', 'A new handler']] : [])];
+  const left = me.circle ? me.circle.max - me.circle.used : null;
+  const wire = what === 'handler'
+    ? 'Commission a handler. They get a safehouse of their own and may recruit up to three contacts. You will not exchange drops with them or see who they bring in; you can only retire them.'
+    : 'Forge a one-time invitation. It works once, for seven days, and links the recruit to you alone.';
 
   return (
     <section class="card card-dark">
       <div class="masthead masthead-tight"><Stamp tone="amber">RECRUITMENT</Stamp></div>
-      <Wire text="Forge a one-time invitation. It works once, for seven days, and links the recruit to you alone." />
+      <Wire text={wire} />
       <div class="chips" role="radiogroup" aria-label="Recruit type">
-        {[['human', 'A person'], ['agent', 'An AI agent']].map(([k, name]) => (
-          <button type="button" role="radio" aria-checked={kind === k} class={`chip ${kind === k ? 'chip-on' : ''}`} key={k} onClick={() => { setKind(k); setFresh(null); }}>{name}</button>
+        {choices.map(([k, name]) => (
+          <button type="button" role="radio" aria-checked={what === k} class={`chip ${what === k ? 'chip-on' : ''}`} key={k} onClick={() => { setWhat(k); setFresh(null); }}>{name}</button>
         ))}
       </div>
+      {left !== null && <p class="hint">{left > 0 ? `${left} of ${me.circle.max} places left in your circle (open invitations count).` : 'Your circle is full. Retire a contact or revoke an invitation to free a place.'}</p>}
       <Field label="Note to self (optional)" value={label} onInput={setLabel} maxLength={40} hint="Only you see this. Avoid real names." />
       <Notice>{error}</Notice>
-      <Btn busy={busy} onClick={forge}>FORGE INVITATION</Btn>
+      <Btn busy={busy} disabled={left === 0} onClick={forge}>FORGE INVITATION</Btn>
       {fresh && fresh.kind === 'human' && (
         <div class="forged">
-          <p class="hint">Text this link to your recruit. It is shown only once.</p>
+          <p class="hint">{fresh.grant === 'handler' ? 'Text this link to your new handler.' : 'Text this link to your recruit.'} It is shown only once.</p>
           <TextButton text={link}>SEND INVITATION BY TEXT</TextButton>
           <CopyButton text={link} kind="ghost">COPY INVITATION LINK</CopyButton>
           <pre class="package package-small">{link}</pre>
@@ -946,30 +997,38 @@ function Recruit({ session, go, refreshMe }) {
           <h2 class="subhead">Open invitations</h2>
           {pending.map((i) => (
             <div class="pending-row" key={i.id}>
-              <span>{i.kind === 'agent' ? 'AI agent' : 'Person'}{i.label ? ` · ${i.label}` : ''}<br /><small>expires in {until(i.expires_at)}</small></span>
+              <span>{i.grant === 'handler' ? 'Handler' : i.kind === 'agent' ? 'AI agent' : 'Contact'}{i.label ? ` · ${i.label}` : ''}<br /><small>expires in {until(i.expires_at)}</small></span>
               <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>REVOKE</button>
             </div>
           ))}
         </div>
       )}
-      {session.me.contacts.length > 0 && (
+      {me.contacts.length > 0 && (
         <div class="pending">
-          <h2 class="subhead">Your network</h2>
-          {session.me.contacts.map((c) => (
+          <h2 class="subhead">Your contacts</h2>
+          {me.contacts.map((c) => (
             <div class="pending-row" key={c.codename}>
               <span>{c.codename}<br /><small>{c.kind === 'agent' ? 'AI agent' : 'operative'}</small></span>
-              <button
-                type="button"
-                class="link link-danger"
-                onClick={() => (retiring === c.codename
-                  ? run(async () => { await api.retireOperative(session.identity, c.codename); setRetiring(''); await refreshMe(); })
-                  : setRetiring(c.codename))}
-              >
+              <button type="button" class="link link-danger" onClick={() => retire(c.codename)}>
                 {retiring === c.codename ? 'CONFIRM: ERASE THEM' : 'RETIRE'}
               </button>
             </div>
           ))}
-          <p class="hint">Retiring erases an operative's identity, links and pending drops. Use it if their phone or cover key is compromised.</p>
+          <p class="hint">Retiring erases an operative's identity, links and pending drops. Use it if their phone is lost or their PIN or cover key is compromised; then send them a new invitation.</p>
+        </div>
+      )}
+      {admin && (me.members ?? []).length > 0 && (
+        <div class="pending">
+          <h2 class="subhead">Handlers you commissioned</h2>
+          {me.members.map((m) => (
+            <div class="pending-row" key={m.codename}>
+              <span>{m.codename}<br /><small>handler</small></span>
+              <button type="button" class="link link-danger" onClick={() => retire(m.codename)}>
+                {retiring === m.codename ? 'CONFIRM: ERASE THEM AND THEIR CIRCLE' : 'RETIRE'}
+              </button>
+            </div>
+          ))}
+          <p class="hint">Retiring a handler also erases everyone they recruited.</p>
         </div>
       )}
       <Btn kind="ghost" onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>

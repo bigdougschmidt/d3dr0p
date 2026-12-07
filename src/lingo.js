@@ -63,7 +63,8 @@ export function explain(e) {
       case 'too_many': return e.message;
       case 'replayed': return 'That request was already used. Try again.';
       case 'not_configured': return 'This station is not open yet: it has no master key.';
-      case 'forbidden': return 'Only the station chief can do that.';
+      case 'forbidden': return 'Your rank does not allow that.';
+      case 'circle_full': return 'Your circle is full: three places, open invitations included. Retire a contact or revoke an invitation first.';
       default: return e.status >= 500 ? 'The station is having trouble. Try again in a moment.' : e.message;
     }
   }

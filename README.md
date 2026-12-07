@@ -11,6 +11,18 @@ Disposable, encrypted one-at-a-time messages carried over ordinary text messages
 
 Unread drops self-destruct after 1 hour, 24 hours or 7 days (sender's choice). Senders can recall a drop at any time.
 
+## Who can invite whom
+
+Nobody signs up on their own; every operative arrives through a one-time invitation link (valid seven days).
+
+| Rank | How they get in | Can invite | Can exchange drops with |
+| --- | --- | --- | --- |
+| **Station chief** (one, the owner) | The founder invitation, set as a Supabase secret | Contacts for themselves, and **handlers** | Their own contacts |
+| **Handler** | A handler invitation from the chief | Up to three contacts of their own (open invitations count) | Their own contacts |
+| **Operative** (person or AI agent) | A contact invitation from the chief or a handler | Nobody | Whoever invited them |
+
+A handler and the chief are not contacts: neither can send the other a drop, and the app never shows the chief who a handler brings in. The chief sees only the codenames of the handlers they commissioned and can retire them, which also erases everyone that handler recruited (the chief is told how many). Whoever runs the station, holding the database and the master key, can still work out codenames and who is tied to whom; never a message. Chiefs and handlers can retire the contacts they recruited themselves.
+
 ## Security model
 
 | Thing | Where it lives |
@@ -28,7 +40,7 @@ Unread drops self-destruct after 1 hour, 24 hours or 7 days (sender's choice). S
 - Changing keys (`/identity/rotate`: moving from a cover key to Face ID + PIN, or changing the PIN) needs a request signed by the old key plus a proof signed by the new one, and the app asks for the current cover key or PIN first. The station then destroys every package in flight to or from that operative, since they were sealed for the old key, and refuses drops sealed for an out-of-date key (`stale_contact`). The operative's seal changes.
 - Message key: HKDF over an ephemeral X25519 exchange, the static sender-recipient exchange (so the sender is authenticated), both codenames and the station's fragment. ChaCha20-Poly1305 over a length-padded message.
 - Database: every record is XChaCha20-Poly1305 ciphertext, padded to a fixed size and bound to its row; lookups use HMAC blind indexes. A database dump contains random-looking ids, keyed digests, revision counters and ciphertext.
-- Guessing: a codename gets ten wrong PINs or cover keys per 15 minutes; after that every request for it is refused, right key or not, until the oldest wrong try is 15 minutes old. Each attempt is charged before it is checked, so firing guesses in parallel buys nothing, and every refusal looks identical, so the station does not reveal which codenames exist. The station chief can retire a compromised operative.
+- Guessing: a codename gets ten wrong PINs or cover keys per 15 minutes; after that every request for it is refused, right key or not, until the oldest wrong try is 15 minutes old. Each attempt is charged before it is checked, so firing guesses in parallel buys nothing, and every refusal looks identical, so the station does not reveal which codenames exist. The one exception is enlistment, where the holder of a valid invitation is told if a codename is taken; that answer is limited to ten per 15 minutes across all of one recruiter's invitations. The station chief can retire a compromised operative.
 - Browser: strict Content-Security-Policy, no third-party requests, nothing written to storage, no forms or password fields for autofill to latch onto, auto-lock after 5 idle minutes.
 
 Known limits (it is a novelty app):
@@ -64,8 +76,19 @@ npm run dev
 
 - **Supabase**: apply `supabase/migrations/`, deploy `supabase/functions/api/index.ts` as the Edge Function `api` with JWT verification off (it authenticates every request itself), and set two Edge Function secrets:
   - `D3_MASTER_KEY`: 32+ random characters. Encrypts everything in the database. If it is lost, all operatives must re-enlist.
-  - `D3_FOUNDER_INVITE`: 20 to 128 random characters. The one-time invitation for the first operative, who becomes station chief. Delete the secret once the chief has enlisted.
+  - `D3_FOUNDER_INVITE`: 20 to 128 characters from `A-Z a-z 0-9 - _`, hard to guess. The one-time invitation for the first operative, who becomes station chief: open `https://<station>/#join=<the value>`. It stops working the moment a chief exists. Delete the secret once the chief has enlisted.
 - **Vercel**: the project is linked to this repository and builds on every push to `main` (`npm ci`, `npm run build`, output `dist/`; all set in `vercel.json`, which also sets the security headers and proxies `/api/*` to the Edge Function). Lifecycle scripts stay disabled during the install.
+
+## Starting over
+
+To wipe the station and begin again (every operative, invitation, drop and receipt is erased; passkeys left on phones become useless and can be deleted in the Passwords app):
+
+1. In the Supabase SQL editor run `truncate table strikes, drops, channels, invites, operatives;`
+2. Set the `D3_FOUNDER_INVITE` secret to a new value (Edge Functions → Secrets).
+3. Open `https://<station>/#join=<the new value>` on the chief's phone and enlist.
+4. Delete the `D3_FOUNDER_INVITE` secret.
+
+`D3_MASTER_KEY` stays as it is.
 
 ## Plugging in an SMS provider later
 

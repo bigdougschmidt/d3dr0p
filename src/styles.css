@@ -174,6 +174,7 @@ a.btn { display: flex; align-items: center; justify-content: center; box-sizing:
 .notice { margin: 0; padding: 0.65rem 0.8rem; border: 1px solid var(--stamp); border-radius: 6px; background: rgba(200, 64, 47, 0.12); color: #ffb3a7; font-size: 0.875rem; line-height: 1.45; }
 .notice::before { content: "SIGNAL LOST · "; font-family: var(--type); font-weight: 700; letter-spacing: 0.1em; font-size: 0.75rem; }
 .banner { margin: 0; padding: 0.55rem 0.8rem; border: 1px dashed var(--stamp); border-radius: 6px; color: #ffb3a7; font-family: var(--type); font-size: 0.8125rem; }
+.door-new { display: grid; gap: 0.6rem; margin-top: 0.4rem; padding-top: 1rem; border-top: 1px dashed var(--line); }
 .countersign { margin: 0.25rem 0 0; text-align: center; font-family: var(--type); font-style: italic; font-size: 0.8125rem; color: var(--text-dim); }
 .seal-note { margin: 0; font-size: 0.75rem; color: var(--text-dim); line-height: 1.5; }
 

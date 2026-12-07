@@ -71,7 +71,7 @@ try {
   await chief.page.waitForTimeout(600);
   await snap(chief.page, '01-gate');
   await field(chief.page, 'PIN').fill('12');
-  await click(chief.page, 'ENTER THE SAFEHOUSE');
+  await click(chief.page, 'SIGN IN WITH FACE ID');
   await chief.page.getByText('Enter your PIN first').waitFor();
   // a PIN left in the field is forgotten when the phone is put away
   await field(chief.page, 'PIN').fill('482915');
@@ -79,8 +79,8 @@ try {
   await chief.page.waitForFunction(() => [...document.querySelectorAll('input')].every((el) => el.value === ''));
   // a phone with no D3Dr0p passkey gets nowhere, and the station is not even asked
   await field(chief.page, 'PIN').fill('482915');
-  await click(chief.page, 'ENTER THE SAFEHOUSE');
-  await chief.page.getByText('Face ID was cancelled or timed out').waitFor();
+  await click(chief.page, 'SIGN IN WITH FACE ID');
+  await chief.page.getByText('No D3Dr0p passkey answered on this phone').waitFor();
 
   // --- the long cover key still works for those who enlisted with one
   await click(chief.page, 'Signed up with a cover key? Use it instead →');
@@ -170,11 +170,11 @@ try {
   assert.equal(new URL(asset.page.url()).hash, '', 'the package is removed from the address bar');
   // a wrong PIN gives keys the station has never heard of
   await field(asset.page, 'PIN').fill('482916');
-  await click(asset.page, 'ENTER & OPEN THE PACKAGE');
+  await click(asset.page, 'SIGN IN & OPEN THE PACKAGE');
   await asset.page.getByText('does not recognise that PIN for velvet-otter').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
   await snap(asset.page, '09-link-gate');
-  await click(asset.page, 'ENTER & OPEN THE PACKAGE');
+  await click(asset.page, 'SIGN IN & OPEN THE PACKAGE');
   await asset.page.locator('.stamp', { hasText: 'EYES ONLY' }).waitFor();
   assert.equal(await asset.page.locator('.message').innerText(), secret);
   await asset.page.waitForTimeout(500);
@@ -278,7 +278,7 @@ try {
   await chief.page.getByText('does not recognise').waitFor();
   await click(chief.page, '← Use Face ID and a PIN');
   await field(chief.page, 'PIN').fill(PIN.chief);
-  await click(chief.page, 'ENTER THE SAFEHOUSE');
+  await click(chief.page, 'SIGN IN WITH FACE ID');
   await home(chief.page).waitFor();
   assert.equal(await sealOf(chief.page), newSeal);
 
@@ -304,6 +304,40 @@ try {
   await click(chief.page, 'BURN AFTER READING');
   await chief.page.getByText('It never existed.').waitFor();
 
+  // --- the chief commissions a handler: someone with a safehouse and contacts of their own
+  await click(chief.page, 'BACK TO THE SAFEHOUSE');
+  await click(chief.page, 'RECRUIT');
+  await chief.page.getByRole('radio', { name: 'A new handler' }).click();
+  await click(chief.page, 'FORGE INVITATION');
+  const handlerLink = (await chief.page.locator('.forged .package').innerText()).trim();
+  await snap(chief.page, '15e-commission');
+  // the handler starts from the front door on a new phone and pastes the whole link
+  const third = await phone('handler');
+  await third.page.goto(url);
+  await click(third.page, 'SET UP THIS PHONE');
+  await third.page.getByText('No invitation?').waitFor();
+  await field(third.page, 'Invitation code').fill(handlerLink);
+  assert.equal(await field(third.page, 'Invitation code').inputValue(), handlerLink.split('#join=')[1]);
+  await field(third.page, 'Codename').fill('grey-heron');
+  await field(third.page, 'PIN').fill('571306');
+  await field(third.page, 'PIN, once more').fill('571306');
+  await withFaceId(third.page, 'ENLIST', third.page.locator('.stamp', { hasText: 'BRIEFING' }));
+  assert.equal((await third.page.locator('.bar-role').innerText()).toLowerCase(), 'handler');
+  await click(third.page, 'RECRUIT YOUR FIRST CONTACT');
+  await third.page.getByText('3 of 3 places left').waitFor();
+  assert.equal(await third.page.getByRole('radio', { name: 'A new handler' }).count(), 0, 'handlers recruit contacts, not handlers');
+  await click(third.page, 'FORGE INVITATION');
+  await third.page.getByText('2 of 3 places left').waitFor();
+  assert.match((await third.page.locator('.forged .package').innerText()).trim(), /#join=[A-Za-z0-9_-]{24}$/);
+  await snap(third.page, '15f-handler-recruits');
+  // the chief sees the handler on the roster, not among their contacts
+  await click(chief.page, 'BACK TO THE SAFEHOUSE');
+  assert.equal(await chief.page.locator('.contact-name', { hasText: 'grey-heron' }).count(), 0);
+  await click(chief.page, 'RECRUIT');
+  await chief.page.getByText('Handlers you commissioned').waitFor();
+  await chief.page.locator('.pending-row', { hasText: 'grey-heron' }).waitFor();
+  await click(chief.page, 'BACK TO THE SAFEHOUSE');
+
   // --- the asset changes PIN: old PIN dead, new PIN works, same passkey
   await home(asset.page).waitFor();
   await click(asset.page, 'Change your PIN');
@@ -321,10 +355,10 @@ try {
   await click(asset.page, 'LOCK');
   await asset.page.getByText('Safehouse locked.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'ENTER THE SAFEHOUSE');
+  await click(asset.page, 'SIGN IN WITH FACE ID');
   await asset.page.getByText('does not recognise that PIN for velvet-otter').waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
-  await click(asset.page, 'ENTER THE SAFEHOUSE');
+  await click(asset.page, 'SIGN IN WITH FACE ID');
   await home(asset.page).waitFor();
 
   // --- an open safehouse allows three wrong PINs, then locks; the next guess is the station's to count
@@ -340,7 +374,7 @@ try {
   await click(asset.page, 'DECRYPT WITH FACE ID');
   await asset.page.getByText('Safehouse locked after three wrong tries.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
-  await click(asset.page, 'ENTER THE SAFEHOUSE');
+  await click(asset.page, 'SIGN IN WITH FACE ID');
   await home(asset.page).waitFor();
 
   // --- someone else's face opens nothing, and the station is never asked
@@ -355,7 +389,7 @@ try {
   await home(asset.page).waitFor();
 
   // --- nothing is remembered by the browser
-  for (const { page, ctx } of [chief, asset]) {
+  for (const { page, ctx } of [chief, asset, third]) {
     const stored = await page.evaluate(async () => ({
       local: localStorage.length,
       session: sessionStorage.length,

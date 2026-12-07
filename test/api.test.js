@@ -402,6 +402,16 @@ test('a database writer without the master key cannot re-aim or forge records', 
   assert.deepEqual((await client.whoami(asset)).contacts.map((c) => c.codename), [names.chief]);
   await rejects(client.call(asset, '/drops/create', { to: names.bot }), 404, 'no_such_contact');
   backend._tables.channels.delete([assetId, botId].sort().join('|'));
+  // hang the code of one invitation on another (to enlist with a code you hold under someone else's invitation)
+  const [mine, theirs] = [await client.createInvite(chief), await client.createInvite(chief, { kind: 'agent' })];
+  const rows = backend._tables.invites;
+  [rows.get(mine.id).code_ix, rows.get(theirs.id).code_ix] = [rows.get(theirs.id).code_ix, rows.get(mine.id).code_ix];
+  await rejects(client.enroll(await deriveIdentity(`swap${suffix}`, phrase('swap')), { invite: mine.code }), 403, 'invalid_invite');
+  // and a row the station cannot read is dropped, not allowed to jam its owner's screens
+  assert.equal((await client.listInvites(chief)).invites.length, 0);
+  assert.equal(rows.size, 0);
+  const keep = await client.createInvite(chief);
+  await client.revokeInvite(chief, keep.id);
   assert.equal((await client.revealDrop(asset, d.envelope)).plaintext, 'for asset only');
   await client.burnDrop(asset, d.dropId);
 });
@@ -534,4 +544,108 @@ test('the chief can retire an operative; everything about them is removed', { sk
   await rejects(client.whoami(bot), 401, 'unauthorized');
   assert.equal((await client.whoami(chief)).contacts.some((c) => c.codename === names.bot), false);
   assert.equal((await client.receipts(chief)).sent.some((d) => d.to === names.bot), false);
+});
+
+test('handlers: commissioned by the chief, they recruit a circle of their own and take it with them', { skip: remote && 'local only' }, async () => {
+  tick(16 * 60e3);
+  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  const pk = (name, pin = '482913') => deriveIdentityFromPasskey(name, randomBytes(32), pin);
+  const inv = await client.createInvite(chief, { grant: 'handler', kind: 'agent', label: 'pair one' });
+  assert.equal(inv.grant, 'handler');
+  assert.equal(inv.kind, 'human', 'a handler is always a person');
+  const hawk = await pk('hawk-zulu');
+  assert.deepEqual(await client.enroll(hawk, { invite: inv.code }), { codename: 'hawk-zulu', role: 'handler', kind: 'human' });
+
+  // the chief sees the handler on the roster, but there is no messaging tie in either direction
+  const hawkView = await client.whoami(hawk);
+  assert.deepEqual(hawkView.contacts, []);
+  assert.deepEqual(hawkView.circle, { max: 3, used: 0 });
+  assert.equal(hawkView.members, undefined);
+  const chiefView = await client.whoami(chief);
+  assert.ok(chiefView.members.some((m) => m.codename === 'hawk-zulu'));
+  assert.ok(!chiefView.contacts.some((c) => c.codename === 'hawk-zulu'));
+  assert.equal((await raw(chief, '/drops/create', JSON.stringify({ to: 'hawk-zulu', ttl_seconds: 3600 }))).status, 404);
+  assert.equal((await raw(hawk, '/drops/create', JSON.stringify({ to: names.chief, ttl_seconds: 3600 }))).status, 404);
+
+  // a handler recruits contacts, not more handlers; the circle holds three, open invitations included
+  await rejects(client.createInvite(hawk, { grant: 'handler' }), 403, 'forbidden');
+  const [i1, i2, i3] = [await client.createInvite(hawk), await client.createInvite(hawk, { kind: 'agent' }), await client.createInvite(hawk)];
+  assert.equal(i1.grant, 'contact');
+  await rejects(client.createInvite(hawk), 429, 'circle_full');
+  assert.equal((await client.whoami(hawk)).circle.used, 3);
+  // firing requests side by side does not beat the limit
+  await client.revokeInvite(hawk, i3.id);
+  const burst = await Promise.allSettled(Array.from({ length: 6 }, () => fresh().createInvite(hawk)));
+  assert.ok(burst.filter((r) => r.status === 'fulfilled').length <= 1);
+  assert.ok((await client.listInvites(hawk)).invites.length <= 3);
+  for (const i of (await client.listInvites(hawk)).invites) if (i.id !== i1.id && i.id !== i2.id) await client.revokeInvite(hawk, i.id);
+  tick(16 * 60e3);
+
+  const wren = await pk('wren-zulu');
+  assert.deepEqual(await client.enroll(wren, { invite: i1.code }), { codename: 'wren-zulu', role: 'operative', kind: 'human' });
+  assert.deepEqual((await client.whoami(wren)).contacts.map((c) => c.codename), ['hawk-zulu']);
+  assert.deepEqual((await client.whoami(hawk)).contacts.map((c) => c.codename), ['wren-zulu']);
+  assert.ok(!(await client.whoami(chief)).members.some((m) => m.codename === 'wren-zulu'), 'the chief does not see a handler\'s circle');
+  const d = await client.makeDrop(hawk, { to: 'wren-zulu', plaintext: 'our own channel' });
+  assert.equal((await client.revealDrop(wren, d.envelope)).plaintext, 'our own channel');
+  await client.burnDrop(wren, d.dropId);
+
+  // who may retire whom
+  await rejects(client.createInvite(wren), 403, 'forbidden');
+  await rejects(client.retireOperative(wren, 'hawk-zulu'), 403, 'forbidden');
+  await rejects(client.retireOperative(chief, 'wren-zulu'), 404, 'no_such_contact');
+  await rejects(client.retireOperative(hawk, names.chief), 404, 'no_such_contact');
+  const other = await client.createInvite(chief, { grant: 'handler' });
+  const kite = await pk('kite-zulu');
+  await client.enroll(kite, { invite: other.code });
+  await rejects(client.retireOperative(kite, 'wren-zulu'), 404, 'no_such_contact');
+  await rejects(client.retireOperative(kite, 'hawk-zulu'), 404, 'no_such_contact');
+  // a handler retires their own contact, which frees the place
+  const bot2 = await deriveIdentity('lark-zulu', phrase('lark'));
+  assert.equal((await client.enroll(bot2, { invite: i2.code })).kind, 'agent');
+  assert.equal((await client.whoami(hawk)).circle.used, 2);
+  assert.deepEqual(await client.retireOperative(hawk, 'lark-zulu'), { retired: 'lark-zulu', also: 0 });
+  assert.equal((await client.whoami(hawk)).circle.used, 1);
+
+  // an invitation is not a way to sweep the station for codenames: ten "taken" answers, then it plays dead for a while
+  const probeInvite = await client.createInvite(hawk);
+  for (let i = 0; i < 10; i++) await rejects(client.enroll(await pk(i % 2 ? names.chief : 'kite-zulu'), { invite: probeInvite.code }), 409, 'codename_taken');
+  await rejects(client.enroll(await pk(names.chief), { invite: probeInvite.code }), 403, 'invalid_invite');
+  await rejects(client.enroll(await pk('free-zulu'), { invite: probeInvite.code }), 403, 'invalid_invite');
+  // minting a fresh invitation does not reset the count
+  await client.revokeInvite(hawk, probeInvite.id);
+  const again = await client.createInvite(hawk);
+  await rejects(client.enroll(await pk(names.chief), { invite: again.code }), 403, 'invalid_invite');
+  await client.revokeInvite(hawk, again.id);
+  tick(16 * 60e3);
+  const later = await client.createInvite(hawk);
+  await rejects(client.enroll(await pk(names.chief), { invite: later.code }), 409, 'codename_taken');
+  await client.revokeInvite(hawk, later.id);
+  tick(16 * 60e3);
+
+  // a retirement that fails half way can be run again, and the handler is locked out from its first step
+  const spare = await client.createInvite(hawk);
+  const realRemove = backend.removeOperative;
+  backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); };
+  await rejects(client.retireOperative(chief, 'hawk-zulu'), 500);
+  await rejects(client.whoami(hawk), 401, 'unauthorized');
+  assert.ok((await client.whoami(chief)).members.some((m) => m.codename === 'hawk-zulu'), 'still on the roster, to be retired again');
+  // (a recruit arriving in the middle of it does not stay)
+  await rejects(client.enroll(await pk('late-zulu'), { invite: spare.code }), 403, 'invalid_invite');
+  assert.equal((await client.whoami(wren)).codename, 'wren-zulu', 'the circle is still there until the retirement is finished');
+  tick(16 * 60e3);
+
+  // the chief retires the handler: the handler, their circle and their open invitations all go
+  assert.deepEqual(await client.retireOperative(chief, 'hawk-zulu'), { retired: 'hawk-zulu', also: 1 });
+  await rejects(client.whoami(hawk), 401, 'unauthorized');
+  await rejects(client.whoami(wren), 401, 'unauthorized');
+  assert.equal(backend._tables.invites.size, 0, 'the handler\'s open invitations went with them');
+  assert.ok(!(await client.whoami(chief)).members.some((m) => m.codename === 'hawk-zulu'));
+  assert.equal((await client.whoami(kite)).codename, 'kite-zulu', 'other handlers are untouched');
+  assert.deepEqual(await client.retireOperative(chief, 'kite-zulu'), { retired: 'kite-zulu', also: 0 });
+  // nothing readable was added to the database along the way
+  for (const table of Object.values(backend._tables)) {
+    for (const row of table.values()) assert.ok(!/zulu|handler|sponsor|grant/.test(JSON.stringify(row)));
+  }
+  tick(16 * 60e3);
 });
