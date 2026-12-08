@@ -163,6 +163,7 @@ try {
   await writeTo(chief.page, 'velvet-otter');
   const secret = 'Meet at the old boathouse, 9pm.\nBring the blue folder — and tell no one.';
   await field(chief.page, 'Your message').fill(secret);
+  await chief.page.getByText('To dictate, tap the microphone on your keyboard.').waitFor();
   await snap(chief.page, '07-compose');
   await click(chief.page, 'Encrypt message');
   await chief.page.getByRole('heading', { name: 'Ready to send' }).waitFor();

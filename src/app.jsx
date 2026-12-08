@@ -75,6 +75,10 @@ const keysAgain = async (session, secret, pin) => (session.passkey.legacy
   ? { identity: await deriveIdentityFromPasskey(session.identity.codename, secret, pin), ticket: null, tag: null }
   : api.passkeyIdentity({ codename: session.identity.codename }, secret, pin));
 const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
+// Phones and tablets have a microphone key on their keyboard that types what
+// is said. The app itself never asks for the microphone (the site forbids it).
+const DICTATE = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
+  ? '. To dictate, tap the microphone on your keyboard.' : '';
 const TTLS = [
   { label: '1 hour', seconds: 3600 },
   { label: '24 hours', seconds: 86400 },
@@ -825,7 +829,7 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
         rows={7}
         prose
         maxLength={MAX_CHARS}
-        hint={tooLong ? 'Too long. Shorten it a little.' : `${text.length} of ${MAX_CHARS} characters`}
+        hint={tooLong ? 'Too long. Shorten it a little.' : `${text.length} of ${MAX_CHARS} characters${DICTATE}`}
       />
       <div class="field">
         <div class="field-head"><span class="label">Delete if unread after</span></div>
