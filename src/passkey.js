@@ -38,7 +38,9 @@ const unsupported = () => new Error('This device cannot sign in with a passkey. 
 function secretOf(credential) {
   const first = credential.getClientExtensionResults?.().prf?.results?.first;
   if (!first) return null;
-  const bytes = new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer ?? first).slice();
+  const theirs = new Uint8Array(first instanceof ArrayBuffer ? first : first.buffer ?? first);
+  const bytes = theirs.slice();
+  theirs.fill(0); // (the copy the browser handed over; the caller clears its own)
   return bytes.length === 32 ? bytes : null;
 }
 

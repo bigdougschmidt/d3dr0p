@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, createClient } from '../core/client.js';
 import {
   deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, passphraseProblem, pinProblem, normalizePassphrase,
-  normalizePin, normalizeCodename, parseEnvelope, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
+  normalizePin, normalizeCodename, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
 import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
 import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, TextButton } from './kit.jsx';
@@ -28,7 +28,6 @@ const FIND_FROM = 7; // with this many contacts, the home screen offers a search
 /** People can invite, AI agents cannot; the server says which. (A server from before it said so let the admin and organizers invite.) */
 const recruits = (me) => me.can_invite ?? (me.role === 'admin' || me.role === 'handler');
 /** "ada", "ada and ben", "ada, ben and cy". */
-const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 const SafariNote = () => (OTHER_IOS_BROWSER
   ? <p class="info">{UNLOCK} sign-in works best in Safari. If it fails here, open this page in Safari.</p>
   : null);
@@ -124,30 +123,26 @@ function useForgetful(clear) {
 }
 
 /**
- * What the link that opened the app carried, if anything: an invitation code
- * or a whole encrypted message. Both ride after the "#", which browsers never send to a
- * server. The address bar is cleaned straight away.
+ * What the link that opened the app carried, if anything: an invitation code.
+ * It rides after the "#", which browsers never send to a server, and the
+ * address bar is cleaned straight away. (`old`: a link from when a message
+ * travelled inside its link. Messages wait in the app now; that link opens
+ * nothing.)
  */
 function readLink() {
   const join = location.hash.match(/^#join=([A-Za-z0-9_-]{16,128})$/);
-  const pkg = location.hash.match(/^#(D3D1\.[0-9A-HJKMNP-TV-Z]{10}\.[A-Za-z0-9_-]{64,4000})$/);
-  if (join || pkg) history.replaceState(null, '', location.pathname);
-  return { invite: join ? join[1] : null, pkg: pkg ? pkg[1] : null };
+  const old = /^#D3D1\./.test(location.hash);
+  if (join || old) history.replaceState(null, '', location.pathname);
+  return { invite: join ? join[1] : null, old };
 }
-
-/** The text that carries a message: a link back to this app with the encrypted message after the "#". */
-const packageLink = (envelope) => `${location.origin}/#${envelope}`;
+const OLD_LINK = 'That link is from an earlier version of D3Dr0p and can no longer be opened: ask whoever sent it to send the message again. New messages wait for you here: sign in to see them.';
 
 export function App() {
   // passkey: { credentialId } when the keys came from a passkey + PIN, null for a cover key
   const [session, setSession] = useState(null); // { identity, me, passkey }
   const [boot] = useState(readLink);
   const [view, setView] = useState(() => (boot.invite ? { name: 'enlist', invite: boot.invite } : { name: 'gate' }));
-  // A package that arrived by link and has not been opened yet. Held in memory only.
-  const [pending, setPending] = useState(boot.pkg);
-  const pendingRef = useRef(pending);
-  pendingRef.current = pending;
-  const [flash, setFlash] = useState('');
+  const [flash, setFlash] = useState(boot.old ? OLD_LINK : '');
   const sessionRef = useRef(null);
   const openDropRef = useRef(null); // id of a revealed, not yet burned drop
   sessionRef.current = session;
@@ -210,11 +205,8 @@ export function App() {
   useEffect(() => {
     const onHash = () => {
       const link = readLink();
-      if (link.pkg) {
-        setPending(link.pkg);
-        // Never pull an open message, a draft or a freshly sealed package off
-        // the screen; the new package waits on the home screen instead.
-        if (sessionRef.current) setView((v) => (['revealed', 'compose', 'sealed'].includes(v.name) ? v : { name: 'retrieve' }));
+      if (link.old) {
+        if (!sessionRef.current) setFlash(OLD_LINK);
       } else if (link.invite && !sessionRef.current) {
         setView({ name: 'enlist', invite: link.invite });
       }
@@ -237,8 +229,7 @@ export function App() {
     misses.current = 0;
     setFlash('');
     setSession({ identity, me, passkey });
-    // Signing in from a package link opens that package: the sign-in is the proof of identity.
-    setView(next ?? (pendingRef.current ? { name: 'retrieve', auto: true } : { name: 'home' }));
+    setView(next ?? { name: 'home' });
   };
   const refreshMe = async () => {
     const identity = session.identity;
@@ -268,12 +259,11 @@ export function App() {
     setView({ name, ...extra });
   };
   const scrubReveal = () => setView((v) => (v.name === 'revealed' ? { ...v, drop: { ...v.drop, plaintext: '' } } : v));
-  const clearPending = () => setPending(null);
   /** A message has just been opened: it is no longer waiting, whatever the last answer from the server said. */
-  const markRead = (from, sentAt) => setSession((s) => (s
-    ? { ...s, me: { ...s.me, waiting: (s.me.waiting ?? []).filter((w) => !(w.from === from && w.sent_at === sentAt)) } }
+  const markRead = (dropId) => setSession((s) => (s
+    ? { ...s, me: { ...s.me, waiting: (s.me.waiting ?? []).filter((w) => w.drop_id !== dropId) } }
     : s));
-  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending, markRead, rekey, proofFailed, proofPassed };
+  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, markRead, rekey, proofFailed, proofPassed };
   const shown = !session && !PUBLIC_VIEWS.includes(view.name) ? 'gate' : view.name; // never a blank or stale screen when locked
 
   let screen;
@@ -282,12 +272,11 @@ export function App() {
     case 'home': screen = <Home {...ctx} />; break;
     case 'compose': screen = <Compose {...ctx} to={view.to} banner={view.banner} />; break;
     case 'sealed': screen = <Sealed {...ctx} drop={view.drop} />; break;
-    case 'retrieve': screen = <Retrieve {...ctx} auto={view.auto} />; break;
     case 'revealed': screen = <Revealed {...ctx} drop={view.drop} />; break;
     case 'burned': screen = <Burned {...ctx} receipt={view.receipt} from={view.from} />; break;
     case 'recruit': screen = <Recruit {...ctx} />; break;
     case 'keys': screen = <Rekey {...ctx} />; break;
-    default: screen = <Gate flash={flash} waiting={Boolean(pending)} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
+    default: screen = <Gate flash={flash} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
   }
 
   return (
@@ -319,7 +308,7 @@ const Back = ({ go, children = 'Back' }) => (
   </div>
 );
 
-function Gate({ flash, waiting, onEnter, onEnlist }) {
+function Gate({ flash, onEnter, onEnlist }) {
   const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'passphrase');
   const [codename, setCodename] = useState('');
   const [key, setKey] = useState('');
@@ -374,8 +363,7 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
   return (
     <section class="screen">
       <div class="brand"><Logo /></div>
-      <h1 class="title">{waiting ? 'You have a message' : 'Sign in'}</h1>
-      {waiting && <p class="lede">Sign in to read it.</p>}
+      <h1 class="title">Sign in</h1>
       {flash && <p class="info" role="status">{flash}</p>}
       <SafariNote />
       {mode === 'passkey' ? (
@@ -669,9 +657,10 @@ function sentNote(d) {
   return null;
 }
 
-function Home({ session, go, lock, refreshMe, alive, pending }) {
+function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
   const { me } = session;
   const { error, run } = useAction();
+  const [opening, setOpening] = useState(''); // id of the message being opened
   const [sent, setSent] = useState(null); // messages this account sent, newest first
   const [find, setFind] = useState('');
   useEffect(() => {
@@ -710,11 +699,64 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
   const has = me.contacts.length > 0;
   const only = me.contacts.length === 1 ? me.contacts[0] : null;
 
-  // Messages waiting to be read, by sender. The server lists who and when; the
-  // message itself is in the link that person sent by text.
-  const fresh = (me.waiting ?? []).filter((w) => !w.opened);
-  const newFrom = (name) => fresh.filter((w) => w.from === name);
-  const senders = [...new Set(fresh.map((w) => w.from))];
+  // Messages waiting to be read, oldest first: the server lists who each is
+  // from and when it was sent. Tapping one fetches it and opens it here.
+  const waiting = me.waiting ?? [];
+  const newFrom = (name) => waiting.filter((w) => w.from === name && !w.opened);
+  const hintFor = (name) => me.contacts.find((c) => c.codename === name)?.hint;
+
+  /**
+   * Open one waiting message. Being signed in is not enough to read one: each
+   * asks for a glance first (Face ID, on this account's own passkey), so a
+   * phone picked up while the app is open shows nothing. Then the message and
+   * its key are fetched (the delete timer starts there), and it is decrypted
+   * on this device. An account that signs in with a passphrase has no passkey
+   * to glance at; for it the sign-in stands.
+   */
+  const starting = useRef(false);
+  const here = useRef(true); // false once this screen has been left
+  useEffect(() => () => { here.current = false; }, []);
+  const read = (w) => {
+    if (starting.current) return; // one at a time, however fast the taps
+    starting.current = true;
+    setOpening(w.drop_id);
+    run(async () => {
+      const identity = session.identity;
+      if (session.passkey) {
+        // (asked for from the tap itself: browsers show the sheet only in answer to a touch)
+        const glance = await usePasskey({ credentialId: session.passkey.credentialId });
+        glance.secret.fill(0);
+        if (glance.codename !== identity.codename) throw new Error('That is not the passkey of this account.');
+        if (!alive(identity) || !here.current) return; // signed out, or gone elsewhere, while the sheet was up: nothing is opened
+      }
+      // Its own copy of the keys, so a sign-out that lands mid-open can still delete the message.
+      const proof = copyIdentity(identity);
+      try {
+        let drop;
+        try {
+          drop = await api.readDrop(proof, w.drop_id, { contacts: me.contacts });
+        } catch (e) {
+          // A message that will never open is deleted rather than left on the list to fail again.
+          const deleted = e?.unreadable ? await api.burnDrop(proof, w.drop_id).then(() => true, () => false) : false;
+          // Gone, or it would not open: the list should say what is really there. (A network failure changes nothing.)
+          if (!(e instanceof TypeError) && alive(identity)) await refreshMe().catch(() => {});
+          if (e?.unreadable) throw new Error(`${e.message} ${deleted ? 'It has been deleted: ask' : 'Ask'} ${w.from} to send it again.`);
+          throw e;
+        }
+        if (!alive(identity)) {
+          // Signed out while the message was being opened: delete it rather than show it.
+          await api.burnDrop(proof, drop.dropId).catch(() => {});
+          return;
+        }
+        // Gone to another screen meanwhile (writing, say): nobody is pulled away from that.
+        // The message is open and stays on the list, to be read within its 10 minutes.
+        if (!here.current) return;
+        openDropRef.current = drop.dropId;
+        markRead(drop.dropId);
+        go('revealed', { drop });
+      } finally { wipeIdentity(proof); }
+    }).finally(() => { starting.current = false; if (here.current) setOpening(''); });
+  };
   const lastSent = (name) => (sent ?? []).find((d) => d.to === name);
   const wanted = find.trim().toLowerCase();
   const shown = me.contacts
@@ -742,16 +784,39 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
           <Btn kind="secondary" onClick={() => go('keys')}>Update PIN protection</Btn>
         </div>
       )}
-      {pending && <Btn onClick={() => go('retrieve')}>Open the message from your link</Btn>}
-      {!pending && fresh.length === 1 && (
-        <p class="info" role="status">
-          <strong>{fresh[0].from}</strong> sent you a message {when(fresh[0].sent_at)}. To read it, tap the link they texted you.
-        </p>
-      )}
-      {!pending && fresh.length > 1 && (
-        <p class="info" role="status">
-          You have {fresh.length} new messages, from <strong>{listNames(senders)}</strong>. To read one, tap the link that person texted you.
-        </p>
+      {waiting.length > 0 && (
+        <div class="group">
+          <h2 class="section">Waiting for you</h2>
+          <div class="inbox">
+            {waiting.map((w) => (
+              <button
+                type="button"
+                class="waiting"
+                key={w.drop_id}
+                aria-label={`Read the message from ${w.from}, sent ${when(w.sent_at)}`}
+                disabled={Boolean(opening)}
+                onClick={() => read(w)}
+              >
+                <Avatar name={w.from} size={42} />
+                <span class="contact-who">
+                  <span class="contact-name">{w.from}</span>
+                  {hintFor(w.from) && <small>{hintFor(w.from)}</small>}
+                  <small>Sent {when(w.sent_at)}</small>
+                  <small>
+                    {w.opened
+                      ? `Opened. Deletes itself in ${until(w.burn_deadline)}`
+                      : `Deletes itself if unread in ${until(w.expires_at)}`}
+                  </small>
+                </span>
+                <span class="waiting-go">{opening === w.drop_id ? 'Opening…' : 'Read'}</span>
+              </button>
+            ))}
+          </div>
+          <p class="hint">
+            {session.passkey ? `Each message asks for ${UNLOCK} before it opens. ` : ''}
+            Once you open a message you have 10 minutes to read it. Then it is deleted for good.
+          </p>
+        </div>
       )}
       {only && (
         <>
@@ -763,7 +828,7 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
               {only.kind === 'agent' && <small>AI agent</small>}
             </div>
           </div>
-          <Btn kind={pending ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
+          <Btn kind={waiting.length > 0 ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
             {`New message to ${only.codename}`}
           </Btn>
           {sentNote(lastSent(only.codename)) && <p class="hint">{sentNote(lastSent(only.codename))}</p>}
@@ -798,7 +863,7 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
                     {c.kind === 'agent' && <small>AI agent</small>}
                     {c.fresh.length > 0 && (
                       <small class="contact-fresh">
-                        {c.fresh.length === 1 ? `New message for you, sent ${when(c.fresh[0].sent_at)}` : `${c.fresh.length} new messages for you`}
+                        {c.fresh.length === 1 ? '1 new message for you' : `${c.fresh.length} new messages for you`}
                       </small>
                     )}
                     {note && <small>{note}</small>}
@@ -817,7 +882,6 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
         ? <Btn kind="secondary" onClick={() => go('recruit')}>Invite</Btn>
         : <Btn onClick={() => go('recruit')}>Invite someone</Btn>)}
       <div class="links">
-        {has && <button type="button" class="link link-row" onClick={() => go('retrieve')}>Open a message by pasting its link</button>}
         {(session.passkey ? !session.passkey.update : passkeysAvailable()) && (
           <button type="button" class="link link-row" onClick={() => go('keys')}>
             {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
@@ -856,7 +920,7 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
     const identity = session.identity;
     let drop;
     try {
-      drop = await api.makeDrop(session.identity, {
+      drop = await api.sendDrop(session.identity, {
         to: contact.codename, plaintext: text, ttlSeconds: ttl, contacts: session.me.contacts,
       });
     } catch (e) {
@@ -865,7 +929,7 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
       if (e instanceof ApiError && e.code === 'stale_contact') { try { await refreshMe(); } catch { /* keep the first error */ } }
       throw e;
     }
-    if (!alive(identity)) return; // signed out (or someone else signed in) while encrypting
+    if (!alive(identity)) return; // signed out (or someone else signed in) while sending
     setText('');
     go('sealed', { drop });
   });
@@ -897,7 +961,7 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
         </div>
       </div>
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!text.trim() || tooLong} onClick={seal}>Encrypt message</Btn>
+      <Btn busy={busy} disabled={!text.trim() || tooLong} onClick={seal}>Send message</Btn>
       <Back go={go}>Cancel</Back>
     </section>
   );
@@ -905,164 +969,28 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
 
 function Sealed({ session, go, drop }) {
   const canShare = typeof navigator.share === 'function';
-  const link = packageLink(drop.envelope);
-  // A line to go with the link, so that in a thread full of links it is plain
-  // which is which. It says who and when, never what.
+  // The message is already waiting for its reader in the app. What goes by
+  // text is only the word that it is there: who and when, never what, and a
+  // link that is the same every time and carries nothing.
   const [stamp] = useState(() => new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
-  const text = `You have a new drop from ${session.identity.codename} on ${stamp}:\n${link}`;
+  const text = `You have a new drop from ${session.identity.codename} on ${stamp}:\n${location.origin}`;
   return (
     <section class="screen">
-      <h1 class="title">Ready to send</h1>
-      <p class="lede">Text this to {drop.to}. Only they can open the link, and the message is deleted once they have read it.</p>
-      <TextButton text={text}>Send by text</TextButton>
+      <h1 class="title">Message sent</h1>
+      <p class="lede">It is waiting for {drop.to} in D3Dr0p. Text them so they know to look.</p>
+      <TextButton text={text}>Tell them by text</TextButton>
       <div class="split">
         <CopyButton text={text} kind="secondary">Copy</CopyButton>
         {canShare && (
           <Btn kind="secondary" onClick={() => navigator.share({ text }).catch(() => {})}>Share…</Btn>
         )}
       </div>
-      <pre class="linkbox" aria-label="What will be sent: a line saying who it is from, and the encrypted message link">{text}</pre>
+      <pre class="linkbox" aria-label="What the text will say">{text}</pre>
       <p class="hint">
-        What you wrote is no longer on this device. If the message is not read within {until(drop.expiresAt)}, it
-        deletes itself. The Messages screen shows when it is read.
+        The text says only that there is a message, never what it says. What you wrote is no longer on this device.
+        If the message is not read within {until(drop.expiresAt)}, it deletes itself. The Messages screen shows when it is read.
       </p>
       <Btn kind="secondary" onClick={() => go('home')}>Done</Btn>
-    </section>
-  );
-}
-
-function Retrieve({ session, go, openDropRef, alive, pending, clearPending, markRead, auto, proofFailed, proofPassed }) {
-  const [pkg, setPkg] = useState(pending ?? '');
-  const [key, setKey] = useState('');
-  const [seen, setSeen] = useState(null); // { from, sentAt } once the server has said who the link is from, or { gone } if it is no longer there
-  const { busy, error, run } = useAction();
-
-  // Ask who the link is from and when it was sent. This opens nothing and
-  // starts no timer; the sender is proven only when the message is opened.
-  useEffect(() => {
-    setSeen(null);
-    const text = pkg.trim();
-    if (auto || !text) return undefined; // signing in from a link opens it at once
-    try { parseEnvelope(text); } catch { return undefined; }
-    const identity = session.identity;
-    let current = true;
-    const timer = setTimeout(() => {
-      if (!alive(identity)) return;
-      api.peekDrop(identity, text).then(
-        (s) => { if (current && alive(identity)) setSeen(s); },
-        (e) => { if (current && e instanceof ApiError && e.code === 'not_found') setSeen({ gone: explain(e) }); }, // say so before a PIN is asked for
-      );
-    }, 300);
-    return () => { current = false; clearTimeout(timer); };
-  }, [pkg]);
-
-  /** Fetch the key fragment (the delete timer starts here), decrypt, show. `signer` holds the keys to use. */
-  const open = async (signer, text, ticket) => {
-    const identity = session.identity;
-    let drop;
-    try {
-      drop = await api.revealDrop(signer, text, { contacts: session.me.contacts, ticket });
-    } catch (e) {
-      // A message that is gone for good should not keep being offered, and a
-      // link that is damaged or cut short must be replaceable: either way the
-      // link field comes back. Only a network failure keeps the link waiting.
-      if (e instanceof ApiError ? (e.code === 'burned' || e.code === 'not_found') : !(e instanceof TypeError)) clearPending();
-      throw e;
-    }
-    if (!alive(identity)) {
-      // Signed out while the message was being opened: delete it rather than show it.
-      await api.burnDrop(signer, drop.dropId).catch(() => {});
-      return;
-    }
-    openDropRef.current = drop.dropId;
-    clearPending();
-    markRead(drop.from, drop.sentAt);
-    setPkg(''); setKey('');
-    go('revealed', { drop });
-  };
-
-  // Once signed in, every message still asks for proof again: the passphrase,
-  // or the PIN and a glance. An open session on its own reads nothing.
-  const reveal = () => run(async () => {
-    try { parseEnvelope(pkg); } catch (e) { clearPending(); throw e; } // fail early, before the delete timer can start
-    let proof = null;
-    let ticket = null;
-    if (session.passkey) {
-      // PIN and a glance, exactly as at sign-in: the keys are made again
-      // from scratch (the server takes its part and counts the try) and must
-      // come out the same.
-      const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
-      try {
-        ({ identity: proof, ticket } = await keysAgain(session, secret, key));
-      } catch (e) {
-        if (refusal(e)) throw e; // out of tries, or no connection: not a wrong PIN
-        /* otherwise: not a possible PIN */
-      } finally { secret.fill(0); }
-    } else {
-      try { proof = await deriveIdentity(session.identity.codename, key); } catch { /* not a possible passphrase */ }
-    }
-    try {
-      if (!alive(session.identity)) return; // signed out while proving: the message stays unopened
-      if (!proof || !sameKeys(proof, session.identity)) {
-        const refusal = proofFailed(session.passkey ? 'That is not your PIN.' : 'That is not your passphrase.');
-        if (refusal) throw refusal;
-        return; // third miss: signed out
-      }
-      proofPassed();
-      await open(proof, pkg, ticket);
-    } finally { wipeIdentity(proof); }
-  });
-
-  // Arrived by tapping a message link and just signed in for it: that
-  // sign-in was the proof, so the message opens without asking again.
-  useEffect(() => {
-    if (!auto || !pending) return;
-    run(async () => {
-      try { parseEnvelope(pending); } catch (e) { clearPending(); throw e; }
-      // Its own copy of the keys, so a sign-out that lands mid-open can still delete the message.
-      const proof = copyIdentity(session.identity);
-      try { await open(proof, pending); } finally { wipeIdentity(proof); }
-    });
-  }, []);
-  // A link tapped while this screen is already showing fills the field.
-  useEffect(() => { if (pending) setPkg(pending); }, [pending]);
-
-  if (auto && pending && !error) {
-    return <section class="screen"><h1 class="title">Opening your message…</h1></section>;
-  }
-  const secretName = session.passkey ? 'PIN' : 'passphrase';
-  return (
-    <section class="screen">
-      <h1 class="title">Open a message</h1>
-      <p class="lede">
-        {pending
-          ? `Enter your ${secretName} to open the message from your link.`
-          : `Paste the link you were sent, then enter your ${secretName}.`}
-      </p>
-      {!pending && (
-        <Field label="Message link" value={pkg} onInput={setPkg} multiline rows={4} mono maxLength={8000} action={<PasteButton onPaste={setPkg} />} />
-      )}
-      {seen?.gone && !error && <p class="info" role="status">{seen.gone}</p>}
-      {seen?.from && session.me.contacts.some((c) => c.codename === seen.from) && (
-        <p class="from" role="status">
-          <Avatar name={seen.from} size={40} />
-          <span>
-            From <strong>{seen.from}</strong>
-            <small>Sent {when(seen.sentAt)}</small>
-          </span>
-        </p>
-      )}
-      {session.passkey
-        ? <Field label="PIN" value={key} onInput={setKey} masked maxLength={MAX_PIN + 4} onEnter={reveal} />
-        : <Field label="Passphrase" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />}
-      <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!pkg.trim() || !key} onClick={reveal}>
-        {session.passkey ? `Open with ${UNLOCK}` : 'Open message'}
-      </Btn>
-      <div class="links">
-        {pending && <button type="button" class="link link-row" onClick={() => { clearPending(); setPkg(''); }}>Paste a different link</button>}
-        <button type="button" class="link link-row" onClick={() => go('home')}>Back</button>
-      </div>
     </section>
   );
 }
@@ -1142,7 +1070,7 @@ function Burned({ session, go, receipt, from }) {
     <section class="screen">
       <h1 class="title">Message deleted</h1>
       <p class="lede">
-        Nobody can open it again. The link in your texts no longer works, so you can delete that text too.
+        Nobody can open it again.
       </p>
       <Rows items={[
         ['Read', when(receipt.opened_at)],

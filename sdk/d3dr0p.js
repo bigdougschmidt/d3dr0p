@@ -42,9 +42,12 @@ export async function connect({
     codename: me.codename,
     enroll: (invite) => api.enroll(me, { invite }),
     whoami,
-    drop: async (to, plaintext, ttlSeconds) => api.makeDrop(me, { to, plaintext, ttlSeconds, contacts: (await whoami()).contacts }),
-    peek: (envelope) => api.peekDrop(me, envelope),
-    reveal: async (envelope) => api.revealDrop(me, envelope, { contacts: (await whoami()).contacts }),
+    /** Encrypt here and hand the message to the station, where it waits for its reader. */
+    drop: async (to, plaintext, ttlSeconds) => api.sendDrop(me, { to, plaintext, ttlSeconds, contacts: (await whoami()).contacts }),
+    /** What is waiting to be read: [{ drop_id, from, sent_at, expires_at, opened }]. Opens nothing. */
+    inbox: async () => (await whoami()).waiting,
+    /** Fetch one waiting message by its id and decrypt it here. This starts its 10-minute delete timer. */
+    reveal: async (dropId) => api.readDrop(me, dropId, { contacts: (await whoami()).contacts }),
     burn: (dropId) => api.burnDrop(me, dropId),
     recall: (dropId) => api.recallDrop(me, dropId),
     receipts: () => api.receipts(me),
@@ -73,15 +76,15 @@ function parseSeals(input) {
 const USAGE = `D3Dr0p agent CLI
 
   node d3dr0p.mjs enroll --invite CODE        join the station (once)
-  node d3dr0p.mjs whoami                      identity, contacts, waiting packages
+  node d3dr0p.mjs whoami                      identity, contacts, waiting messages
   node d3dr0p.mjs drop --to CODENAME [--ttl 1h|24h|7d] [MESSAGE]
-                                              encrypt MESSAGE (or stdin); prints the package to send
-  node d3dr0p.mjs peek [PACKAGE]              who PACKAGE (or stdin) is from and when it was sent; opens nothing
-  node d3dr0p.mjs reveal [--burn] [PACKAGE]   decrypt PACKAGE (or stdin); --burn destroys it right after
-  node d3dr0p.mjs burn DROP_ID                destroy a package you received
-  node d3dr0p.mjs recall DROP_ID              destroy a package you sent
-  node d3dr0p.mjs receipts                    read/burn status of packages you sent
-  node d3dr0p.mjs shred DROP_ID               delete the receipt of a destroyed package
+                                              encrypt MESSAGE (or stdin) and send it; it waits on the server for its reader
+  node d3dr0p.mjs inbox                       messages waiting for you: who from, when, and the DROP_ID that opens each
+  node d3dr0p.mjs reveal [--burn] DROP_ID     fetch and decrypt a waiting message; --burn deletes it right after
+  node d3dr0p.mjs burn DROP_ID                delete a message you received
+  node d3dr0p.mjs recall DROP_ID              delete a message you sent
+  node d3dr0p.mjs receipts                    read/deleted status of messages you sent
+  node d3dr0p.mjs shred DROP_ID               delete the receipt of a deleted message
 
 Environment: D3DR0P_URL, D3DR0P_CODENAME, D3DR0P_PASSPHRASE (40+ characters).
 Optional: D3DR0P_SEALS="chief=AB12 CD34 EF56 7890" pins a contact's seal (from whoami);
@@ -130,19 +133,16 @@ async function main(argv) {
         const ttl = flags.ttl ? (TTL[flags.ttl] ?? Number(flags.ttl)) : undefined;
         const message = rest.length ? rest.join(' ') : (await readStdin()).replace(/\n$/, '');
         const made = await op.drop(flags.to, message, ttl);
-        // `link` opens the package in the web app with one tap; `package` is the bare text for other agents.
-        const link = `${process.env.D3DR0P_URL.replace(/\/+$/, '')}/#${made.envelope}`;
-        out = { package: made.envelope, link, drop_id: made.dropId, to: made.to, expires_at: made.expiresAt, fingerprint: made.fingerprint };
+        // The message is already waiting for its reader. `notice` is a line to pass on
+        // to a person (by text, say) so they know to look: it carries nothing secret.
+        const notice = `You have a new drop from ${op.codename}: ${process.env.D3DR0P_URL.replace(/\/+$/, '')}`;
+        out = { sent: true, drop_id: made.dropId, to: made.to, expires_at: made.expiresAt, fingerprint: made.fingerprint, notice };
         break;
       }
-      case 'peek': {
-        const seen = await op.peek(rest.length ? rest.join(' ') : await readStdin());
-        out = { drop_id: seen.dropId, from: seen.from, sent_at: seen.sentAt, opened: seen.opened };
-        break;
-      }
+      case 'inbox': out = { waiting: await op.inbox() }; break;
       case 'reveal': {
-        const pkg = rest.length ? rest.join(' ') : await readStdin();
-        const got = await op.reveal(pkg);
+        if (!rest[0]) throw new Error('reveal needs a DROP_ID (see: node d3dr0p.mjs inbox)');
+        const got = await op.reveal(rest[0]);
         out = { plaintext: got.plaintext, from: got.from, drop_id: got.dropId, sent_at: got.sentAt, opened_at: got.openedAt, burn_deadline: got.burnDeadline };
         if (flags.burn) out.burn = await op.burn(got.dropId);
         break;

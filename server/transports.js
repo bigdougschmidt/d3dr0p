@@ -1,5 +1,6 @@
-// Delivery transports. v1 ships with "manual": the app hands the encrypted
-// package to the operative, who carries it over any channel (iPhone text).
+// Notice transports. The message itself waits on the station, encrypted for
+// its reader; what travels by text is only the notice that it is there. v1
+// ships with "manual": the sender texts that notice themselves.
 //
 // To plug in a provider later:
 //   1. add an adapter here with `relay: true` and an async `send({ to, body, env })`

@@ -156,6 +156,12 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 .contact-new .contact-name::before { content: ""; display: inline-block; width: 0.55rem; height: 0.55rem; margin-right: 0.45rem; border-radius: 50%; background: var(--red); vertical-align: 0.08em; }
 .contact .btn { flex: none; white-space: nowrap; }
 .contact-none { padding: 0.9rem 0; }
+/* messages waiting to be read: each row is one button */
+.inbox { display: flex; flex-direction: column; gap: 0.5rem; }
+.waiting { display: flex; align-items: center; gap: 0.75rem; width: 100%; min-height: 4.25rem; padding: 0.7rem 0.8rem; background: var(--surface); color: var(--text); border: 1px solid var(--edge); border-radius: 14px; text-align: left; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.waiting:disabled { cursor: default; }
+.waiting:disabled .waiting-go { opacity: 0.55; }
+.waiting-go { flex: none; padding: 0.4rem 0.85rem; border-radius: 9px; background: var(--ink); color: var(--on-ink); font-size: 0.875rem; font-weight: 600; }
 .info strong { font-weight: 700; overflow-wrap: anywhere; }
 p.from { font-size: 1rem; }
 

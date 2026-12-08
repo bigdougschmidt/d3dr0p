@@ -3897,6 +3897,7 @@ var xchacha20poly1305 = /* @__PURE__ */ wrapCipher(
 
 // core/crypto.js
 var PROTOCOL = "d3dr0p/v1";
+var MAX_MESSAGE_BYTES = 2e3;
 var CODENAME_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
 var DROP_ID_RE = /^[0-9A-HJKMNP-TV-Z]{10}$/;
 var enc = new TextEncoder();
@@ -4045,10 +4046,15 @@ ${value}`))).slice(0, 32);
       return hmac(sha256, deriveKey, utf8(`${scope}
 ${value}`));
     },
-    /** Encrypt a JSON-serialisable record for the row identified by `rowKey`. */
-    seal(scope, rowKey, record, bind = "") {
+    /**
+     * Encrypt a JSON-serialisable record for the row identified by `rowKey`.
+     * `size` is a length in bytes to pad to at least: a table whose records
+     * vary a lot (a message, or the empty place it leaves) gives one, so
+     * that every row of it is the same length whatever it holds.
+     */
+    seal(scope, rowKey, record, bind = "", size = 0) {
       const json2 = utf8(JSON.stringify(record));
-      const padded = new Uint8Array(Math.max(1, Math.ceil(json2.length / PAD_TO)) * PAD_TO).fill(32);
+      const padded = new Uint8Array(Math.max(size, Math.max(1, Math.ceil(json2.length / PAD_TO)) * PAD_TO)).fill(32);
       padded.set(json2);
       const nonce = randomBytes(24);
       const ct = xchacha20poly1305(sealKey, nonce, aad(scope, rowKey, bind)).encrypt(padded);
@@ -4099,6 +4105,9 @@ var MIN_TTL_S = 5 * 60;
 var MAX_TTL_S = 7 * 24 * 3600;
 var DEFAULT_TTL_S = 24 * 3600;
 var MAX_LIVE_DROPS = 20;
+var MAX_ENVELOPE_BODY = Math.ceil((32 + Math.ceil((MAX_MESSAGE_BYTES + 2) / 32) * 32 + 16) * 4 / 3);
+var MIN_ENVELOPE_BODY = Math.ceil((32 + 32 + 16) * 4 / 3);
+var DROP_RECORD_BYTES = 4096;
 var MAX_TRACKED_DROPS = 60;
 var MAX_PENDING_INVITES = 10;
 var MAX_HANDLER_CIRCLE = 3;
@@ -4247,15 +4256,17 @@ function createHandler({
     ...vault.open("drop", row.id_ix, row.sealed, dropBind(row))
   });
   const dropRecord = ({ ix, rev, sender, recipient, ...record }) => record;
+  const sealDropRow = (row, record) => vault.seal("drop", row.id_ix, record, dropBind(row), DROP_RECORD_BYTES);
+  const ash = (d, at, method) => ({ ...d, fragment: null, body: null, burned_at: at, burn_method: method });
   const inviteBind = (owner, codeIx) => `${owner}|${codeIx}`;
   const inviteOf = (row) => vault.open("invite", row.id, row.sealed, inviteBind(row.owner, row.code_ix));
   function settle(d) {
     if (d.burned_at) return d;
     if (!d.opened_at && Date.parse(d.expires_at) <= now()) {
-      return { ...d, fragment: null, burned_at: d.expires_at, burn_method: "expired_unread" };
+      return ash(d, d.expires_at, "expired_unread");
     }
     if (d.opened_at && Date.parse(d.burn_deadline) <= now()) {
-      return { ...d, fragment: null, burned_at: d.burn_deadline, burn_method: "auto_burn_timer" };
+      return ash(d, d.burn_deadline, "auto_burn_timer");
     }
     return d;
   }
@@ -4272,7 +4283,7 @@ function createHandler({
       }
       const next = action ? action(settled) : settled;
       if (next === stored) return stored;
-      if (await backend.casDrop(ix, row.rev, vault.seal("drop", ix, dropRecord(next), dropBind(row)))) {
+      if (await backend.casDrop(ix, row.rev, sealDropRow(row, dropRecord(next)))) {
         return { ...next, rev: row.rev + 1 };
       }
     }
@@ -4607,7 +4618,7 @@ ${inviteIx}`;
         backend.dropsByRecipient(me.id).then(settleRows)
       ]);
       const names = new Map(contacts.map((c) => [c.id, c.codename]));
-      const live = inbound.filter((d) => !d.burned_at);
+      const live = inbound.filter((d) => !d.burned_at && d.body);
       const inviter = recruits(me);
       return json(200, {
         codename: me.codename,
@@ -4626,9 +4637,16 @@ ${inviteIx}`;
         ...me.role === "admin" ? { members: members.map((m) => ({ codename: m.codename, ...m.hint ? { hint: m.hint } : {} })) } : {},
         ...inviter && me.role !== "admin" ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {},
         inbound_live: live.length,
-        // Which contacts have something waiting, and since when. No drop ids:
-        // the message itself travels by text, and only its link opens it.
-        waiting: live.filter((d) => names.has(d.sender)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((d) => ({ from: names.get(d.sender), sent_at: d.created_at, opened: Boolean(d.opened_at) })),
+        // What is waiting to be read, oldest first: who it is from, when it
+        // was sent, and the id that opens it. Never anything of what it says.
+        waiting: live.filter((d) => names.has(d.sender)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((d) => ({
+          drop_id: d.id,
+          from: names.get(d.sender),
+          sent_at: d.created_at,
+          expires_at: d.expires_at,
+          opened: Boolean(d.opened_at),
+          ...d.opened_at ? { burn_deadline: d.burn_deadline } : {}
+        })),
         transport: carrier.name,
         server_time: iso(now())
       });
@@ -4741,7 +4759,7 @@ ${inviteIx}`;
           let was = null;
           const drop = await mutateDrop(row2.id_ix, (d) => {
             was = d.burned_at;
-            return d.burned_at ? d : { ...d, fragment: null, burned_at: iso(now()), burn_method: "keys_changed" };
+            return d.burned_at ? d : ash(d, iso(now()), "keys_changed");
           }).catch(() => null);
           if (drop && !was && drop.burn_method === "keys_changed") destroyed++;
         }
@@ -4781,6 +4799,7 @@ ${inviteIx}`;
         id,
         fragment,
         fingerprint: fragmentFingerprint(fragment),
+        body: null,
         created_at: iso(now()),
         expires_at: iso(now() + ttl * 1e3),
         opened_at: null,
@@ -4789,7 +4808,7 @@ ${inviteIx}`;
         burn_method: null
       };
       const row = { id_ix: dropIx(id), sender: me.id, recipient: to.id, rev: 0 };
-      await backend.insertDrop({ ...row, sealed: vault.seal("drop", row.id_ix, record, dropBind(row)) });
+      await backend.insertDrop({ ...row, sealed: sealDropRow(row, record) });
       const after = overCap(await settleRows(await backend.dropsBySender(me.id)), 0);
       if (after) {
         await backend.removeDrop(row.id_ix, 0);
@@ -4804,6 +4823,28 @@ ${inviteIx}`;
       }
       return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
     },
+    // The sender hands in the encrypted message, made on their device with
+    // the fragment from /drops/create. It waits here for its reader. The
+    // station cannot read it (it has no private key of either person) and
+    // cannot check it: a message that is not what it claims fails to open on
+    // the reader's device. Handed in once, never replaced.
+    async "/drops/deposit"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const id = requireDropId(body);
+      const ix = dropIx(id);
+      const missing = new HttpError(404, "not_found", "No such unread message.");
+      const row = await backend.getDrop(ix);
+      if (!row || row.sender !== me.id) throw missing;
+      const { envelope } = body;
+      const prefix = `D3D1.${id}.`;
+      if (typeof envelope !== "string" || !envelope.startsWith(prefix) || envelope.length < prefix.length + MIN_ENVELOPE_BODY || envelope.length > prefix.length + MAX_ENVELOPE_BODY || !/^[A-Za-z0-9_-]+$/.test(envelope.slice(prefix.length))) {
+        throw new HttpError(400, "bad_request", "Malformed message.");
+      }
+      const drop = await mutateDrop(ix, (d) => d.burned_at || d.opened_at || d.body ? d : { ...d, body: envelope });
+      if (!drop || drop.sender !== me.id || drop.burned_at) throw missing;
+      if (drop.body !== envelope) throw new HttpError(409, "already_stored", "That message was already sent.");
+      return json(200, { drop_id: id, stored: true, expires_at: drop.expires_at });
+    },
     async "/drops/open"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const id = requireDropId(body);
@@ -4811,8 +4852,9 @@ ${inviteIx}`;
       const missing = new HttpError(404, "not_found", "No message with that id was sent to this account. It may already be deleted.");
       const peek = await backend.getDrop(ix);
       if (!peek || peek.recipient !== me.id) throw missing;
-      const drop = await mutateDrop(ix, (d) => d.burned_at || d.opened_at ? d : { ...d, opened_at: iso(now()), burn_deadline: iso(now() + BURN_AFTER_OPEN_MS) });
+      const drop = await mutateDrop(ix, (d) => d.burned_at || d.opened_at || !d.body ? d : { ...d, opened_at: iso(now()), burn_deadline: iso(now() + BURN_AFTER_OPEN_MS) });
       if (!drop || drop.recipient !== me.id) throw missing;
+      if (!drop.burned_at && !drop.body) throw missing;
       if (drop.burned_at || !drop.fragment) {
         throw new HttpError(410, "burned", "That message has been deleted and can never be opened again.", {
           burned_at: drop.burned_at,
@@ -4823,25 +4865,12 @@ ${inviteIx}`;
       return json(200, {
         drop_id: id,
         fragment: drop.fragment,
+        envelope: drop.body,
         from: from.codename,
         sent_at: drop.created_at,
         opened_at: drop.opened_at,
         burn_deadline: drop.burn_deadline
       });
-    },
-    // Who a waiting message is from and when it was sent, without opening it
-    // (no fragment is handed out and no timer starts).
-    async "/drops/peek"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const ix = dropIx(requireDropId(body));
-      const missing = new HttpError(404, "not_found", "No message with that id was sent to this account. It may already be deleted.");
-      const peek = await backend.getDrop(ix);
-      if (!peek || peek.recipient !== me.id) throw missing;
-      const drop = await mutateDrop(ix);
-      if (!drop || drop.recipient !== me.id || drop.burned_at) throw missing;
-      const from = await operativeById(drop.sender);
-      if (!from) throw missing;
-      return json(200, { from: from.codename, sent_at: drop.created_at, opened: Boolean(drop.opened_at) });
     },
     async "/drops/burn"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
@@ -4872,7 +4901,7 @@ ${inviteIx}`;
           burn_method: d.burn_method,
           fingerprint: d.fingerprint
         })),
-        inbound_live: inbound.filter((d) => !d.burned_at).length,
+        inbound_live: inbound.filter((d) => !d.burned_at && d.body).length,
         server_time: iso(now())
       });
     },
@@ -4888,8 +4917,9 @@ ${inviteIx}`;
       if (drop) await backend.removeDrop(ix, drop.rev);
       return json(200, { shredded: true });
     },
-    // Provider relay hook. Dormant in manual transport: the operative carries
-    // the envelope by hand and the server never sees it.
+    // Provider relay hook. Dormant in manual transport, where the sender
+    // tells the reader by text themselves. With a provider, the station sends
+    // the notice: who has written, never anything of what they wrote.
     async "/transport/send"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (!carrier.relay) {
@@ -4899,13 +4929,10 @@ ${inviteIx}`;
       const row = await backend.getDrop(ix);
       if (!row || row.sender !== me.id) throw new HttpError(404, "not_found", "No such unread message.");
       const drop = await mutateDrop(ix);
-      if (!drop || drop.burned_at) throw new HttpError(404, "not_found", "No such unread message.");
+      if (!drop || drop.burned_at || !drop.body || drop.opened_at) throw new HttpError(404, "not_found", "No such unread message.");
       const to = await operativeById(drop.recipient);
       if (!to?.phone_e164) throw new HttpError(409, "no_number", "The recipient has no delivery number on file.");
-      if (typeof body.envelope !== "string" || body.envelope.length > 4e3 || !body.envelope.startsWith(`D3D1.${drop.id}.`)) {
-        throw new HttpError(400, "bad_request", "Malformed envelope.");
-      }
-      await carrier.send({ to: to.phone_e164, body: body.envelope, env: env2 });
+      await carrier.send({ to: to.phone_e164, body: `You have a new drop from ${me.codename}.`, env: env2 });
       return json(202, { relayed: true, transport: carrier.name });
     }
   };
@@ -4914,7 +4941,7 @@ ${inviteIx}`;
     const ix = dropIx(id);
     const row = await backend.getDrop(ix);
     if (!row || row[role] !== me.id) throw new HttpError(404, "not_found", "No such message.");
-    const drop = await mutateDrop(ix, (d) => d.burned_at ? d : { ...d, fragment: null, burned_at: iso(now()), burn_method: method });
+    const drop = await mutateDrop(ix, (d) => d.burned_at ? d : ash(d, iso(now()), method));
     if (!drop) throw new HttpError(404, "not_found", "No such message.");
     return json(200, {
       drop_id: id,

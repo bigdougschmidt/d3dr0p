@@ -8,7 +8,7 @@ import { createVault } from '../server/vault.js';
 import { createClient, ApiError } from '../core/client.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import {
-  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop,
+  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop, sealDrop,
   signRequest, b64u, unb64u, publicIdentity,
 } from '../core/crypto.js';
 
@@ -23,6 +23,12 @@ const handler = createHandler({ backend, masterSecret, founderInvite, now: () =>
 const storedDrop = (dropId) => {
   const row = backend._tables.drops.get(vault.index('drop', dropId));
   return row ? vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`) : null;
+};
+/** Change what is stored for a message, the way only someone with the master key could. */
+const rewriteDrop = (dropId, change) => {
+  const row = backend._tables.drops.get(vault.index('drop', dropId));
+  const bind = `${row.sender}|${row.recipient}`;
+  row.sealed = vault.seal('drop', row.id_ix, change(vault.open('drop', row.id_ix, row.sealed, bind)), bind, 4096);
 };
 const storedOperative = (id) => {
   const row = backend._tables.operatives.get(id);
@@ -128,7 +134,7 @@ test('contacts: invitees are linked to the chief, not to each other', async () =
   assert.deepEqual(c.contacts.map((x) => x.codename).filter((n) => [names.asset, names.bot].includes(n)).sort(), [names.asset, names.bot].sort());
   const a = await client.whoami(asset);
   assert.deepEqual(a.contacts.map((x) => x.codename), [names.chief]);
-  await rejects(client.makeDrop(asset, { to: names.bot, plaintext: 'psst' }), 404, 'no_such_contact');
+  await rejects(client.sendDrop(asset, { to: names.bot, plaintext: 'psst' }), 404, 'no_such_contact');
   await rejects(client.call(asset, '/drops/create', { to: names.bot }), 404, 'no_such_contact');
   // seals are computed by the client from the keys it will actually use
   assert.equal(a.contacts[0].enc_pub, publicIdentity(chief).enc_pub);
@@ -136,12 +142,22 @@ test('contacts: invitees are linked to the chief, not to each other', async () =
   assert.match(c.fingerprint, /^([0-9A-F]{4} ){3}[0-9A-F]{4}$/);
 });
 
-test('full drop: seal, carry by hand, reveal, burn, receipt, shred', async () => {
+test('full drop: seal, hand in, find it waiting, reveal, burn, receipt, shred', async () => {
   const secret = 'The package is under the third bench. Bring umbrellas ☂ — two of them.';
-  const made = await client.makeDrop(chief, { to: names.asset, plaintext: secret, ttlSeconds: 3600 });
-  assert.match(made.envelope, /^D3D1\.[0-9A-Z]{10}\.[A-Za-z0-9_-]+$/);
-  assert.ok(!made.envelope.includes('bench'));
-  assert.ok(made.envelope.length < secret.length * 2 + 160, 'envelope stays text-message sized');
+  const made = await client.sendDrop(chief, { to: names.asset, plaintext: secret, ttlSeconds: 3600 });
+  assert.equal(made.envelope, undefined, 'the encrypted message goes to the station; nothing is left to carry');
+  if (!remote) {
+    const body = storedDrop(made.dropId).body;
+    assert.match(body, new RegExp(`^D3D1\\.${made.dropId}\\.[A-Za-z0-9_-]+$`));
+    assert.ok(!body.includes('bench'));
+  }
+  // it is on the reader's list, with the id that opens it; nobody else's
+  const listed = (await client.whoami(asset)).waiting.find((w) => w.drop_id === made.dropId);
+  assert.equal(listed.from, names.chief);
+  assert.equal(listed.opened, false);
+  assert.equal(listed.expires_at, made.expiresAt);
+  assert.equal((await client.whoami(bot)).waiting.some((w) => w.drop_id === made.dropId), false);
+  assert.equal((await client.whoami(chief)).waiting.some((w) => w.drop_id === made.dropId), false);
 
   let r = (await client.receipts(chief)).sent.find((d) => d.drop_id === made.dropId);
   assert.equal(r.status, 'live');
@@ -149,12 +165,10 @@ test('full drop: seal, carry by hand, reveal, burn, receipt, shred', async () =>
   assert.equal((await client.whoami(asset)).inbound_live >= 1, true);
 
   // only the addressee can fetch the fragment
-  await rejects(client.revealDrop(bot, made.envelope), 404, 'not_found');
+  await rejects(client.readDrop(bot, made.dropId), 404, 'not_found');
   await rejects(client.burnDrop(bot, made.dropId), 404);
 
-  // mangled the way a text thread might: line breaks and a prefix
-  const pasted = `Fwd: ${made.envelope.slice(0, 40)}\n ${made.envelope.slice(40)}  `;
-  const got = await client.revealDrop(asset, pasted);
+  const got = await client.readDrop(asset, made.dropId);
   assert.equal(got.plaintext, secret);
   assert.equal(got.from, names.chief);
   assert.equal(got.fingerprint, made.fingerprint);
@@ -169,8 +183,10 @@ test('full drop: seal, carry by hand, reveal, burn, receipt, shred', async () =>
   const again = await client.burnDrop(asset, made.dropId);
   assert.equal(again.burned_at, burn.burned_at, 'burn is idempotent');
 
-  // after the burn the same text and the right cover key are useless
-  await rejects(client.revealDrop(asset, made.envelope), 410, 'burned');
+  // after the burn nothing of the message is left on the station, and the right keys open nothing
+  if (!remote) assert.deepEqual([storedDrop(made.dropId).body, storedDrop(made.dropId).fragment], [null, null]);
+  assert.equal((await client.whoami(asset)).waiting.some((w) => w.drop_id === made.dropId), false);
+  await rejects(client.readDrop(asset, made.dropId), 410, 'burned');
 
   r = (await client.receipts(chief)).sent.find((d) => d.drop_id === made.dropId);
   assert.equal(r.status, 'burned');
@@ -184,62 +200,184 @@ test('full drop: seal, carry by hand, reveal, burn, receipt, shred', async () =>
 });
 
 test('reply travels the other way; agent kind works the same', async () => {
-  const reply = await client.makeDrop(asset, { to: names.chief, plaintext: 'Understood. Umbrellas acquired.' });
-  assert.equal((await client.revealDrop(chief, reply.envelope)).plaintext, 'Understood. Umbrellas acquired.');
+  const reply = await client.sendDrop(asset, { to: names.chief, plaintext: 'Understood. Umbrellas acquired.' });
+  assert.equal((await client.readDrop(chief, reply.dropId)).plaintext, 'Understood. Umbrellas acquired.');
   await client.burnDrop(chief, reply.dropId);
-  const toBot = await client.makeDrop(chief, { to: names.bot, plaintext: 'status?' });
-  assert.equal((await client.revealDrop(bot, toBot.envelope)).plaintext, 'status?');
+  const toBot = await client.sendDrop(chief, { to: names.bot, plaintext: 'status?' });
+  assert.equal((await client.readDrop(bot, toBot.dropId)).plaintext, 'status?');
   await client.burnDrop(bot, toBot.dropId);
 });
 
 test('tampering and misdelivery are detected', async () => {
-  const made = await client.makeDrop(chief, { to: names.asset, plaintext: 'do not alter' });
-  const flipped = made.envelope.slice(0, -3) + (made.envelope.at(-3) === 'A' ? 'B' : 'A') + made.envelope.slice(-2);
-  await assert.rejects(client.revealDrop(asset, flipped), /would not open/);
-  await assert.rejects(client.revealDrop(asset, made.envelope.slice(0, 60)), /does not look like|incomplete/);
-  // a forged sender key fails authentication even with the right fragment
+  const made = await client.sendDrop(chief, { to: names.asset, plaintext: 'do not alter' });
   if (!remote) {
+    // whoever holds the database and the master key can change what is stored; the reader's device notices
+    const { body, fragment } = storedDrop(made.dropId);
+    const flipped = body.slice(0, -3) + (body.at(-3) === 'A' ? 'B' : 'A') + body.slice(-2);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: flipped }));
+    // (said in a way a program can act on: it is open on the server, will never be readable, and can only be deleted)
+    await assert.rejects(client.readDrop(asset, made.dropId), (e) => e.unreadable === true && e.dropId === made.dropId && /would not open/.test(e.message));
+    // a one-time key that is no key at all gets the same plain sentence, not the library's own words
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: `D3D1.${made.dropId}.${b64u(new Uint8Array(32 + 64))}` }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /^Error: The message would not open\. It was damaged on the way/);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: body.slice(0, 60) }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /not a whole D3Dr0p message/);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: ` ${body}` }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /not a whole D3Dr0p message/);
+    // another message from the same sender to the same reader, put in its place
+    const other = await client.sendDrop(chief, { to: names.asset, plaintext: 'a different one' });
+    const otherStored = storedDrop(other.dropId);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: otherStored.body }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /different one than was asked for/);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: otherStored.body.replace(other.dropId, made.dropId), fragment: otherStored.fragment }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /would not open/);
+    await client.recallDrop(chief, other.dropId);
+    rewriteDrop(made.dropId, (d) => ({ ...d, body, fragment }));
+    // a forged sender key fails authentication even with the right fragment
     const frag = storedDrop(made.dropId).fragment;
-    const env = parseEnvelope(made.envelope);
+    const env = parseEnvelope(body);
     const realSender = { codename: chief.codename, enc_pub: b64u(chief.encPub) };
     assert.equal(openDrop({ envelope: env, fragmentB64: frag, recipient: asset, sender: realSender }), 'do not alter');
     assert.throws(() => openDrop({ envelope: env, fragmentB64: frag, recipient: asset, sender: { codename: chief.codename, enc_pub: b64u(bot.encPub) } }), /would not open/, 'wrong sender key');
     assert.throws(() => openDrop({ envelope: env, fragmentB64: frag, recipient: asset, sender: { ...realSender, codename: bot.codename } }), /would not open/, 'wrong sender name');
     assert.throws(() => openDrop({ envelope: env, fragmentB64: b64u(new Uint8Array(32)), recipient: asset, sender: realSender }), /would not open/, 'useless without the fragment');
   }
-  assert.equal((await client.revealDrop(asset, made.envelope)).plaintext, 'do not alter');
+  assert.equal((await client.readDrop(asset, made.dropId)).plaintext, 'do not alter');
   await client.burnDrop(asset, made.dropId);
 });
 
 test('sender recall destroys an unread drop', async () => {
-  const made = await client.makeDrop(chief, { to: names.asset, plaintext: 'abort' });
+  const made = await client.sendDrop(chief, { to: names.asset, plaintext: 'abort' });
   await rejects(client.recallDrop(asset, made.dropId), 404);
   await rejects(client.shredReceipt(chief, made.dropId), 409, 'not_burned');
   assert.equal((await client.recallDrop(chief, made.dropId)).burn_method, 'recalled_by_sender');
-  await rejects(client.revealDrop(asset, made.envelope), 410, 'burned');
+  await rejects(client.readDrop(asset, made.dropId), 410, 'burned');
 });
 
 test('input validation', async () => {
-  await rejects(client.makeDrop(chief, { to: names.asset, plaintext: 'x', ttlSeconds: 5 }), 400);
+  await rejects(client.sendDrop(chief, { to: names.asset, plaintext: 'x', ttlSeconds: 5 }), 400);
   await rejects(client.call(chief, '/drops/open', { drop_id: 'nope' }), 400);
   await rejects(client.call(chief, '/nope', {}), 404);
-  await rejects(client.relay(chief, 'AAAAAAAAAA', 'D3D1.x'), 501, 'manual_transport');
+  await rejects(client.relay(chief, 'AAAAAAAAAA'), 501, 'manual_transport');
+  await rejects(client.call(chief, '/drops/peek', { drop_id: 'AAAAAAAAAA' }), 404);
+});
+
+test('a message is handed in once, by its sender, and is not there to read until it is', async () => {
+  const contacts = (await client.whoami(chief)).contacts;
+  const to = contacts.find((c) => c.codename === names.asset);
+  const reserve = () => client.call(chief, '/drops/create', { to: names.asset, to_enc_pub: to.enc_pub });
+  const sealFor = (drop, plaintext) => sealDrop({ plaintext, dropId: drop.drop_id, fragmentB64: drop.fragment, sender: chief, recipient: to });
+  const drop = await reserve();
+  const envelope = sealFor(drop, 'handed in by hand');
+  // reserved but not handed in: not on the reader's list, not there to open, and no clock starts
+  let view = await client.whoami(asset);
+  assert.equal(view.waiting.some((w) => w.drop_id === drop.drop_id), false);
+  const before = view.inbound_live;
+  await rejects(client.readDrop(asset, drop.drop_id), 404, 'not_found');
+  if (!remote) assert.equal(storedDrop(drop.drop_id).opened_at, null);
+  // only the sender hands it in; same answer for a stranger, the reader and a message that does not exist
+  await rejects(client.call(asset, '/drops/deposit', { drop_id: drop.drop_id, envelope }), 404, 'not_found');
+  await rejects(client.call(bot, '/drops/deposit', { drop_id: drop.drop_id, envelope }), 404, 'not_found');
+  const noSuch = drop.drop_id.slice(0, -1) + (drop.drop_id.endsWith('A') ? 'B' : 'A');
+  await rejects(client.call(chief, '/drops/deposit', { drop_id: noSuch, envelope: envelope.replace(drop.drop_id, noSuch) }), 404, 'not_found');
+  // only something shaped like this message's own encrypted text
+  const body = envelope.split('.')[2];
+  const bad = [
+    undefined, 7, '', envelope.slice(0, 40), `${envelope}=`, `${envelope} `, `x${envelope}`, envelope.replace(drop.drop_id, noSuch),
+    `D3D1.${drop.drop_id}.${'A'.repeat(106)}`, `D3D1.${drop.drop_id}.${'A'.repeat(2753)}`, `D3D1.${drop.drop_id}.${body.slice(0, -1)}.`,
+    { toString: () => envelope }, [envelope],
+  ];
+  for (const e of bad) await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope: e }), 400, 'bad_request');
+  await rejects(client.call(chief, '/drops/deposit', { drop_id: '../x', envelope }), 400);
+  if (!remote) assert.equal(storedDrop(drop.drop_id).body, null);
+  // handed in: now it waits
+  assert.equal((await client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope })).stored, true);
+  view = await client.whoami(asset);
+  assert.equal(view.inbound_live, before + 1);
+  assert.equal(view.waiting.some((w) => w.drop_id === drop.drop_id), true);
+  // again with the same text is the same answer (a retry); with another text it is refused, read or unread
+  assert.equal((await client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope })).stored, true);
+  const swapped = sealFor(drop, 'something else entirely');
+  await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope: swapped }), 409, 'already_stored');
+  assert.equal((await client.readDrop(asset, drop.drop_id)).plaintext, 'handed in by hand');
+  await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope: swapped }), 409, 'already_stored');
+  await client.burnDrop(asset, drop.drop_id);
+  // nothing goes into a deleted one
+  await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope }), 404, 'not_found');
+  if (!remote) assert.equal(storedDrop(drop.drop_id).body, null);
+  // the largest message fits, and one that was never handed in is taken back
+  const longest = await client.sendDrop(chief, { to: names.asset, plaintext: 'é'.repeat(1000) });
+  assert.equal((await client.readDrop(asset, longest.dropId)).plaintext, 'é'.repeat(1000));
+  await client.burnDrop(asset, longest.dropId);
+  const failing = createClient({
+    baseUrl: 'http://station.test',
+    fetchImpl: (url, init) => (String(url).endsWith('/drops/deposit') ? Promise.reject(new TypeError('offline')) : handler(new Request(url, init))),
+  });
+  if (!remote) {
+    const rowsBefore = new Set(backend._tables.drops.keys());
+    await assert.rejects(failing.sendDrop(chief, { to: names.asset, plaintext: 'lost on the way', contacts }), /offline/);
+    const left = [...backend._tables.drops.keys()].filter((k) => !rowsBefore.has(k));
+    assert.equal(left.length, 1);
+    const stub = vault.open('drop', left[0], backend._tables.drops.get(left[0]).sealed, `${backend._tables.drops.get(left[0]).sender}|${backend._tables.drops.get(left[0]).recipient}`);
+    assert.equal(stub.burn_method, 'recalled_by_sender');
+    assert.equal(stub.body, null);
+
+    // The answer to the hand-in is lost, though the message arrived. Asked
+    // again (the same text is the same answer), and the message is sent.
+    const through = (after) => createClient({
+      baseUrl: 'http://station.test',
+      fetchImpl: async (url, init) => {
+        const res = await handler(new Request(url, init));
+        await after(String(url), init);
+        return res;
+      },
+    });
+    let lose = 1;
+    const kept = await through(async (url) => {
+      if (url.endsWith('/drops/deposit') && lose-- > 0) throw new TypeError('answer lost');
+    }).sendDrop(chief, { to: names.asset, plaintext: 'second try', contacts });
+    assert.equal((await client.readDrop(asset, kept.dropId)).plaintext, 'second try');
+    await client.burnDrop(asset, kept.dropId);
+    // Lost both times, and its reader opens it before it can be taken back: it was sent, and the sender is not told otherwise.
+    let seen = null;
+    const read = await through(async (url, init) => {
+      if (!url.endsWith('/drops/deposit')) return;
+      seen ??= (await client.readDrop(asset, JSON.parse(init.body).drop_id)).plaintext;
+      throw new TypeError('answer lost');
+    }).sendDrop(chief, { to: names.asset, plaintext: 'read in the meantime', contacts });
+    assert.equal(seen, 'read in the meantime');
+    assert.equal((await client.receipts(chief)).sent.find((d) => d.drop_id === read.dropId).opened_at !== null, true);
+    // Lost, and the connection is gone for the taking back too: nobody knows, and the sender is told exactly that.
+    const cutOff = createClient({
+      baseUrl: 'http://station.test',
+      fetchImpl: async (url, init) => {
+        if (String(url).endsWith('/drops/recall')) throw new TypeError('offline');
+        const res = await handler(new Request(url, init));
+        if (String(url).endsWith('/drops/deposit')) throw new TypeError('answer lost');
+        return res;
+      },
+    });
+    await assert.rejects(cutOff.sendDrop(chief, { to: names.asset, plaintext: 'who knows', contacts }), /not certain whether the message went/);
+    const unsure = (await client.whoami(asset)).waiting.at(-1);
+    assert.equal((await client.readDrop(asset, unsure.drop_id)).plaintext, 'who knows');
+    await client.burnDrop(asset, unsure.drop_id);
+  }
 });
 
 test('deadlines: unread drops expire, opened drops auto-burn, receipts vanish', { skip: remote && 'needs the fake clock' }, async () => {
-  const a = await client.makeDrop(chief, { to: names.asset, plaintext: 'too late', ttlSeconds: 600 });
+  const a = await client.sendDrop(chief, { to: names.asset, plaintext: 'too late', ttlSeconds: 600 });
   tick(601e3);
-  await rejects(client.revealDrop(asset, a.envelope), 410, 'burned');
+  await rejects(client.readDrop(asset, a.dropId), 410, 'burned');
   let r = (await client.receipts(chief)).sent.find((d) => d.drop_id === a.dropId);
   assert.equal(r.burn_method, 'expired_unread');
   assert.equal(storedDrop(a.dropId).fragment, null);
 
-  const b = await client.makeDrop(chief, { to: names.asset, plaintext: 'read me twice, quickly' });
-  assert.equal((await client.revealDrop(asset, b.envelope)).plaintext, 'read me twice, quickly');
+  const b = await client.sendDrop(chief, { to: names.asset, plaintext: 'read me twice, quickly' });
+  assert.equal((await client.readDrop(asset, b.dropId)).plaintext, 'read me twice, quickly');
   tick(5 * 60e3);
-  assert.equal((await client.revealDrop(asset, b.envelope)).plaintext, 'read me twice, quickly', 'retry allowed inside the burn window');
+  assert.equal((await client.readDrop(asset, b.dropId)).plaintext, 'read me twice, quickly', 'retry allowed inside the burn window');
   tick(5 * 60e3 + 1000);
-  await rejects(client.revealDrop(asset, b.envelope), 410, 'burned');
+  await rejects(client.readDrop(asset, b.dropId), 410, 'burned');
   r = (await client.receipts(chief)).sent.find((d) => d.drop_id === b.dropId);
   assert.equal(r.burn_method, 'auto_burn_timer');
 
@@ -249,7 +387,7 @@ test('deadlines: unread drops expire, opened drops auto-burn, receipts vanish', 
 });
 
 test('database holds only ciphertext and keyed indexes', { skip: remote && 'inspects the local backend' }, async () => {
-  const live = await client.makeDrop(chief, { to: names.asset, plaintext: 'still out there' });
+  const live = await client.sendDrop(chief, { to: names.asset, plaintext: 'still out there' });
   await client.createInvite(chief, { kind: 'human', label: 'sleeper-cell' });
   const t = backend._tables;
   assert.ok(t.operatives.size >= 3 && t.drops.size >= 1 && t.invites.size >= 1);
@@ -278,9 +416,23 @@ test('database holds only ciphertext and keyed indexes', { skip: remote && 'insp
   assert.throws(() => vault.open('drop', 'some-other-row', d1.sealed, bind));
   assert.throws(() => vault.open('drop', d1.id_ix, d1.sealed, `${d1.recipient}|${d1.sender}`));
   assert.throws(() => createVault(randomToken(32)).open('drop', d1.id_ix, d1.sealed, bind));
-  // ciphertext length does not depend on a drop's state
+  // the encrypted message itself is in there, sealed again like everything else
+  const body = storedDrop(live.dropId).body;
+  assert.match(body, /^D3D1\./);
+  assert.equal(dump.includes(body.split('.')[2].slice(0, 24)), false, 'database dump leaks the encrypted message');
+  // ciphertext length does not depend on a drop's state or on how much was written:
+  // a short one, the longest one, one reserved and not handed in, one being read, one deleted
+  const long = await client.sendDrop(chief, { to: names.asset, plaintext: '密'.repeat(666) });
+  const reserved = await client.call(chief, '/drops/create', { to: names.asset });
+  const read = await client.sendDrop(chief, { to: names.asset, plaintext: 'x' });
+  await client.readDrop(asset, read.dropId);
+  const gone = await client.sendDrop(chief, { to: names.asset, plaintext: 'y'.repeat(900) });
+  await client.recallDrop(chief, gone.dropId);
+  assert.deepEqual([storedDrop(reserved.drop_id).body, storedDrop(gone.dropId).body], [null, null]);
   const lengths = new Set([...t.drops.values()].map((d) => d.sealed.length));
-  assert.equal(lengths.size, 1, 'live, read and burned drops are indistinguishable by size');
+  assert.equal(lengths.size, 1, 'waiting, reserved, read and deleted messages, long or short, are indistinguishable by size');
+  for (const id of [long.dropId, reserved.drop_id]) await client.recallDrop(chief, id);
+  await client.burnDrop(asset, read.dropId);
   await client.recallDrop(chief, live.dropId);
 });
 
@@ -297,7 +449,7 @@ test('founder invitation works exactly once; station refuses to run without a ma
 });
 
 test('scheduled sweep destroys due fragments with nobody logged in', { skip: remote && 'needs the fake clock' }, async () => {
-  const d = await client.makeDrop(chief, { to: names.asset, plaintext: 'tick tock', ttlSeconds: 300 });
+  const d = await client.sendDrop(chief, { to: names.asset, plaintext: 'tick tock', ttlSeconds: 300 });
   assert.ok(storedDrop(d.dropId).fragment);
   tick(301e3);
   const res = await handler(new Request('http://station.test/api/v1/sweep', { method: 'POST' }));
@@ -382,7 +534,7 @@ test('cover-key guessing is limited per codename, even in a parallel burst', { s
 test('parallel drops cannot exceed the per-sender caps; oversized bodies are cut off', { skip: remote && 'local only' }, async () => {
   const count = () => [...backend._tables.drops.values()].length;
   const start = count();
-  const results = await Promise.allSettled(Array.from({ length: 80 }, () => client.makeDrop(chief, { to: names.asset, plaintext: 'flood' })));
+  const results = await Promise.allSettled(Array.from({ length: 80 }, () => client.sendDrop(chief, { to: names.asset, plaintext: 'flood' })));
   const made = results.filter((r) => r.status === 'fulfilled').map((r) => r.value);
   const mineLive = (await client.receipts(chief)).sent.filter((d) => d.status === 'live').length;
   assert.ok(mineLive <= 20, `live drops capped (got ${mineLive})`);
@@ -391,7 +543,7 @@ test('parallel drops cannot exceed the per-sender caps; oversized bodies are cut
   for (const d of (await client.receipts(chief)).sent) if (d.status === 'burned') await client.shredReceipt(chief, d.drop_id);
   // a long message is refused before a drop is reserved
   const n = count();
-  await assert.rejects(client.makeDrop(chief, { to: names.asset, plaintext: '密'.repeat(1000) }), /too long/);
+  await assert.rejects(client.sendDrop(chief, { to: names.asset, plaintext: '密'.repeat(1000) }), /too long/);
   assert.equal(count(), n, 'no orphan drop');
   // a streamed body with no content-length is abandoned once it passes the limit
   const big = new ReadableStream({
@@ -402,12 +554,12 @@ test('parallel drops cannot exceed the per-sender caps; oversized bodies are cut
 });
 
 test('a database writer without the master key cannot re-aim or forge records', { skip: remote && 'local only' }, async () => {
-  const d = await client.makeDrop(chief, { to: names.asset, plaintext: 'for asset only' });
+  const d = await client.sendDrop(chief, { to: names.asset, plaintext: 'for asset only' });
   const row = backend._tables.drops.get(vault.index('drop', d.dropId));
   const botId = (await backend.operativeByIndex(vault.index('codename', names.bot))).id;
   const assetId = row.recipient;
   row.recipient = botId; // re-aim the drop at another operative
-  await rejects(client.revealDrop(bot, d.envelope), 500);
+  await rejects(client.readDrop(bot, d.dropId), 500);
   row.recipient = assetId;
   // forge a contact link between two operatives who were never introduced
   await backend.insertChannel(assetId, botId, 'v1.forged');
@@ -424,7 +576,7 @@ test('a database writer without the master key cannot re-aim or forge records', 
   assert.equal(rows.size, 0);
   const keep = await client.createInvite(chief);
   await client.revokeInvite(chief, keep.id);
-  assert.equal((await client.revealDrop(asset, d.envelope)).plaintext, 'for asset only');
+  assert.equal((await client.readDrop(asset, d.dropId)).plaintext, 'for asset only');
   await client.burnDrop(asset, d.dropId);
 });
 
@@ -432,7 +584,7 @@ test('ledger cap bounds how many rows one operative can create', { skip: remote 
   let made = 0;
   await assert.rejects(async () => {
     for (let i = 0; i < 80; i++) {
-      const d = await client.makeDrop(asset, { to: names.chief, plaintext: 'spam' });
+      const d = await client.sendDrop(asset, { to: names.chief, plaintext: 'spam' });
       await client.recallDrop(asset, d.dropId);
       made++;
     }
@@ -455,8 +607,8 @@ test('passkey identity: PIN rules, and keys that need both the passkey secret an
 });
 
 test('key rotation: old key signs, new key proves itself, packages in flight are destroyed', { skip: remote && 'local only' }, async () => {
-  const toAsset = await client.makeDrop(chief, { to: names.asset, plaintext: 'sealed for the old keys' });
-  const fromAsset = await client.makeDrop(asset, { to: names.chief, plaintext: 'also for the old keys' });
+  const toAsset = await client.sendDrop(chief, { to: names.asset, plaintext: 'sealed for the old keys' });
+  const fromAsset = await client.sendDrop(asset, { to: names.chief, plaintext: 'also for the old keys' });
   const staleContacts = (await client.whoami(chief)).contacts;
   const oldSeal = staleContacts.find((c) => c.codename === names.asset).fingerprint;
   const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '482913');
@@ -482,18 +634,18 @@ test('key rotation: old key signs, new key proves itself, packages in flight are
   assert.equal(me.contacts[0].codename, names.chief, 'contacts survive');
   // both packages are ash, and say why
   assert.equal(storedDrop(toAsset.dropId).fragment, null);
-  await rejects(client.revealDrop(next, toAsset.envelope), 410, 'burned');
+  await rejects(client.readDrop(next, toAsset.dropId), 410, 'burned');
   const receipts = (await client.receipts(chief)).sent.find((d) => d.drop_id === toAsset.dropId);
   assert.equal(receipts.burn_method, 'keys_changed');
   assert.equal(storedDrop(fromAsset.dropId).burn_method, 'keys_changed');
   // a sender still holding the old key is stopped before making an unreadable package
   const before = backend._tables.drops.size;
-  await rejects(client.makeDrop(chief, { to: names.asset, plaintext: 'to a stale key', contacts: staleContacts }), 409, 'stale_contact');
+  await rejects(client.sendDrop(chief, { to: names.asset, plaintext: 'to a stale key', contacts: staleContacts }), 409, 'stale_contact');
   assert.equal(backend._tables.drops.size, before);
   const fresh = (await client.whoami(chief)).contacts;
   assert.notEqual(fresh.find((c) => c.codename === names.asset).fingerprint, oldSeal, 'the seal changes with the keys');
-  const d = await client.makeDrop(chief, { to: names.asset, plaintext: 'for the new keys', contacts: fresh });
-  assert.equal((await client.revealDrop(next, d.envelope)).plaintext, 'for the new keys');
+  const d = await client.sendDrop(chief, { to: names.asset, plaintext: 'for the new keys', contacts: fresh });
+  assert.equal((await client.readDrop(next, d.dropId)).plaintext, 'for the new keys');
   await client.burnDrop(next, d.dropId);
   for (const r of (await client.receipts(chief)).sent) await client.shredReceipt(chief, r.drop_id);
   for (const r of (await client.receipts(next)).sent) await client.shredReceipt(next, r.drop_id);
@@ -528,7 +680,7 @@ test('key rotation races: one of two rivals wins; a drop slipped in under the ol
   const gate = new Promise((r) => { release = r; });
   const atInsert = new Promise((r) => { arrived = r; });
   backend.insertDrop = async (row) => { arrived(); await gate; return realInsert.call(backend, row); };
-  const slipped = second().makeDrop(asset, { to: names.chief, plaintext: 'wire the money', contacts });
+  const slipped = second().sendDrop(asset, { to: names.chief, plaintext: 'wire the money', contacts });
   await atInsert;
   backend.insertDrop = realInsert;
   const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '264801');
@@ -543,13 +695,13 @@ test('key rotation races: one of two rivals wins; a drop slipped in under the ol
   // the same on the other side: the recipient changes keys while a drop for them is being filed
   const chiefContacts = (await client.whoami(chief)).contacts;
   backend.insertDrop = async (row) => { backend.insertDrop = realInsert; await client.rotateKeys(asset, winner); asset = winner; return realInsert.call(backend, row); };
-  await rejects(second().makeDrop(chief, { to: names.asset, plaintext: 'sealed for keys that just went', contacts: chiefContacts }), 409, 'stale_contact');
+  await rejects(second().sendDrop(chief, { to: names.asset, plaintext: 'sealed for keys that just went', contacts: chiefContacts }), 409, 'stale_contact');
   assert.equal(backend._tables.drops.size, before);
   tick(16 * 60e3);
 });
 
 test('the chief can retire an operative; everything about them is removed', { skip: remote && 'local only' }, async () => {
-  await client.makeDrop(chief, { to: names.bot, plaintext: 'last orders' });
+  await client.sendDrop(chief, { to: names.bot, plaintext: 'last orders' });
   await rejects(client.retireOperative(asset, names.bot), 404, 'no_such_contact');
   await rejects(client.retireOperative(asset, names.chief), 404, 'no_such_contact');
   await rejects(client.retireOperative(chief, names.chief), 404);
@@ -599,8 +751,8 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   assert.deepEqual((await client.whoami(wren)).contacts.map((c) => c.codename), ['hawk-zulu']);
   assert.deepEqual((await client.whoami(hawk)).contacts.map((c) => c.codename), ['wren-zulu']);
   assert.ok(!(await client.whoami(chief)).members.some((m) => m.codename === 'wren-zulu'), 'the chief does not see a handler\'s circle');
-  const d = await client.makeDrop(hawk, { to: 'wren-zulu', plaintext: 'our own channel' });
-  assert.equal((await client.revealDrop(wren, d.envelope)).plaintext, 'our own channel');
+  const d = await client.sendDrop(hawk, { to: 'wren-zulu', plaintext: 'our own channel' });
+  assert.equal((await client.readDrop(wren, d.dropId)).plaintext, 'our own channel');
   await client.burnDrop(wren, d.dropId);
 
   // who may retire whom
@@ -701,41 +853,35 @@ test('everyone can invite: chains of contacts, who may remove whom, and who has 
   await rejects(client.retireOperative(cy, 'ada-zulu'), 403, 'forbidden');
 
   // who has something waiting for ada, oldest first, without handing out anything that opens it
-  const fromBen = await client.makeDrop(ben, { to: 'ada-zulu', plaintext: 'ben here' });
+  const fromBen = await client.sendDrop(ben, { to: 'ada-zulu', plaintext: 'ben here' });
   tick(1000);
-  const fromChief = await client.makeDrop(chief, { to: 'ada-zulu', plaintext: 'chief here' });
+  const fromChief = await client.sendDrop(chief, { to: 'ada-zulu', plaintext: 'chief here' });
   let view = await client.whoami(ada);
-  assert.deepEqual(view.waiting.map((w) => [w.from, w.opened]), [['ben-zulu', false], [names.chief, false]]);
+  assert.deepEqual(view.waiting.map((w) => [w.drop_id, w.from, w.opened]), [[fromBen.dropId, 'ben-zulu', false], [fromChief.dropId, names.chief, false]]);
   assert.equal(view.waiting[0].sent_at, storedDrop(fromBen.dropId).created_at);
   assert.equal(view.inbound_live, 2);
-  assert.ok(!JSON.stringify(view).includes(fromBen.dropId) && !JSON.stringify(view).includes(fromChief.dropId));
-  assert.deepEqual(Object.keys(view.waiting[0]).sort(), ['from', 'opened', 'sent_at']);
+  // the list says who, when and which; nothing that opens a message, and nothing of what it says
+  assert.deepEqual(Object.keys(view.waiting[0]).sort(), ['drop_id', 'expires_at', 'from', 'opened', 'sent_at']);
+  assert.ok(!JSON.stringify(view).includes(storedDrop(fromBen.dropId).fragment) && !JSON.stringify(view).includes('D3D1.'));
+  assert.equal(storedDrop(fromBen.dropId).opened_at, null, 'looking at the list opens nothing and starts no timer');
   assert.deepEqual((await client.whoami(ben)).waiting, []);
-
-  // a link can be asked who it is from; that opens nothing and starts no timer
-  const seen = await client.peekDrop(ada, fromBen.envelope);
-  assert.deepEqual(seen, { dropId: fromBen.dropId, from: 'ben-zulu', sentAt: storedDrop(fromBen.dropId).created_at, opened: false });
-  assert.equal(storedDrop(fromBen.dropId).opened_at, null);
-  assert.ok(storedDrop(fromBen.dropId).fragment);
-  const peeked = await (await raw(ada, '/drops/peek', JSON.stringify({ drop_id: fromBen.dropId }))).json();
-  assert.deepEqual(Object.keys(peeked).sort(), ['from', 'opened', 'sent_at']);
   // not for anyone else, the sender included; same answer as a message that does not exist
-  await rejects(client.peekDrop(chief, fromBen.envelope), 404, 'not_found');
-  await rejects(client.peekDrop(ben, fromBen.envelope), 404, 'not_found');
+  await rejects(client.readDrop(chief, fromBen.dropId), 404, 'not_found');
+  await rejects(client.readDrop(ben, fromBen.dropId), 404, 'not_found');
   const noSuch = fromBen.dropId.slice(0, -1) + (fromBen.dropId.endsWith('A') ? 'B' : 'A');
-  await rejects(client.call(ada, '/drops/peek', { drop_id: noSuch }), 404, 'not_found');
-  await rejects(client.call(ada, '/drops/peek', { drop_id: '../x' }), 400);
+  await rejects(client.readDrop(ada, noSuch), 404, 'not_found');
+  assert.equal(storedDrop(fromBen.dropId).opened_at, null);
 
-  assert.equal((await client.revealDrop(ada, fromBen.envelope)).plaintext, 'ben here');
-  assert.equal((await client.peekDrop(ada, fromBen.envelope)).opened, true);
-  assert.deepEqual((await client.whoami(ada)).waiting.map((w) => [w.from, w.opened]), [['ben-zulu', true], [names.chief, false]]);
+  assert.equal((await client.readDrop(ada, fromBen.dropId)).plaintext, 'ben here');
+  view = await client.whoami(ada);
+  assert.deepEqual(view.waiting.map((w) => [w.from, w.opened]), [['ben-zulu', true], [names.chief, false]]);
+  assert.equal(view.waiting[0].burn_deadline, storedDrop(fromBen.dropId).burn_deadline);
   await client.burnDrop(ada, fromBen.dropId);
-  await rejects(client.peekDrop(ada, fromBen.envelope), 404, 'not_found');
   assert.deepEqual((await client.whoami(ada)).waiting.map((w) => w.from), [names.chief]);
   // a message that ran out of time is no longer waiting
   tick(25 * 3600e3);
   assert.deepEqual((await client.whoami(ada)).waiting, []);
-  await rejects(client.peekDrop(ada, fromChief.envelope), 404, 'not_found');
+  await rejects(client.readDrop(ada, fromChief.dropId), 410, 'burned');
 
   // invitations stop five deep, so a removal always has a bounded way down
   const dee = await join(ben, 'dee-zulu');
@@ -1164,8 +1310,8 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
   tick(16 * 60e3);
   // the hint: cleaned up, kept with the invitation, then with the tie it makes
   const accents = 'é'.repeat(40);
-  const inv = await client.createInvite(chief, { label: `  gym\u0000 buddy ☕ ${'x'.repeat(60)}` });
-  assert.equal(inv.label, `gym  buddy ☕ ${'x'.repeat(27)}`, 'control characters out, 40 characters at most');
+  const inv = await client.createInvite(chief, { label: `  gymnasium\u0000 buddy ☕ ${'x'.repeat(60)}` });
+  assert.equal(inv.label, `gymnasium  buddy ☕ ${'x'.repeat(21)}`, 'control characters out, 40 characters at most');
   assert.equal((await client.listInvites(chief)).invites.find((i) => i.id === inv.id).label, inv.label);
   const hana = await deriveIdentity('hana-zulu', phrase('hana'));
   await client.enroll(hana, { invite: inv.code });
@@ -1173,7 +1319,7 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
   assert.equal(seenByChief.hint, inv.label);
   // the invited person is never shown it, and gets none for the person who invited them
   const hanaSees = await client.whoami(hana);
-  assert.equal(JSON.stringify(hanaSees).includes('gym'), false);
+  assert.equal(JSON.stringify(hanaSees).includes('gymnasium'), false);
   assert.equal(hanaSees.contacts.find((c) => c.codename === names.chief).hint, undefined);
   // an organizer's hint is shown to the admin the same way
   const org = await client.createInvite(chief, { grant: 'handler', label: accents });
@@ -1198,7 +1344,8 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
   // stored like everything else: unreadable, and no longer for having accents or emoji in it
   assert.equal(new Set([...backend._tables.channels.values()].map((row) => row.sealed.length)).size, 1);
   const dump = Object.values(backend._tables).flatMap((t) => [...t.values()]).flatMap((row) => Object.values(row)).join(' ');
-  for (const leak of ['gym', 'buddy', 'ééé']) assert.equal(dump.includes(leak), false, `database dump leaks ${leak}`);
+  // (words long enough not to turn up by chance in thousands of characters of sealed text)
+  for (const leak of ['gymnasium', 'buddy ☕', 'ééé']) assert.equal(dump.includes(leak), false, `database dump leaks ${leak}`);
 
   // places: three in all, open invitations included
   assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 });

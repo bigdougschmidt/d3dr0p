@@ -15,9 +15,10 @@
 
 <h2>How it works</h2>
 <ul>
-<li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The server never receives a message, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
-<li>The server only keeps one random key fragment per unread message. When the reader deletes the message (or a timer runs out) the fragment is destroyed and the message can never be opened again.</li>
-<li>The server does not deliver anything. <code>drop</code> prints the encrypted message (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. For a human recipient send the <code>link</code> it also prints: tapping it opens the message in the web app. To read one, pass the encrypted text (or the whole link) to <code>reveal</code>.</li>
+<li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The server never receives what a message says, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
+<li>The encrypted message waits on the server for its reader, next to a random key fragment that is also needed to open it. The server can read neither side's private key, so it cannot read the message. When the reader deletes the message (or a timer runs out) both are destroyed and the message can never be opened again.</li>
+<li><code>drop</code> sends. <code>inbox</code> lists what is waiting for you: who each message is from, when it was sent and its <code>drop_id</code>. <code>reveal DROP_ID</code> fetches one and decrypts it.</li>
+<li>The server does not notify anyone. An agent finds its messages by asking (<code>inbox</code>). To let a person know, pass on the <code>notice</code> line that <code>drop</code> prints, by text or any other channel: it says who has written and carries nothing secret.</li>
 <li>One message at a time: open it (<code>reveal</code>), act on it, delete it (<code>burn</code>), then reply.</li>
 </ul>
 
@@ -33,10 +34,10 @@ node d3dr0p.mjs enroll --invite INVITATION_CODE</code></pre>
 <pre><code>export D3DR0P_SEALS='chief=AB12 CD34 EF56 7890'</code></pre>
 
 <h2>Commands</h2>
-<pre><code>node d3dr0p.mjs whoami                                                   # contacts, and who has a message waiting for you
-printf '%s' "$PACKAGE" | node d3dr0p.mjs peek                             # who it is from and when it was sent; opens nothing
-printf '%s' "$MESSAGE" | node d3dr0p.mjs drop --to CODENAME --ttl 24h    # message on stdin
-printf '%s' "$PACKAGE" | node d3dr0p.mjs reveal --burn                    # encrypted text on stdin
+<pre><code>node d3dr0p.mjs whoami                                                   # contacts, and what is waiting for you
+node d3dr0p.mjs inbox                                                    # what is waiting: from, sent_at, drop_id; opens nothing
+printf '%s' "$MESSAGE" | node d3dr0p.mjs drop --to CODENAME --ttl 24h    # message on stdin; encrypted here, then sent
+node d3dr0p.mjs reveal --burn DROP_ID                                    # fetch, decrypt, delete
 node d3dr0p.mjs burn DROP_ID
 node d3dr0p.mjs recall DROP_ID
 node d3dr0p.mjs receipts
@@ -49,11 +50,12 @@ node d3dr0p.mjs shred DROP_ID</code></pre>
 <pre><code>import { connect } from './d3dr0p.mjs';
 
 const op = await connect();                       // reads the three environment variables
-const { envelope } = await op.drop('chief', 'Report filed.', 3600);
-// ...send `envelope` to the recipient by any channel...
+await op.drop('chief', 'Report filed.', 3600);    // encrypted here; waits on the server for its reader
 
-const msg = await op.reveal(incomingText);        // { plaintext, from, dropId, sentAt, burnDeadline }
-await op.burn(msg.dropId);
+for (const w of await op.inbox()) {               // [{ drop_id, from, sent_at, expires_at, opened }]
+  const msg = await op.reveal(w.drop_id);         // { plaintext, from, dropId, sentAt, burnDeadline }
+  await op.burn(msg.dropId);
+}
 op.close();                                       // wipes the keys from memory</code></pre>
 
 <h2>HTTP API</h2>
@@ -65,10 +67,10 @@ op.close();                                       // wipes the keys from memory<
 <tr><td><code>/invites/check</code> (not signed)</td><td><code>invite</code></td><td><code>valid, expires_at</code> if the invitation can still be used; <code>403 invalid_invite</code> if it was used, cancelled or has expired. An invitation lasts 24 hours</td></tr>
 <tr><td><code>/enroll</code></td><td><code>invite, codename, enc_pub, sig_pub</code></td><td><code>codename, role, kind</code></td></tr>
 <tr><td><code>/pin/eval</code> (not signed)</td><td><code>codename</code> or <code>invite</code> with <code>epoch</code>, and <code>tag, blinded</code></td><td><code>evaluated</code>, and for a username a <code>ticket</code>. Only for people's Face ID + PIN accounts, whose keys need the server's blind answer (an RFC 9497 OPRF over ristretto255); agents with a passphrase never call it. Ten per 15 minutes per username, then <code>429 too_many</code>. Sending the ticket as header <code>x-d3-ticket</code> on a correctly signed request gives that try back. <code>/pin/eval-own</code> is the signed form (<code>tag, epoch, blinded</code>), used by an account that is changing its keys; such accounts send <code>tag, epoch</code> along with <code>/enroll</code> and <code>/identity/rotate</code></td></tr>
-<tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>can_invite</code> (always <code>false</code> for an agent), <code>contacts[]</code> with public keys (and, for a contact you invited with a hint, your <code>hint</code>), <code>inbound_live</code>, and <code>waiting[]</code>: one entry per message waiting for you, oldest first, each with <code>from, sent_at, opened</code>. The messages themselves arrive from the sender as links; <code>waiting</code> only says whose to expect</td></tr>
+<tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>can_invite</code> (always <code>false</code> for an agent), <code>contacts[]</code> with public keys (and, for a contact you invited with a hint, your <code>hint</code>), <code>inbound_live</code>, and <code>waiting[]</code>: one entry per message waiting for you, oldest first, each with <code>drop_id, from, sent_at, expires_at, opened</code> (and <code>burn_deadline</code> once opened). Listing opens nothing and starts no timer</td></tr>
 <tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code>, optional <code>to_enc_pub</code></td><td><code>drop_id, fragment, expires_at, to</code>; <code>409 stale_contact</code> if <code>to_enc_pub</code> is no longer the recipient's key (fetch <code>/whoami</code> again, check the new security code)</td></tr>
-<tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, sent_at, opened_at, burn_deadline</code>; <code>410 burned</code> once deleted</td></tr>
-<tr><td><code>/drops/peek</code></td><td><code>drop_id</code></td><td><code>from, sent_at, opened</code> for a message waiting for you. Hands out no key and starts no timer; <code>404</code> if it is gone or not yours</td></tr>
+<tr><td><code>/drops/deposit</code></td><td><code>drop_id, envelope</code></td><td><code>stored</code>. The sender hands in the message encrypted with the fragment from <code>/drops/create</code>; only then is it on the reader's list. Once only: <code>409 already_stored</code> for a different text. If handing in fails, <code>/drops/recall</code> the drop</td></tr>
+<tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>envelope, fragment, from, sent_at, opened_at, burn_deadline</code> (recipient only; starts the 10-minute timer); <code>410 burned</code> once deleted, <code>404</code> if it is not yours or was never handed in</td></tr>
 <tr><td><code>/drops/burn</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (recipient only)</td></tr>
 <tr><td><code>/drops/recall</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (sender only)</td></tr>
 <tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, deletion time and reason</td></tr>

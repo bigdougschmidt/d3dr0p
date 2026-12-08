@@ -66,7 +66,10 @@ const CODE = /^([0-9A-F]{4} ){3}[0-9A-F]{4}$/;
 /** Security codes sit in a closed "Security codes" section on the home screen; read them without opening it. */
 const codeOf = async (page) => { const code = (await page.locator('.code-mine').textContent()).trim(); assert.match(code, CODE); return code; };
 const home = (page) => page.getByRole('heading', { name: 'Messages', exact: true });
-const pasteLink = 'Open a message by pasting its link';
+/** Home screen: the row for a message waiting to be read, by who sent it. Tapping it opens the message. */
+const waitingFrom = (page, name) => page.getByRole('button', { name: new RegExp(`^Read the message from ${name}, sent today, \\d`) });
+/** A link the way a message used to travel, before messages waited in the app. */
+const oldLink = `#D3D1.ABCDEFGHJK.${'A'.repeat(140)}`;
 /** Home screen: tap a contact to start a message to them. */
 const writeTo = (page, name) => page.getByRole('button', { name: new RegExp(`New message.*${name}|${name}.*New message`) }).click();
 /** The link in the box on screen (a message link comes with a line of text in front of it). */
@@ -180,38 +183,42 @@ try {
   await field(chief.page, 'Your message').fill(secret);
   await chief.page.getByText('To dictate, tap the microphone on your keyboard.').waitFor();
   await snap(chief.page, '07-compose');
-  await click(chief.page, 'Encrypt message');
-  await chief.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
-  const pkgLink = await linkShown(chief.page);
-  assert.ok(pkgLink.startsWith(`${url}/#D3D1.`), 'the package is a link back to the app');
-  const pkg = pkgLink.split('#')[1];
-  assert.match(pkg, /^D3D1\.[0-9A-Z]{10}\.[A-Za-z0-9_-]+$/);
-  assert.ok(!pkgLink.includes('boathouse'));
-  // the link goes out with a line saying who it is from and when, so a thread full of links stays readable
-  const pkgText = (await chief.page.locator('.linkbox').innerText()).trim();
-  assert.match(pkgText, /^You have a new drop from night-heron on [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2}\s?[AP]M:\n/);
-  assert.ok(pkgText.endsWith(pkgLink));
+  await click(chief.page, 'Send message');
+  await chief.page.getByRole('heading', { name: 'Message sent' }).waitFor();
+  // What goes by text is only the word that a message is there: who and when,
+  // and a link that is the app itself, the same every time, carrying nothing.
+  const notice = (await chief.page.locator('.linkbox').innerText()).trim();
+  assert.match(notice, /^You have a new drop from night-heron on [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2}\s?[AP]M:\n/);
+  assert.ok(notice.endsWith(`\n${url}`));
+  assert.ok(!notice.includes('D3D1.') && !notice.includes('boathouse') && !notice.includes('#'));
   // one tap opens Messages with all of it already typed in
-  const sms = await chief.page.getByRole('link', { name: 'Send by text' }).getAttribute('href');
-  assert.equal(sms, `sms:&body=${encodeURIComponent(pkgText)}`);
-  await snap(chief.page, '08-sealed');
+  const sms = await chief.page.getByRole('link', { name: 'Tell them by text' }).getAttribute('href');
+  assert.equal(sms, `sms:&body=${encodeURIComponent(notice)}`);
+  await snap(chief.page, '08-sent');
   await click(chief.page, 'Copy');
-  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkgText, 'copy button copies the line and the link');
+  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), notice, 'copy button copies the notice');
   await click(chief.page, 'Done');
 
-  // --- asset taps the link in the text: the app opens with the package
-  // loaded, the address bar is cleaned, and signing in opens it. No pasting.
+  // --- asset taps the link in the text: it is just the app. Sign in, and the
+  // message is there on the list, saying who it is from and when.
   await asset.page.goto('about:blank'); // as if the phone had put the tab away
-  await asset.page.goto(pkgLink);
-  await asset.page.getByRole('heading', { name: 'You have a message' }).waitFor();
-  assert.equal(new URL(asset.page.url()).hash, '', 'the message is removed from the address bar');
+  await asset.page.goto(notice.split('\n')[1]);
+  await asset.page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
   // a wrong PIN gives keys the server has never heard of
   await field(asset.page, 'PIN').fill('482916');
   await click(asset.page, 'Sign in with Face ID');
   await asset.page.getByText('Wrong PIN for velvet-otter.').waitFor();
-  await snap(asset.page, '09-link-gate-wrong-pin');
+  await snap(asset.page, '09-gate-wrong-pin');
   await field(asset.page, 'PIN').fill(PIN.asset);
   await click(asset.page, 'Sign in with Face ID');
+  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
+  assert.equal(await asset.page.locator('.waiting').count(), 1);
+  await asset.page.locator('.waiting', { hasText: 'night-heron' }).getByText('Deletes itself if unread in 24 hours').waitFor();
+  assert.equal(await asset.page.getByText('boathouse').count(), 0, 'the list says who and when, never what');
+  await snap(asset.page, '09b-home-waiting');
+  // being signed in is not enough to read: each message asks for Face ID first (the emulated face is the right one here)
+  await asset.page.getByText('Each message asks for Face ID before it opens.').waitFor();
+  await waitingFrom(asset.page, 'night-heron').click();
   await asset.page.locator('.from', { hasText: 'night-heron' }).waitFor();
   assert.equal(await asset.page.locator('.message').innerText(), secret);
   await asset.page.getByText(/^Sent today, \d/).waitFor(); // when it was sent, not when it was read
@@ -233,66 +240,42 @@ try {
   await asset.page.getByText('The message you just read has been deleted.').waitFor();
   assert.equal(await asset.page.getByText('boathouse').count(), 0, 'plaintext is gone from the page');
   await field(asset.page, 'Your message').fill('Understood. Blue folder, 9pm.');
-  await click(asset.page, 'Encrypt message');
-  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
-  const replyLink = await linkShown(asset.page);
-  const reply = replyLink.split('#')[1];
+  await click(asset.page, 'Send message');
+  await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
+  // the message that was read and deleted is not on the list any more
+  await home(asset.page).waitFor();
+  assert.equal(await asset.page.locator('.waiting').count(), 0);
 
   // --- chief reads and deletes the reply
-  // a link that was cut short in the text thread: the app says so and gives the link field back
-  await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply.slice(0, 16 + 64)}`);
-  await chief.page.getByText('to open the message from your link').waitFor();
-  await field(chief.page, 'Passphrase').fill(KEY.chief);
-  await click(chief.page, 'Open message');
-  await chief.page.getByText('That link is incomplete.').waitFor();
-  await field(chief.page, 'Message link').waitFor();
-  // a link tapped while already signed in loads the message, but the
-  // passphrase is still asked for (wrong one first)
-  await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply}`);
-  await chief.page.getByText('to open the message from your link').waitFor();
-  assert.equal(new URL(chief.page.url()).hash, '');
-  assert.equal(await field(chief.page, 'Message link').count(), 0, 'a message that came by link needs no pasting');
-  await chief.page.getByRole('button', { name: 'Paste a different link' }).waitFor(); // and there is always a way out
-  await field(chief.page, 'Passphrase').fill(KEY.other);
-  await click(chief.page, 'Open message');
-  await chief.page.getByText('That is not your passphrase.').waitFor();
-  await field(chief.page, 'Passphrase').fill(KEY.chief);
-  await snap(chief.page, '13b-retrieve');
-  await click(chief.page, 'Open message');
+  // (a link from before messages waited in the app opens nothing, and is taken out of the address bar)
+  await chief.page.evaluate((hash) => { location.hash = hash; }, oldLink);
+  await chief.page.waitForFunction(() => location.hash === '');
+  await home(chief.page).waitFor();
+  await putAway(chief.page); // (picking the phone up again refreshes the screen)
+  await waitingFrom(chief.page, 'velvet-otter').waitFor();
+  // (the chief still signs in with a passphrase: there is no passkey to glance at, and the sign-in stands)
+  assert.equal(await chief.page.getByText('Each message asks for').count(), 0);
+  await snap(chief.page, '13b-waiting');
+  await waitingFrom(chief.page, 'velvet-otter').click();
   await chief.page.getByText('Understood. Blue folder, 9pm.').waitFor();
   await click(chief.page, 'Delete');
   await chief.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
   await snap(chief.page, '14-deleted');
 
-  // --- the first package is ash: right phone, right face, still unreadable
-  // (pasting still works, and tolerates the whole link broken across lines).
-  // Inside the safehouse a reveal asks for Face ID again, not the PIN.
-  await click(asset.page, pasteLink);
-  await field(asset.page, 'Message link').fill(`${pkgLink.slice(0, 50)}\n${pkgLink.slice(50)}`);
-  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor(); // said at once, before any PIN
-  assert.equal(await field(asset.page, 'Passphrase').count(), 0, 'no passphrase is asked of a Face ID account');
-  await field(asset.page, 'PIN').fill('482916'); // being signed in with the right face is not enough
-  await click(asset.page, 'Open with Face ID');
-  await asset.page.getByText('That is not your PIN.').waitFor();
-  await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'Open with Face ID');
-  await asset.page.locator('.notice', { hasText: 'This message can no longer be opened: deleted by the reader' }).waitFor();
-  await snap(asset.page, '15-already-deleted');
-
-  // --- the asset leaves a package in flight; then the chief trades the long
-  // cover key for Face ID and a PIN. Same codename, new keys.
-  await click(asset.page, 'Back');
+  // --- the asset leaves a message waiting; then the chief trades the long
+  // passphrase for Face ID and a PIN. Same username, new keys.
   await writeTo(asset.page, 'night-heron');
   await field(asset.page, 'Your message').fill('This one will never arrive.');
-  await click(asset.page, 'Encrypt message');
-  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  await click(asset.page, 'Send message');
+  await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
   await home(asset.page).waitFor();
   await asset.page.getByText('Your last message: not read yet').waitFor();
   await writeTo(asset.page, 'night-heron'); // and starts writing another, with the chief's old key in hand
 
   await click(chief.page, 'Done');
+  await waitingFrom(chief.page, 'velvet-otter').waitFor(); // it is on the chief's list, unread
   const oldCode = await codeOf(chief.page);
   await click(chief.page, 'Switch to Face ID and a PIN');
   await field(chief.page, 'New PIN').fill(PIN.chief);
@@ -308,6 +291,7 @@ try {
   await snap(chief.page, '15c-switched');
   await click(chief.page, 'Done');
   await chief.page.getByText('Change PIN').waitFor();
+  assert.equal(await chief.page.locator('.waiting').count(), 0, 'the message sealed for the old keys is gone from the list');
   const newCode = await codeOf(chief.page);
   assert.notEqual(newCode, oldCode, 'new keys, new security code');
   // sign out; the passphrase is dead, the PIN and Face ID sign in
@@ -327,7 +311,7 @@ try {
   // --- the asset's receipt says why; their next drop is refused once (the
   // contact's key changed under them), then goes through with the new seal
   await field(asset.page, 'Your message').fill('New keys, same boathouse.');
-  await click(asset.page, 'Encrypt message');
+  await click(asset.page, 'Send message');
   await asset.page.getByText('Your contact has a new PIN or a new phone').waitFor();
   await snap(asset.page, '15d-stale-contact');
   // with no list of sent messages, the home screen is where the sender learns the earlier one never arrived
@@ -335,15 +319,12 @@ try {
   await asset.page.getByText('Your last message was deleted unread, because one of you changed PIN or phone.').waitFor();
   await writeTo(asset.page, 'night-heron');
   await field(asset.page, 'Your message').fill('New keys, same boathouse.');
-  await click(asset.page, 'Encrypt message');
-  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
-  const thirdLink = await linkShown(asset.page);
+  await click(asset.page, 'Send message');
+  await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
   await asset.page.locator('.code-theirs', { hasText: newCode }).waitFor({ state: 'attached' });
-  await chief.page.evaluate((hash) => { location.hash = hash; }, `#${thirdLink.split('#')[1]}`);
-  await chief.page.getByText('to open the message from your link').waitFor();
-  await field(chief.page, 'PIN').fill(PIN.chief);
-  await click(chief.page, 'Open with Face ID');
+  await putAway(chief.page);
+  await waitingFrom(chief.page, 'velvet-otter').click();
   await chief.page.getByText('New keys, same boathouse.').waitFor();
   await click(chief.page, 'Delete');
   await chief.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
@@ -465,63 +446,80 @@ try {
   const send = async (page, to, text) => {
     await writeTo(page, to);
     await field(page, 'Your message').fill(text);
-    await click(page, 'Encrypt message');
-    await page.getByRole('heading', { name: 'Ready to send' }).waitFor();
-    const link = await linkShown(page);
+    await click(page, 'Send message');
+    await page.getByRole('heading', { name: 'Message sent' }).waitFor();
     await click(page, 'Done');
     await home(page).waitFor();
-    return link;
   };
-  const finchMsg = await send(fourth.page, 'velvet-otter', 'Hello from the finch.');
-  const heronMsg = await send(chief.page, 'velvet-otter', 'And one from the heron.');
+  await send(fourth.page, 'velvet-otter', 'Hello from the finch.');
+  await send(chief.page, 'velvet-otter', 'And one from the heron.');
+  await send(chief.page, 'velvet-otter', 'Never mind this one.');
+  await send(chief.page, 'velvet-otter', 'Garbled on the way.');
   assert.equal(await chief.page.getByRole('button', { name: /amber-finch/ }).count(), 0, 'a contact of your contact is not your contact');
 
-  // the home screen lists both contacts and says who has written
+  // the home screen lists what is waiting, oldest first, and both contacts
   await click(asset.page, 'Back');
+  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
   await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
-  await asset.page.locator('.info', { hasText: 'You have 2 new messages, from amber-finch and night-heron.' }).waitFor();
+  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['amber-finch', 'night-heron', 'night-heron', 'night-heron']);
   assert.equal(await asset.page.locator('.contact').count(), 2);
   assert.equal(await asset.page.locator('.contact-new').count(), 2);
-  await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText(/^New message for you, sent today, \d/).waitFor();
+  await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText('1 new message for you').waitFor();
+  await asset.page.locator('.contact', { hasText: 'night-heron' }).getByText('3 new messages for you').waitFor();
   await asset.page.locator('.contact', { hasText: 'night-heron' }).getByText(/^Your last message: read today, \d/).waitFor();
-  await snap(asset.page, '15h-home-two-contacts');
-  // tapping the link from a text says who it is from before anything is opened
-  await asset.page.evaluate((hash) => { location.hash = hash; }, `#${finchMsg.split('#')[1]}`);
-  await asset.page.getByText('to open the message from your link').waitFor();
-  await asset.page.locator('.from', { hasText: 'amber-finch' }).getByText(/^Sent today, \d/).waitFor();
-  await snap(asset.page, '15i-open-shows-sender');
-  await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'Open with Face ID');
+  await snap(asset.page, '15h-home-waiting-list');
+  // a message that went away after the list was drawn (here: deleted behind the
+  // app's back, as when its sender takes it back): tapping it says so, and the list catches up
+  const waitingRows = () => [...backend._tables.drops.values()]
+    .map((row) => ({ row, bind: `${row.sender}|${row.recipient}` }))
+    .map((r) => ({ ...r, drop: vault.open('drop', r.row.id_ix, r.row.sealed, r.bind) }))
+    .filter((r) => r.drop.body && !r.drop.burned_at)
+    .sort((a, b) => a.drop.created_at.localeCompare(b.drop.created_at));
+  const rewrite = (r, record) => { r.row.sealed = vault.seal('drop', r.row.id_ix, record, r.bind, 4096); };
+  const [, , neverMind, garbled] = waitingRows();
+  assert.ok(neverMind.row.sealed.length > 5000, 'the encrypted message is stored, sealed, in a row of fixed size');
+  rewrite(neverMind, { ...neverMind.drop, fragment: null, body: null, burned_at: new Date().toISOString(), burn_method: 'recalled_by_sender' });
+  await asset.page.locator('.waiting').nth(2).click();
+  await asset.page.locator('.notice', { hasText: 'can no longer be opened' }).waitFor();
+  await asset.page.locator('.waiting').nth(3).waitFor({ state: 'detached' });
+  await snap(asset.page, '15i-gone');
+  // a message that reaches the phone damaged (here: changed where it is stored) will never open:
+  // the app says so in plain words, deletes it, and does not leave it on the list to fail again
+  rewrite(garbled, { ...garbled.drop, body: `${garbled.drop.body.slice(0, -4)}${garbled.drop.body.endsWith('AAAA') ? 'BBBB' : 'AAAA'}` });
+  await asset.page.locator('.waiting').nth(2).click();
+  await asset.page.locator('.notice', { hasText: 'The message would not open. It was damaged on the way, or it was not sent to this account. It has been deleted: ask night-heron to send it again.' }).waitFor();
+  await asset.page.locator('.waiting').nth(2).waitFor({ state: 'detached' });
+  assert.equal(waitingRows().length, 2);
+  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['amber-finch', 'night-heron']);
+  // tapping a message opens that one, and says who it is from
+  await waitingFrom(asset.page, 'amber-finch').click();
   await asset.page.getByText('Hello from the finch.').waitFor();
   await asset.page.locator('.from', { hasText: 'amber-finch' }).waitFor();
   // the reply goes to whoever wrote, not to the other contact
   await click(asset.page, 'Reply');
   await asset.page.getByText('To amber-finch.').waitFor();
   await field(asset.page, 'Your message').fill('Finch, got it.');
-  await click(asset.page, 'Encrypt message');
-  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  await click(asset.page, 'Send message');
+  await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
   // one message is still waiting, and the list says whose
-  await asset.page.locator('.info', { hasText: 'night-heron sent you a message today' }).waitFor();
+  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
+  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['night-heron']);
   assert.equal(await asset.page.locator('.contact-new').count(), 1);
   await asset.page.locator('.contact-new', { hasText: 'night-heron' }).waitFor();
   await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText('Your last message: not read yet').waitFor();
   await snap(asset.page, '15j-home-one-waiting');
   // the sender sees the same thing from the other side
   await fourth.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // as when the phone is picked up again
-  await fourth.page.locator('.info', { hasText: 'velvet-otter sent you a message today' }).waitFor();
-  // a pasted link names its sender too
-  await click(asset.page, pasteLink);
-  await field(asset.page, 'Message link').fill(heronMsg);
-  await asset.page.locator('.from', { hasText: 'night-heron' }).waitFor();
-  await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'Open with Face ID');
+  await waitingFrom(fourth.page, 'velvet-otter').waitFor();
+  await waitingFrom(asset.page, 'night-heron').click();
   await asset.page.getByText('And one from the heron.').waitFor();
   await click(asset.page, 'Delete');
   await asset.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
   await click(asset.page, 'Done');
   await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
   assert.equal(await asset.page.locator('.contact-new').count(), 0);
+  assert.equal(await asset.page.locator('.waiting').count(), 0);
   assert.equal(await asset.page.locator('.info').count(), 0);
   // each account removes only the people it invited
   await fourth.ctx.close();
@@ -561,17 +559,17 @@ try {
   await home(asset.page).waitFor();
 
   // --- once signed in, three wrong PINs sign you out; the next guess is the server's to count
-  await click(asset.page, pasteLink);
-  await field(asset.page, 'Message link').fill(thirdLink);
-  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor();
+  await click(asset.page, 'Change PIN');
+  await field(asset.page, 'New PIN').fill('Zebra9911q');
+  await field(asset.page, 'Repeat new PIN').fill('Zebra9911q');
   for (const guess of ['482916', '482917']) {
-    await field(asset.page, 'PIN').fill(guess);
-    await click(asset.page, 'Open with Face ID');
-    await asset.page.getByText('That is not your PIN.').waitFor();
-    await field(asset.page, 'PIN').fill('');
+    await field(asset.page, 'Current PIN').fill(guess);
+    await click(asset.page, 'Change PIN');
+    await asset.page.getByText('That is not your current PIN.').waitFor();
+    await field(asset.page, 'Current PIN').fill('');
   }
-  await field(asset.page, 'PIN').fill('482918');
-  await click(asset.page, 'Open with Face ID');
+  await field(asset.page, 'Current PIN').fill('482918');
+  await click(asset.page, 'Change PIN');
   await asset.page.getByText('Signed out after three wrong tries.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
   await click(asset.page, 'Sign in with Face ID');
@@ -579,15 +577,27 @@ try {
 
   // --- someone else's face opens nothing, and the server is never asked
   // (last passkey step of the test: the emulated sensor stays refused afterwards)
-  await click(asset.page, pasteLink);
-  await field(asset.page, 'Message link').fill(thirdLink);
-  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor();
-  await field(asset.page, 'PIN').fill(PIN.assetNew);
+  // (the reader changed PIN since the chief last looked: refused once, then it goes through with the new key)
+  await writeTo(chief.page, 'velvet-otter');
+  await field(chief.page, 'Your message').fill('For the right face only.');
+  await click(chief.page, 'Send message');
+  await chief.page.getByText('Your contact has a new PIN or a new phone').waitFor();
+  await click(chief.page, 'Send message');
+  await chief.page.getByRole('heading', { name: 'Message sent' }).waitFor();
+  await click(chief.page, 'Done');
+  await putAway(asset.page);
+  await waitingFrom(asset.page, 'night-heron').waitFor();
   await asset.faceId(false);
-  await click(asset.page, 'Open with Face ID');
+  await waitingFrom(asset.page, 'night-heron').click();
   await asset.page.getByText('Face ID was cancelled or timed out').waitFor();
-  await click(asset.page, 'Back');
-  await home(asset.page).waitFor();
+  assert.equal(await asset.page.locator('.waiting').count(), 1, 'the message is still waiting');
+  assert.equal(await asset.page.getByText('For the right face only.').count(), 0);
+  const unread = [...backend._tables.drops.values()]
+    .map((row) => vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`))
+    .filter((d) => !d.burned_at);
+  assert.equal(unread.length, 1);
+  assert.equal(unread[0].opened_at, null, 'nothing was opened');
+  await snap(asset.page, '15l-wrong-face');
 
   // --- nothing is remembered by the browser
   for (const { page, ctx } of [chief, asset, third]) {
@@ -610,6 +620,12 @@ try {
   await asset.page.getByText('Signed out.').waitFor();
   assert.equal(await field(asset.page, 'PIN').inputValue(), '');
 
+  // --- a link from before messages waited in the app says so, and is taken out of the address bar
+  await asset.page.goto(`${url}/${oldLink}`);
+  await asset.page.getByText('That link is from an earlier version of D3Dr0p').waitFor();
+  assert.equal(new URL(asset.page.url()).hash, '');
+  await asset.page.getByRole('button', { name: 'Sign in with Face ID' }).waitFor();
+
   // --- an invitation link that was already used (say, one the browser remembered) says so at once
   await asset.page.goto(link);
   await asset.page.getByRole('heading', { name: 'This invitation can no longer be used' }).waitFor();
@@ -626,14 +642,20 @@ try {
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
 
   // --- only ash-free, encrypted rows are left on the server
-  assert.equal(backend._tables.drops.size, 5, 'only receipts remain (they go a day after deletion): the first message, the reply, the destroyed drop, and two messages read and deleted; the removed contact took theirs along');
+  assert.equal(backend._tables.drops.size, 8, 'one message still waiting (the wrong face did not open it), and receipts (they go a day after deletion): the first message, the reply, the one destroyed by a key change, two messages read and deleted, the one that was taken back and the one that would not open; the removed contact took theirs along');
+  for (const row of backend._tables.drops.values()) {
+    const left = vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`);
+    if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');
+    else assert.match(left.body, /^D3D1\./);
+  }
+  assert.equal(new Set([...backend._tables.drops.values()].map((row) => row.sealed.length)).size, 1);
   // the browser logs the refusals this test provokes on purpose: two wrong
-  // logins on each of three phones, one burned package, one drop sealed for a
-  // stale key, and three pasted links to messages that are already gone
-  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(03|04|09|10) /];
+  // logins on each of three phones, two messages sealed for a stale key, one
+  // message that was gone when it was tapped, and one used invitation
+  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(03|04|09|10) /, /chief console error: .* 409 /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 12);
+  assert.equal(problems.length, 10);
   console.log('e2e: all checks passed');
 } finally {
   await browser.close();

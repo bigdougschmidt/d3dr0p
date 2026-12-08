@@ -53,12 +53,17 @@ export function createVault(masterSecret) {
     secret(scope, value) {
       return hmac(sha256, deriveKey, utf8(`${scope}\n${value}`));
     },
-    /** Encrypt a JSON-serialisable record for the row identified by `rowKey`. */
-    seal(scope, rowKey, record, bind = '') {
+    /**
+     * Encrypt a JSON-serialisable record for the row identified by `rowKey`.
+     * `size` is a length in bytes to pad to at least: a table whose records
+     * vary a lot (a message, or the empty place it leaves) gives one, so
+     * that every row of it is the same length whatever it holds.
+     */
+    seal(scope, rowKey, record, bind = '', size = 0) {
       // Padded with spaces to a whole number of blocks, counted in bytes: a
       // record with accents or emoji in it is no longer than any other.
       const json = utf8(JSON.stringify(record));
-      const padded = new Uint8Array(Math.max(1, Math.ceil(json.length / PAD_TO)) * PAD_TO).fill(0x20);
+      const padded = new Uint8Array(Math.max(size, Math.max(1, Math.ceil(json.length / PAD_TO)) * PAD_TO)).fill(0x20);
       padded.set(json);
       const nonce = randomBytes(24);
       const ct = xchacha20poly1305(sealKey, nonce, aad(scope, rowKey, bind)).encrypt(padded);

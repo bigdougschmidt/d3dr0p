@@ -378,7 +378,8 @@ function unpad(padded) {
  * Encrypt a message for one recipient.
  * The key mixes three secrets: an ephemeral DH (forward secrecy on the sender
  * side), a static DH (proves which operative sent it) and the server-held
- * fragment (destroying it makes the envelope permanently unreadable).
+ * fragment (destroying it makes the envelope permanently unreadable, also
+ * for someone who kept a copy of it).
  */
 export function sealDrop({ plaintext, dropId, fragmentB64, sender, recipient }) {
   const msg = utf8(plaintext);
@@ -401,42 +402,40 @@ export function sealDrop({ plaintext, dropId, fragmentB64, sender, recipient }) 
   return `${ENVELOPE_PREFIX}.${dropId}.${b64u(concat(ephPub, ct))}`;
 }
 
-/** Pull a D3D1 envelope out of pasted text (tolerates whitespace and stray words around it). */
+/** Take an encrypted message (`D3D1.<id>.<body>`) apart. Exactly that and nothing around it. */
 export function parseEnvelope(raw) {
-  const text = String(raw ?? '')
-    .replace(/[–−]/g, '-')
-    .replace(/—/g, '--')
-    .replace(/\s+/g, '');
-  const m = text.match(/D3D1\.([0-9A-HJKMNP-TV-Z]{10})\.([A-Za-z0-9_-]{64,})/);
-  if (!m) throw new Error('That does not look like a D3Dr0p message link. Copy the whole link from the text you were sent.');
-  const body = unb64u(m[2]);
-  if (body.length < 32 + 16 + PAD_BLOCK) throw new Error('That link is incomplete. Copy the whole link from the text you were sent.');
+  const m = (typeof raw === 'string' ? raw : '').match(/^D3D1\.([0-9A-HJKMNP-TV-Z]{10})\.([A-Za-z0-9_-]{64,4000})$/);
+  const body = m ? unb64u(m[2]) : null;
+  if (!body || body.length < 32 + 16 + PAD_BLOCK) throw new Error('The message would not open: what the server sent is not a whole D3Dr0p message.');
   return { dropId: m[1], ephPub: body.slice(0, 32), ct: body.slice(32) };
 }
 
 export function openDrop({ envelope, fragmentB64, recipient, sender }) {
   const { dropId, ephPub, ct } = typeof envelope === 'string' ? parseEnvelope(envelope) : envelope;
-  const senderPub = unb64u(sender.enc_pub);
-  const fragment = unb64u(fragmentB64);
-  const { key, nonce } = dropKey({
-    dh1: x25519.getSharedSecret(recipient.encPriv, ephPub),
-    dh2: x25519.getSharedSecret(recipient.encPriv, senderPub),
-    fragment, dropId, ephPub, senderPub, recipientPub: recipient.encPub,
-    from: sender.codename, to: recipient.codename,
-  });
-  let plain;
+  // Whatever is wrong with it (a key that is no key, a seal that does not
+  // fit, contents that are not text), the answer is the same plain sentence.
+  let key = null;
+  let fragment = null;
+  let plain = null;
   try {
+    const senderPub = unb64u(sender.enc_pub);
+    fragment = unb64u(fragmentB64);
+    let nonce;
+    ({ key, nonce } = dropKey({
+      dh1: x25519.getSharedSecret(recipient.encPriv, ephPub),
+      dh2: x25519.getSharedSecret(recipient.encPriv, senderPub),
+      fragment, dropId, ephPub, senderPub, recipientPub: recipient.encPub,
+      from: sender.codename, to: recipient.codename,
+    }));
     const padded = chacha20poly1305(key, nonce, utf8(dropId)).decrypt(ct);
     plain = unpad(padded);
     padded.fill(0);
+    return dec.decode(plain);
   } catch {
-    throw new Error('The message would not open. The link may be damaged or cut short, or it was not sent to this account.');
+    throw new Error('The message would not open. It was damaged on the way, or it was not sent to this account.');
   } finally {
-    key.fill(0); fragment.fill(0);
+    key?.fill(0); fragment?.fill(0); plain?.fill(0);
   }
-  const text = dec.decode(plain);
-  plain.fill(0);
-  return text;
 }
 
 export { randomBytes, sha256 };
