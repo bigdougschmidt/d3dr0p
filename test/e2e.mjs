@@ -5,13 +5,17 @@ import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { startDevServer } from '../server/dev-server.js';
+import { createVault } from '../server/vault.js';
+import { deriveIdentityFromPasskey, publicIdentity, randomToken, PASSKEY_PRF_INPUT } from '../core/crypto.js';
 
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const shots = process.argv[2];
 if (shots) mkdirSync(shots, { recursive: true });
 const snap = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), fullPage: true }); };
 
-const { server, url, founderInvite, backend } = await startDevServer();
+const masterSecret = randomToken(32);
+const vault = createVault(masterSecret);
+const { server, url, founderInvite, backend } = await startDevServer({ masterSecret });
 const browser = await chromium.launch();
 const problems = [];
 async function phone(name) {
@@ -37,7 +41,7 @@ const KEY = {
   chief: 'https://en.wikipedia.org/wiki/Dead_drop#Considerations-chief-edition-1961',
   other: 'https://en.wikipedia.org/wiki/Numbers_station#Suspected_origins_and_use_asset',
 };
-const PIN = { asset: '482915', assetNew: '730164', chief: '915273' };
+const PIN = { asset: '482915', assetNew: 'otter7301X', chief: '915273', organizer: '571306', organizerNew: 'Heron571x', finch: 'Finch4815' };
 const field = (page, label) => page.getByLabel(label, { exact: true });
 const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
 
@@ -77,7 +81,7 @@ try {
   await snap(chief.page, '01-gate');
   await field(chief.page, 'PIN').fill('12');
   await click(chief.page, 'Sign in with Face ID');
-  await chief.page.getByText('Enter your PIN (6 to 12 digits).').waitFor();
+  await chief.page.getByText('Enter your PIN (6 to 12 letters or digits).').waitFor();
   // a PIN left in the field is forgotten when the phone is put away
   await field(chief.page, 'PIN').fill('482915');
   await putAway(chief.page);
@@ -325,14 +329,23 @@ try {
   await snap(chief.page, '15e-invite-organizer');
   // the organizer starts from the sign-in screen on a new phone and pastes the whole link
   const third = await phone('handler');
+  // This phone's passkey is made the way the app made them before the server
+  // checked PINs: without the mark at the end of its account id.
+  await third.page.addInitScript(() => {
+    const create = navigator.credentials.create.bind(navigator.credentials);
+    navigator.credentials.create = (options) => {
+      options.publicKey.user.id = options.publicKey.user.id.slice(0, -1);
+      return create(options);
+    };
+  });
   await third.page.goto(url);
   await click(third.page, 'New here? Set up with your invitation');
   await third.page.getByText('Paste the invitation link you were sent').waitFor();
   await field(third.page, 'Invitation').fill(handlerLink);
   assert.equal(await field(third.page, 'Invitation').inputValue(), handlerLink.split('#join=')[1]);
   await field(third.page, 'Username').fill('grey-heron');
-  await field(third.page, 'PIN').fill('571306');
-  await field(third.page, 'Repeat PIN').fill('571306');
+  await field(third.page, 'PIN').fill(PIN.organizer);
+  await field(third.page, 'Repeat PIN').fill(PIN.organizer);
   await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
   await click(third.page, 'Invite someone');
   await third.page.getByText('You can invite 3 more people').waitFor();
@@ -349,6 +362,57 @@ try {
   await chief.page.locator('.person', { hasText: 'grey-heron' }).waitFor();
   await click(chief.page, 'Back');
 
+  // --- an account from before the server checked PINs: its keys came from the
+  // passkey and a digits-only PIN alone. (Put back into that state here, the
+  // way the database held it.) It still signs in, and is asked to update once.
+  const oldSecret = new Uint8Array(await third.page.evaluate(async (input) => {
+    const got = await navigator.credentials.get({ publicKey: {
+      rpId: location.hostname, challenge: crypto.getRandomValues(new Uint8Array(32)), userVerification: 'required',
+      extensions: { prf: { eval: { first: new Uint8Array(input) } } },
+    } });
+    return [...new Uint8Array(got.getClientExtensionResults().prf.results.first)];
+  }, [...PASSKEY_PRF_INPUT]));
+  const oldKeys = publicIdentity(await deriveIdentityFromPasskey('grey-heron', oldSecret, PIN.organizer));
+  const heronRow = [...backend._tables.operatives.values()].find((row) => vault.open('operative', row.id, row.sealed).codename === 'grey-heron');
+  const { pin: mark, ...heron } = vault.open('operative', heronRow.id, heronRow.sealed);
+  assert.match(mark, /^[A-Za-z0-9_-]{38}$/, 'an account set up now is marked as server-checked');
+  heronRow.sealed = vault.seal('operative', heronRow.id, { ...heron, ...oldKeys });
+  await click(third.page, 'Sign out');
+  await third.page.getByText('Signed out.').waitFor();
+  await field(third.page, 'PIN').fill('571307');
+  await click(third.page, 'Sign in with Face ID');
+  await third.page.getByText('Wrong PIN for grey-heron.').waitFor();
+  await field(third.page, 'PIN').fill(PIN.organizer);
+  await click(third.page, 'Sign in with Face ID');
+  await third.page.getByText('the server can now count every try at your PIN').waitFor();
+  await snap(third.page, '15f2-update-notice');
+  await click(third.page, 'Update PIN protection');
+  await third.page.getByRole('heading', { name: 'Update PIN protection' }).waitFor();
+  await third.page.getByText('Choose a new PIN with at least one letter.').waitFor();
+  // a passkey from before keeps to PINs with a letter: digits alone are refused before Face ID is even asked
+  await field(third.page, 'Current PIN').fill(PIN.organizer);
+  await field(third.page, 'New PIN').fill('730184');
+  await field(third.page, 'Repeat new PIN').fill('730184');
+  await click(third.page, 'Update');
+  await third.page.getByText('Your new PIN needs at least one letter.').waitFor();
+  await field(third.page, 'New PIN').fill(PIN.organizerNew);
+  await field(third.page, 'Repeat new PIN').fill(PIN.organizerNew);
+  await snap(third.page, '15f3-update-pin');
+  await withFaceId(third.page, 'Update', third.page.getByRole('heading', { name: 'PIN protection updated' }));
+  await click(third.page, 'Done');
+  await third.page.getByRole('button', { name: 'Invite someone' }).waitFor();
+  assert.equal(await third.page.getByText('the server can now count every try').count(), 0, 'asked once, not again');
+  assert.ok(vault.open('operative', heronRow.id, backend._tables.operatives.get(heronRow.id).sealed).pin);
+  // the old PIN is dead; the new one, with letters, signs in
+  await click(third.page, 'Sign out');
+  await field(third.page, 'PIN').fill(PIN.organizer);
+  await click(third.page, 'Sign in with Face ID');
+  await third.page.getByText('Wrong PIN for grey-heron.').waitFor();
+  await field(third.page, 'PIN').fill(PIN.organizerNew);
+  await click(third.page, 'Sign in with Face ID');
+  await third.page.getByRole('button', { name: 'Invite someone' }).waitFor();
+  assert.equal(await third.page.getByText('the server can now count every try').count(), 0);
+
   // --- a contact invites someone of their own, and then has two people to tell apart
   await click(asset.page, 'Invite');
   await asset.page.getByText('You can invite 3 more people').waitFor();
@@ -361,8 +425,13 @@ try {
   await fourth.page.goto(finchLink);
   await fourth.page.getByText('Your invitation is ready.').waitFor();
   await field(fourth.page, 'Username').fill('amber-finch');
-  await field(fourth.page, 'PIN').fill('604815');
-  await field(fourth.page, 'Repeat PIN').fill('604815');
+  await field(fourth.page, 'PIN').fill('Finch-4815'); // letters are fine, other characters are not
+  await field(fourth.page, 'Repeat PIN').fill('Finch-4815');
+  await click(fourth.page, 'Create account');
+  await fourth.page.getByText('A PIN is letters and digits only.').waitFor();
+  assert.equal((await fourth.passkeys()).length, 0, 'no passkey is made for a PIN that is refused');
+  await field(fourth.page, 'PIN').fill(PIN.finch);
+  await field(fourth.page, 'Repeat PIN').fill(PIN.finch);
   await withFaceId(fourth.page, 'Create account', home(fourth.page));
   // the new person and the admin each write to the same contact
   const send = async (page, to, text) => {
@@ -522,12 +591,12 @@ try {
   // --- only ash-free, encrypted rows are left on the server
   assert.equal(backend._tables.drops.size, 4, 'only unshredded receipts remain: the reply, the destroyed drop, and two messages read and deleted; the removed contact took theirs along');
   // the browser logs the refusals this test provokes on purpose: two wrong
-  // logins on each phone, one burned package, one drop sealed for a stale key,
-  // and three pasted links to messages that are already gone
-  const expected = [/(chief|asset) console error: .* 401 /, /asset console error: .* 40[49] /];
+  // logins on each of three phones, one burned package, one drop sealed for a
+  // stale key, and three pasted links to messages that are already gone
+  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 40[49] /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 9);
+  assert.equal(problems.length, 11);
   console.log('e2e: all checks passed');
 } finally {
   await browser.close();

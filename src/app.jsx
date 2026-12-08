@@ -31,6 +31,48 @@ const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice
 const SafariNote = () => (OTHER_IOS_BROWSER
   ? <p class="info">{UNLOCK} sign-in works best in Safari. If it fails here, open this page in Safari.</p>
   : null);
+/** What a PIN may look like, before anything is said about whether it is the right one. */
+const PIN_SHAPE = new RegExp(`^[A-Za-z0-9]{${MIN_PIN},${MAX_PIN}}$`);
+const PIN_HINT = `${MIN_PIN} to ${MAX_PIN} letters or digits. Capitals count. Don't reuse your phone's passcode.`;
+const PIN_HINT_LETTER = `${MIN_PIN} to ${MAX_PIN} letters or digits, with at least one letter. Capitals count. Don't reuse your phone's passcode.`;
+/** A refusal from the server or the network, as opposed to a PIN or passphrase that cannot be right. */
+const refusal = (e) => e instanceof ApiError || e instanceof TypeError;
+/**
+ * Keys for a passkey account that is signing in. The server takes part in
+ * making them and counts the try. Accounts set up before it did have keys
+ * made from the passkey and a digits-only PIN alone; those still open, and
+ * are asked to update (`legacy`).
+ *
+ * The old way is only ever tried for a passkey from that time (`checked` is
+ * false) and a PIN of digits alone, and such a passkey is never again given
+ * a PIN of digits alone. So nobody who tampers with the server's answers can
+ * make this app sign anything with keys that the server took no part in.
+ */
+async function keysAtDoor(name, secret, pin, checked) {
+  let made = null;
+  try {
+    made = await api.passkeyIdentity({ codename: name }, secret, pin);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.code === 'too_many')) throw e;
+    if (e.data?.known === true) throw e; // this account's own tries are used up for now
+    // Otherwise it was a list shared with strangers that was full, which says
+    // nothing about this account: the server does not know this passkey as its own.
+  }
+  // A passkey from before never gets a digits-only PIN from this app once it
+  // has updated. If the server knows one all the same, the update was done
+  // somewhere else, with the old PIN: ask for it again, with a new PIN.
+  if (made?.known) return { identity: made.identity, ticket: made.ticket, legacy: false, update: !checked && /^\d+$/.test(normalizePin(pin)) };
+  wipeIdentity(made?.identity);
+  if (!checked && /^\d+$/.test(normalizePin(pin))) {
+    return { identity: await deriveIdentityFromPasskey(name, secret, pin), ticket: made?.ticket ?? null, legacy: true, update: true };
+  }
+  // The server does not know this passkey as the account's own, and the old way of making keys does not apply: nothing to try.
+  throw new ApiError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+}
+/** The keys of a signed-in passkey account, made again from scratch (to open a message, to change the PIN). */
+const keysAgain = async (session, secret, pin) => (session.passkey.legacy
+  ? { identity: await deriveIdentityFromPasskey(session.identity.codename, secret, pin), ticket: null, tag: null }
+  : api.passkeyIdentity({ codename: session.identity.codename }, secret, pin));
 const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
 const TTLS = [
   { label: '1 hour', seconds: 3600 },
@@ -204,7 +246,7 @@ export function App() {
   const alive = (identity) => sessionRef.current !== null && (!identity || sessionRef.current.identity === identity);
   // Late callbacks from before a lock must not navigate anywhere.
   /** The station has accepted new keys for this operative: carry on with them. */
-  const rekey = async (next, passkey) => {
+  const rekey = async (next, passkey, ticket) => {
     const now = sessionRef.current;
     if (!now) { wipeIdentity(next); return; } // locked meanwhile
     const old = now.identity;
@@ -212,7 +254,7 @@ export function App() {
     setSession((s) => (s ? { ...s, identity: next, passkey } : s));
     wipeIdentity(old);
     try {
-      const me = await api.whoami(next);
+      const me = await api.whoami(next, { ticket });
       setSession((s) => (s && s.identity === next ? { ...s, me } : s));
     } catch { /* the next screen refreshes it */ }
   };
@@ -284,10 +326,9 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
   // Passkey: the device hands over the username and a secret after Face ID;
   // the PIN turns that secret into the keys. Nothing else is typed.
   const unlock = () => run(async () => {
-    const digits = normalizePin(pin);
-    if (!/^\d+$/.test(digits) || digits.length < MIN_PIN || digits.length > MAX_PIN) {
-      throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} digits).`);
-    }
+    const typed = normalizePin(pin);
+    if (!PIN_SHAPE.test(typed)) throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} letters or digits).`);
+    if (pinProblem(typed)) throw new Error('That cannot be your PIN: it is one this app never accepts. Check it and try again.');
     let found;
     try {
       found = await usePasskey();
@@ -299,16 +340,16 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
       }
       throw e;
     }
-    const { codename: name, credentialId, secret } = found;
-    let identity;
+    const { codename: name, credentialId, secret, checked } = found;
+    let keys = null;
     try {
       if (!name) throw new Error('That passkey does not belong to a D3Dr0p account.');
-      identity = await deriveIdentityFromPasskey(name, secret, digits);
-      const me = await api.whoami(identity);
+      keys = await keysAtDoor(name, secret, typed, checked);
+      const me = await api.whoami(keys.identity, { ticket: keys.ticket });
       setPin('');
-      onEnter(identity, me, undefined, { credentialId });
+      onEnter(keys.identity, me, undefined, { credentialId, legacy: keys.legacy, update: keys.update, checked });
     } catch (e) {
-      wipeIdentity(identity);
+      wipeIdentity(keys?.identity);
       if (e instanceof ApiError && e.code === 'unauthorized') {
         throw new Error(`Wrong PIN for ${name}. Try again. After 10 wrong tries, sign-in is blocked for 15 minutes.`);
       }
@@ -335,7 +376,7 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
       <SafariNote />
       {mode === 'passkey' ? (
         <>
-          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} onEnter={unlock} />
+          <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={unlock} />
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!pin} onClick={unlock}>{`Sign in with ${UNLOCK}`}</Btn>
           <div class="links">
@@ -428,20 +469,35 @@ function Enlist({ invite: initial, onDone, onBack }) {
     let identity;
     let entered = false;
     try {
-      identity = await deriveIdentityFromPasskey(name, secret, digits);
+      const code = invite.trim();
+      if (code.length < 16 || code.length > 128) {
+        const bad = new ApiError(403, 'invalid_invite', 'That invitation is not valid, already used, or expired.');
+        refusedInvite(bad);
+        throw bad;
+      }
+      // The server takes its part in making the keys even now, before the
+      // account exists: it answers for the invitation.
+      const first = await api.passkeyIdentity({ codename: name, invite: code }, secret, digits);
+      identity = first.identity;
       // Until the server says a clear no, this passkey may belong to an
       // enrolled account (an answer can be lost on the way back).
       made.current.unsure = true;
       try {
-        await api.enroll(identity, { invite: invite.trim() });
+        await api.enroll(identity, { invite: code, tag: first.tag, epoch: first.epoch });
       } catch (e) {
         const refused = e instanceof ApiError && (e.code === 'invalid_invite' || e.code === 'codename_taken');
         if (!refused) throw e;
         refusedInvite(e);
         // Refused, but perhaps only because an earlier try did go through and
-        // its answer was lost: if the server knows these keys, we are in.
+        // its answer was lost. Then the account exists, the server knows this
+        // passkey as its own, and the same PIN signs in.
+        let again;
+        try { again = await api.passkeyIdentity({ codename: name }, secret, digits); } catch { throw e; }
+        wipeIdentity(identity);
+        identity = again.identity;
+        if (!again.known) { made.current.unsure = false; throw e; } // a clear no
         try {
-          await api.whoami(identity);
+          await api.whoami(identity, { ticket: again.ticket });
         } catch (probe) {
           if (probe instanceof ApiError && probe.code === 'unauthorized') made.current.unsure = false; // a clear no, twice
           throw e;
@@ -451,7 +507,7 @@ function Enlist({ invite: initial, onDone, onBack }) {
       setPin(''); setPinAgain('');
       made.current = null;
       entered = true;
-      onDone(identity, me, { name: 'home' }, { credentialId });
+      onDone(identity, me, { name: 'home' }, { credentialId, legacy: false, checked: true });
     } finally {
       secret.fill(0);
       if (!entered) wipeIdentity(identity);
@@ -500,8 +556,8 @@ function Enlist({ invite: initial, onDone, onBack }) {
       />
       {passkey ? (
         <>
-          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Don't reuse your phone's passcode.`} />
-          <Field label="Repeat PIN" value={pinAgain} onInput={setPinAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={withPasskey} />
+          <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} hint={PIN_HINT} />
+          <Field label="Repeat PIN" value={pinAgain} onInput={setPinAgain} masked maxLength={MAX_PIN + 4} onEnter={withPasskey} />
           <p class="hint">
             You will sign in with this PIN and {UNLOCK}. Nobody can reset it for you: if you forget the PIN or
             lose this device, you will need a new invitation.
@@ -616,6 +672,15 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
         </p>
       )}
       <Notice>{error}</Notice>
+      {session.passkey?.update && (
+        <div class="group">
+          <p class="info">
+            New: the server can now count every try at your PIN, so someone who gets hold of your phone gets only a few guesses.
+            Turning it on takes a minute.
+          </p>
+          <Btn kind="secondary" onClick={() => go('keys')}>Update PIN protection</Btn>
+        </div>
+      )}
       {pending && <Btn onClick={() => go('retrieve')}>Open the message from your link</Btn>}
       {!pending && fresh.length === 1 && (
         <p class="info" role="status">
@@ -685,7 +750,7 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
       ) : inviter && <Btn onClick={() => go('recruit')}>Invite someone</Btn>}
       <div class="links">
         {has && <button type="button" class="link link-row" onClick={() => go('retrieve')}>Open a message by pasting its link</button>}
-        {(session.passkey || passkeysAvailable()) && (
+        {(session.passkey ? !session.passkey.update : passkeysAvailable()) && (
           <button type="button" class="link link-row" onClick={() => go('keys')}>
             {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
           </button>
@@ -820,11 +885,11 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, mark
   }, [pkg]);
 
   /** Fetch the key fragment (the delete timer starts here), decrypt, show. `signer` holds the keys to use. */
-  const open = async (signer, text) => {
+  const open = async (signer, text, ticket) => {
     const identity = session.identity;
     let drop;
     try {
-      drop = await api.revealDrop(signer, text, { contacts: session.me.contacts });
+      drop = await api.revealDrop(signer, text, { contacts: session.me.contacts, ticket });
     } catch (e) {
       // A message that is gone for good should not keep being offered, and a
       // link that is damaged or cut short must be replaceable: either way the
@@ -849,11 +914,18 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, mark
   const reveal = () => run(async () => {
     try { parseEnvelope(pkg); } catch (e) { clearPending(); throw e; } // fail early, before the delete timer can start
     let proof = null;
+    let ticket = null;
     if (session.passkey) {
       // PIN and a glance, exactly as at sign-in: the keys are made again
-      // from scratch and must come out the same.
+      // from scratch (the server takes its part and counts the try) and must
+      // come out the same.
       const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
-      try { proof = await deriveIdentityFromPasskey(session.identity.codename, secret, key); } catch { /* not a possible PIN */ } finally { secret.fill(0); }
+      try {
+        ({ identity: proof, ticket } = await keysAgain(session, secret, key));
+      } catch (e) {
+        if (refusal(e)) throw e; // out of tries, or no connection: not a wrong PIN
+        /* otherwise: not a possible PIN */
+      } finally { secret.fill(0); }
     } else {
       try { proof = await deriveIdentity(session.identity.codename, key); } catch { /* not a possible passphrase */ }
     }
@@ -865,7 +937,7 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, mark
         return; // third miss: signed out
       }
       proofPassed();
-      await open(proof, pkg);
+      await open(proof, pkg, ticket);
     } finally { wipeIdentity(proof); }
   });
 
@@ -906,7 +978,7 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, mark
         </p>
       )}
       {session.passkey
-        ? <Field label="PIN" value={key} onInput={setKey} masked numeric maxLength={MAX_PIN + 4} onEnter={reveal} />
+        ? <Field label="PIN" value={key} onInput={setKey} masked maxLength={MAX_PIN + 4} onEnter={reveal} />
         : <Field label="Passphrase" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />}
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={!pkg.trim() || !key} onClick={reveal}>
@@ -1221,6 +1293,13 @@ function Recruit({ session, go, refreshMe, alive }) {
 function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   // fixed when the screen opens: after a switch-over the session has a passkey too
   const [changing] = useState(() => Boolean(session.passkey));
+  // an account from before the server checked PINs: this screen moves it over
+  const [legacy] = useState(() => Boolean(session.passkey?.update));
+  // A passkey from that time keeps its old digits-only PIN guessable by
+  // whoever holds the phone and the old security code, so the new PIN must
+  // differ; and it must have a letter, because the old way of making keys is
+  // only ever tried with digits (see keysAtDoor).
+  const [needsLetter] = useState(() => Boolean(session.passkey && !session.passkey.checked));
   const [current, setCurrent] = useState(''); // the passphrase or PIN in force now
   const [pin, setPin] = useState('');
   const [again, setAgain] = useState('');
@@ -1234,12 +1313,21 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
     const digits = checkedPin(pin, again);
     const identity = session.identity;
     const name = identity.codename;
-    if (changing && normalizePin(current) === digits) throw new Error('That is the PIN you already have.');
+    if (needsLetter && !/[A-Za-z]/.test(digits)) throw new Error('Your new PIN needs at least one letter.');
+    if (changing) {
+      const old = normalizePin(current);
+      if (old === digits) throw new Error('That is the PIN you already have.');
+      // (the old PIN with a letter added is a short step from the old PIN)
+      if (old.length >= MIN_PIN && (digits.includes(old) || digits.replace(/[A-Za-z]/g, '') === old)) {
+        throw new Error('That is too close to your current PIN. Choose a different one.');
+      }
+    }
     // The passkey step comes first: the phone only shows its prompt straight after a tap.
     let credentialId;
     let secret;
+    let checked = true; // a passkey made now
     if (changing) {
-      ({ credentialId } = session.passkey);
+      ({ credentialId, checked } = session.passkey);
       ({ secret } = await usePasskey({ credentialId }));
     } else {
       if (!made.current) made.current = await createPasskey(name);
@@ -1251,14 +1339,19 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
       }
     }
     let prover = null;
+    let proverTicket = null;
     let next;
     let adopted = false;
     try {
       // Being signed in is not enough to change the keys: the keys in force
       // are made again from what the person knows, and must come out the same.
       try {
-        prover = changing ? await deriveIdentityFromPasskey(name, secret, current) : await deriveIdentity(name, current);
-      } catch { /* not a possible PIN or passphrase */ }
+        if (changing) ({ identity: prover, ticket: proverTicket } = await keysAgain(session, secret, current));
+        else prover = await deriveIdentity(name, current);
+      } catch (e) {
+        if (refusal(e)) throw e; // out of tries, or no connection: not a wrong PIN
+        /* otherwise: not a possible PIN or passphrase */
+      }
       if (!alive(identity)) return; // signed out meanwhile: nothing was changed
       if (!prover || !sameKeys(prover, identity)) {
         const refusal = proofFailed(changing ? 'That is not your current PIN.' : 'That is not your passphrase.');
@@ -1266,21 +1359,24 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
         return; // third miss: signed out
       }
       proofPassed();
-      next = await deriveIdentityFromPasskey(name, secret, digits);
+      // The new keys are always the server-checked kind. Asked for with the
+      // keys in force, so nobody else can get in the way.
+      const fresh = await api.passkeyIdentity({ as: prover, ticket: proverTicket }, secret, digits);
+      next = fresh.identity;
       if (!alive(identity)) return;
       let res;
       try {
-        res = await api.rotateKeys(prover, next);
+        res = await api.rotateKeys(prover, next, { tag: fresh.tag, epoch: fresh.epoch });
       } catch (e) {
         // If the answer was lost on the way back, the server may already have
         // the new keys (the old ones then stop working). Ask with the new ones.
         if (e instanceof ApiError && e.code !== 'unauthorized') throw e;
-        try { await api.whoami(next); } catch { throw e; }
+        try { await api.whoami(next, { ticket: fresh.ticket }); } catch { throw e; }
         res = { destroyed: 0 };
       }
       adopted = true;
       made.current = null;
-      await rekey(next, { credentialId });
+      await rekey(next, { credentialId, legacy: false, checked: Boolean(checked) }, fresh.ticket);
       setCurrent(''); setPin(''); setAgain('');
       setDone(res);
     } finally {
@@ -1293,9 +1389,11 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   if (done) {
     return (
       <section class="screen">
-        <h1 class="title">{changing ? 'PIN changed' : 'Sign-in changed'}</h1>
+        <h1 class="title">{legacy ? 'PIN protection updated' : changing ? 'PIN changed' : 'Sign-in changed'}</h1>
         <p class="lede">
-          {changing ? 'Your old PIN no longer works.' : `Your passphrase no longer works. From now on you sign in with your PIN and ${UNLOCK}.`}
+          {legacy
+            ? 'From now on the server counts every try at your PIN, so someone who gets hold of your phone gets only a few guesses. Your old PIN no longer works.'
+            : changing ? 'Your old PIN no longer works.' : `Your passphrase no longer works. From now on you sign in with your PIN and ${UNLOCK}.`}
           {' '}Your security code has changed too: tell your contact, so they can compare it again.
           {done.destroyed > 0 && ` ${done.destroyed === 1 ? 'One unread message was' : `${done.destroyed} unread messages were`} deleted. Send again if it mattered.`}
         </p>
@@ -1305,18 +1403,20 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   }
   return (
     <section class="screen">
-      <h1 class="title">{changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
+      <h1 class="title">{legacy ? 'Update PIN protection' : changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
       <p class="lede">
-        {changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
+        {legacy
+          ? 'Choose a new PIN with at least one letter. Unread messages to or from you will be deleted.'
+          : changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
       </p>
       {changing
-        ? <Field label="Current PIN" value={current} onInput={setCurrent} masked numeric maxLength={MAX_PIN + 4} />
+        ? <Field label="Current PIN" value={current} onInput={setCurrent} masked maxLength={MAX_PIN + 4} />
         : <Field label="Current passphrase" value={current} onInput={setCurrent} masked maxLength={2000} action={<PasteButton onPaste={setCurrent} />} />}
-      <Field label="New PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Don't reuse your phone's passcode.`} />
-      <Field label="Repeat new PIN" value={again} onInput={setAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={submit} />
+      <Field label="New PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} hint={needsLetter ? PIN_HINT_LETTER : PIN_HINT} />
+      <Field label="Repeat new PIN" value={again} onInput={setAgain} masked maxLength={MAX_PIN + 4} onEnter={submit} />
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={!current || !pin || !again} onClick={submit}>
-        {confirm ? `Confirm with ${UNLOCK}` : changing ? 'Change PIN' : 'Switch'}
+        {confirm ? `Confirm with ${UNLOCK}` : legacy ? 'Update' : changing ? 'Change PIN' : 'Switch'}
       </Btn>
       <Back go={go} />
     </section>

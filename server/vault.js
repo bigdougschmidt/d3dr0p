@@ -30,6 +30,7 @@ export function createVault(masterSecret) {
   const salt = utf8('d3dr0p/v1/vault');
   const sealKey = hkdf(sha256, ikm, salt, utf8('seal'), 32);
   const indexKey = hkdf(sha256, ikm, salt, utf8('index'), 32);
+  const deriveKey = hkdf(sha256, ikm, salt, utf8('derive'), 32);
   // The AAD ties each ciphertext to its table, its row and any plaintext
   // columns that row carries (`bind`), so none of them can be altered or the
   // blob moved without decryption failing.
@@ -44,6 +45,13 @@ export function createVault(masterSecret) {
     rowId(scope, value) {
       const h = hex(hmac(sha256, indexKey, utf8(`rowid\n${scope}\n${value}`))).slice(0, 32);
       return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    },
+    /**
+     * 32 secret bytes for `value` within `scope`, never stored and never sent
+     * anywhere: key material that only this station can recompute.
+     */
+    secret(scope, value) {
+      return hmac(sha256, deriveKey, utf8(`${scope}\n${value}`));
     },
     /** Encrypt a JSON-serialisable record for the row identified by `rowKey`. */
     seal(scope, rowKey, record, bind = '') {

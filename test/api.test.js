@@ -9,7 +9,7 @@ import { createClient, ApiError } from '../core/client.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import {
   deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop,
-  signRequest, b64u, publicIdentity,
+  signRequest, b64u, unb64u, publicIdentity,
 } from '../core/crypto.js';
 
 const remote = process.env.D3_TEST_URL;
@@ -440,8 +440,8 @@ test('ledger cap bounds how many rows one operative can create', { skip: remote 
 });
 
 test('passkey identity: PIN rules, and keys that need both the passkey secret and the PIN', async () => {
-  for (const weak of ['123456', '654321', '000000', '121212', '123123', '12345', '12ab56']) assert.ok(pinProblem(weak), weak);
-  assert.equal(pinProblem('482913'), null);
+  for (const weak of ['123456', '654321', '000000', '121212', '123123', '12345', 'abcdef', 'zyxwvu', 'aaaaaa', 'ab-12cd', 'abcabc', 'abababab', 'pin with $', 'a'.repeat(13)]) assert.ok(pinProblem(weak), weak);
+  for (const fine of ['482913', '12ab56', 'Rx7k2Qp9', 'aB3 dE6', 'ABCDEf123456']) assert.equal(pinProblem(fine), null, fine);
   const secret = randomBytes(32);
   const a = await deriveIdentityFromPasskey('Night-Owl', secret, '482913');
   const again = await deriveIdentityFromPasskey('night-owl', secret, '48 29 13');
@@ -934,5 +934,226 @@ test('an enrolment that is undone takes along anyone who joined under it meanwhi
   tick(16 * 60e3);
   assert.deepEqual(await client.retireOperative(chief, 'pat-zulu'), { retired: 'pat-zulu', also: 2 });
   assert.equal(backend._tables.invites.size, 0);
+  tick(16 * 60e3);
+});
+
+test('server-checked PIN: the station takes part in making the keys, counts every try, and gives one back only to the right keys', { skip: remote && 'local only' }, async () => {
+  tick(16 * 60e3);
+  const pinList = (kind, name) => [...backend._tables.strikes.values()].filter((r) => r.key_ix === vault.index(kind, name)).length;
+  // the list everyone but the account's own device is counted on: one of a fixed few, shared by real and made-up usernames alike
+  const sharedNo = (name) => String(unb64u(vault.index('strike-pin-other', name))[0] % 256);
+  const sharedList = (name) => pinList('strike-pin-decoy', sharedNo(name));
+  const evalRaw = async (body, headers = { 'content-type': 'application/json' }) => {
+    const res = await handler(new Request('http://station.test/api/v1/pin/eval', { method: 'POST', body: JSON.stringify(body), headers }));
+    return { status: res.status, ...(await res.json()) };
+  };
+  const refused = async (p) => { try { await p; } catch (e) { return e; } throw new Error('expected a refusal'); };
+  const secret = randomBytes(32);
+  const pin = 'Rx7k2Qp9';
+  const name = 'vera-vera-vera-vera-zulu'; // as long as a username gets
+
+  // setting up: the station answers for the invitation, before the account exists, and charges nothing
+  const inv = await client.createInvite(chief);
+  const strikes = backend._tables.strikes.size;
+  const first = await client.passkeyIdentity({ codename: name, invite: inv.code }, secret, pin);
+  assert.equal(first.ticket, null);
+  assert.equal(first.known, false);
+  assert.equal(backend._tables.strikes.size, strikes);
+  assert.deepEqual(await client.enroll(first.identity, { invite: inv.code, tag: first.tag, epoch: first.epoch }), { codename: name, role: 'operative', kind: 'human' });
+
+  // signing in: the same passkey and PIN give the same keys, now by username, and the try comes back
+  const again = await client.passkeyIdentity({ codename: name }, secret, pin);
+  assert.deepEqual(again.identity.sigPub, first.identity.sigPub);
+  assert.deepEqual(again.identity.encPub, first.identity.encPub);
+  assert.equal(again.known, true);
+  assert.equal(pinList('strike-pin', name), 1, 'the try is on file until the keys prove right');
+  assert.equal((await client.whoami(again.identity, { ticket: again.ticket })).codename, name);
+  assert.equal(pinList('strike-pin', name), 0);
+  // the keys depend on every ingredient
+  const other = async (target, sec, p) => (await client.passkeyIdentity(target, sec, p)).identity.sigPub;
+  assert.notDeepEqual(await other({ codename: name }, secret, 'Rx7k2Qp8'), first.identity.sigPub, 'another PIN');
+  assert.notDeepEqual(await other({ codename: name }, secret, 'rx7k2qp9'), first.identity.sigPub, 'capitals count');
+  assert.notDeepEqual(await other({ codename: name }, randomBytes(32), pin), first.identity.sigPub, 'another passkey');
+  assert.notDeepEqual(await other({ codename: name, invite: inv.code }, secret, pin), first.identity.sigPub, 'a spent invitation no longer answers for the account');
+  assert.notDeepEqual(await other({ codename: names.chief, invite: founderInvite }, secret, pin), await other({ codename: names.chief }, secret, pin),
+    'the founder invitation does not answer for the admin once there is one');
+  // without the station's answer the keys cannot be made at all
+  assert.notDeepEqual((await deriveIdentityFromPasskey(name, secret, '482913')).sigPub, first.identity.sigPub);
+  tick(16 * 60e3);
+
+  // a stranger learns nothing: an unknown username, another passkey and the real thing all get the same kind of answer
+  const probe = async (body) => {
+    let seen;
+    const spy = createClient({ baseUrl: 'http://station.test', fetchImpl: async (url, init) => { const res = await handler(new Request(url, init)); if (String(url).endsWith('/pin/eval')) seen = { status: res.status, body: await res.clone().json() }; return res; } });
+    await spy.passkeyIdentity(body.target, body.secret, pin);
+    return seen;
+  };
+  const real = await probe({ target: { codename: name }, secret });
+  const wrongDevice = await probe({ target: { codename: name }, secret: randomBytes(32) });
+  const nobody = await probe({ target: { codename: 'nobody-here-zulu' }, secret });
+  const badInvite = await probe({ target: { codename: name, invite: 'not-a-real-invite-code-0000' }, secret });
+  assert.deepEqual(Object.keys(real.body).sort(), ['evaluated', 'known', 'ticket']);
+  for (const seen of [wrongDevice, nobody]) {
+    assert.equal(seen.status, 200);
+    assert.deepEqual(Object.keys(seen.body).sort(), ['evaluated', 'ticket']);
+    assert.match(seen.body.evaluated, /^[A-Za-z0-9_-]{43}$/);
+    assert.match(seen.body.ticket, /^[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/);
+  }
+  assert.deepEqual(Object.keys(badInvite.body), ['evaluated']);
+  // malformed requests are refused before anything is counted
+  const onFile = backend._tables.strikes.size;
+  for (const body of [{}, { codename: name, tag: first.tag }, { codename: name, tag: 'short', blinded: real.body.evaluated },
+    { codename: name, tag: first.tag, blinded: 'A'.repeat(43) }, { codename: name, tag: first.tag, blinded: `${'_'.repeat(42)}8` },
+    { codename: 'x', tag: first.tag, blinded: real.body.evaluated }, { invite: 'short', tag: first.tag, blinded: real.body.evaluated }]) {
+    assert.equal((await evalRaw(body)).status, 400, JSON.stringify(body));
+  }
+  // and so is anything a page on another site could make a visitor's browser send without asking first
+  const fine = { codename: name, tag: first.tag, blinded: real.body.evaluated }; // (any proper group element will do)
+  for (const headers of [{}, { 'content-type': 'text/plain' }, { 'content-type': 'application/x-www-form-urlencoded' }]) {
+    assert.equal((await evalRaw(fine, headers)).status, 400);
+  }
+  assert.equal(backend._tables.strikes.size, onFile);
+  assert.equal((await evalRaw(fine)).status, 200);
+  assert.equal(backend._tables.strikes.size, onFile + 1);
+  tick(16 * 60e3);
+
+  // counting. Strangers who know the username use up a shared list, not the device's
+  const stranger = randomBytes(32);
+  const deviceTries = pinList('strike-pin', name);
+  for (let i = 0; i < 10; i++) await client.passkeyIdentity({ codename: name }, stranger, pin);
+  const full = await refused(client.passkeyIdentity({ codename: name }, stranger, pin));
+  assert.deepEqual([full.status, full.code, full.data.known], [429, 'too_many', undefined]);
+  assert.equal(sharedList(name), 10, 'a refused try is not kept');
+  assert.equal(pinList('strike-pin', name), deviceTries, "the device's own list is untouched");
+  // that list is the same one made-up usernames are counted on, so being refused says nothing about whether a username exists
+  let madeUp = 0;
+  while (sharedNo(`nobody-${madeUp}-zulu`) !== sharedNo(name)) madeUp++;
+  let elsewhere = 0;
+  while (sharedNo(`nobody-${elsewhere}-zulu`) === sharedNo(name)) elsewhere++;
+  await rejects(client.passkeyIdentity({ codename: `nobody-${madeUp}-zulu` }, stranger, pin), 429, 'too_many');
+  await client.passkeyIdentity({ codename: `nobody-${elsewhere}-zulu` }, stranger, pin);
+  // and what a stranger is told for a real username belongs to no account
+  assert.equal((await evalRaw({ codename: name, tag: 'A'.repeat(43), blinded: real.body.evaluated })).status, 429);
+  const still = await client.passkeyIdentity({ codename: name }, secret, pin);
+  assert.equal(still.known, true);
+  // a ticket is good only for the account it was issued for, and only with a good signature
+  await client.whoami(chief, { ticket: still.ticket });
+  await rejects(client.whoami(await deriveIdentity(name, phrase('wrong')), { ticket: still.ticket }), 401, 'unauthorized');
+  assert.equal(pinList('strike-pin', name), 1);
+  await client.whoami(still.identity, { ticket: `${crypto.randomUUID()}.${'A'.repeat(43)}` });
+  await client.whoami(still.identity, { ticket: still.ticket.replace(/.$/, (c) => (c === 'A' ? 'B' : 'A')) });
+  assert.equal(pinList('strike-pin', name), 1);
+  await client.whoami(still.identity, { ticket: still.ticket });
+  assert.equal(pinList('strike-pin', name), 0);
+  // ten wrong PINs on the right device, and the eleventh try is refused whatever it is
+  for (let i = 0; i < 10; i++) await client.passkeyIdentity({ codename: name }, secret, `Wrong${i}pin`);
+  const out = await refused(client.passkeyIdentity({ codename: name }, secret, pin));
+  assert.deepEqual([out.status, out.code, out.data.known], [429, 'too_many', true], 'the device is told these are its own tries, so the app does not go on to try anything else');
+  assert.equal(pinList('strike-pin', name), 10);
+  // asking with a signature, for the keys in force, does not get round the count
+  const veraId = [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === name);
+  const inForce = { tag: first.tag, epoch: storedOperative(veraId).pin.slice(22), blinded: real.body.evaluated };
+  assert.equal(inForce.epoch, first.epoch);
+  await rejects(client.call(still.identity, '/pin/eval-own', inForce), 429, 'too_many');
+  assert.equal(pinList('strike-pin', name), 10);
+  tick(16 * 60e3);
+  const back = await client.passkeyIdentity({ codename: name }, secret, pin);
+  await client.whoami(back.identity, { ticket: back.ticket });
+
+  // an account from before (keys from passkey and PIN alone) is not known to the station this way, until it moves over
+  const oldSecret = randomBytes(32);
+  const old = await deriveIdentityFromPasskey('olga-zulu', oldSecret, '482913');
+  await client.enroll(old, { invite: (await client.createInvite(chief)).code });
+  const before = await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, '482913');
+  assert.equal(before.known, false);
+  await rejects(client.whoami(before.identity), 401, 'unauthorized');
+  // moving over is asked for with the keys in force, so strangers who know the username cannot stand in the way
+  for (let i = 0; i < 10; i++) await client.passkeyIdentity({ codename: 'olga-zulu' }, stranger, pin).catch(() => {});
+  await rejects(client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga4829x'), 429, 'too_many');
+  const filled = backend._tables.strikes.size;
+  // (someone who already had the old keys and the passkey secret asks ahead, for the PIN the owner is about to choose)
+  const ahead = await client.passkeyIdentity({ as: old }, oldSecret, 'Olga4829x');
+  const moved = await client.passkeyIdentity({ as: old }, oldSecret, 'Olga4829x');
+  assert.deepEqual([moved.ticket, moved.known], [null, false], 'no keys are made from these answers yet: nothing to guess, nothing counted');
+  assert.match(moved.epoch, /^[A-Za-z0-9_-]{16}$/);
+  assert.notEqual(ahead.epoch, moved.epoch);
+  assert.notDeepEqual(ahead.identity.sigPub, moved.identity.sigPub, 'answers collected ahead of a key change do not fit the keys it makes, even for the right PIN');
+  assert.equal(backend._tables.strikes.size, filled);
+  await rejects(client.passkeyIdentity({ as: await deriveIdentity('olga-zulu', phrase('wrong')) }, oldSecret, 'Olga4829x'), 401, 'unauthorized');
+  for (const body of [{ tag: moved.tag, epoch: moved.epoch, blinded: 'A'.repeat(43) }, { tag: moved.tag, blinded: before.tag }, { tag: moved.tag, epoch: 'short', blinded: before.tag }]) {
+    await rejects(client.call(old, '/pin/eval-own', body), 400);
+  }
+  await rejects(client.call(old, '/identity/rotate', { ...publicIdentity(moved.identity), tag: moved.tag }), 400);
+  assert.equal((await client.rotateKeys(old, moved.identity, { tag: moved.tag, epoch: moved.epoch })).rotated, true);
+  tick(16 * 60e3);
+  const after = await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga4829x');
+  assert.equal(after.known, true);
+  assert.deepEqual(after.identity.sigPub, moved.identity.sigPub);
+  assert.equal((await client.whoami(after.identity, { ticket: after.ticket })).codename, 'olga-zulu');
+  await rejects(client.whoami(old), 401, 'unauthorized');
+  await rejects(client.call(after.identity, '/identity/rotate', { tag: 'not a tag' }), 400);
+  // changing the PIN: prove the one in force (a counted try, given back with the signed request that follows), then new keys with an epoch of their own
+  const proof = await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga4829x');
+  assert.equal(pinList('strike-pin', 'olga-zulu'), 1);
+  const stash = await client.passkeyIdentity({ as: proof.identity }, oldSecret, 'Olga9999y'); // (collected by someone else holding today's keys)
+  const next = await client.passkeyIdentity({ as: proof.identity, ticket: proof.ticket }, oldSecret, 'Olga9999y');
+  assert.deepEqual([next.ticket, next.known], [null, false]);
+  assert.equal(pinList('strike-pin', 'olga-zulu'), 0);
+  await client.rotateKeys(proof.identity, next.identity, { tag: next.tag, epoch: next.epoch });
+  // (new keys never reuse the value the keys in force were made with)
+  const reuse = await deriveIdentity('olga-zulu', phrase('reuse'));
+  await rejects(client.rotateKeys(next.identity, reuse, { tag: next.tag, epoch: next.epoch }), 400, 'bad_request');
+  const signedIn = await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga9999y');
+  assert.equal(signedIn.known, true);
+  assert.deepEqual(signedIn.identity.sigPub, next.identity.sigPub);
+  assert.notDeepEqual(stash.identity.sigPub, next.identity.sigPub);
+  await client.whoami(signedIn.identity, { ticket: signedIn.ticket });
+  // the old PIN's keys cannot be made again, with or without a signature
+  assert.notDeepEqual((await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga4829x')).identity.sigPub, moved.identity.sigPub);
+  tick(16 * 60e3);
+  after.identity = next.identity;
+  // a key change that arrives while the account is being removed is refused, and the trimmed record stays as it is
+  const olgaId = [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === 'olga-zulu');
+  const olgaRow = backend._tables.operatives.get(olgaId);
+  const { codename: oc, kind: ok, role: orole, depth: od, enc_pub: oe, sig_pub: os } = storedOperative(olgaId);
+  const live = olgaRow.sealed;
+  const lookUp = backend.operativesByIds;
+  backend.operativesByIds = async (ids) => {
+    if (ids.length === 1 && ids[0] === olgaId) { // removal gets in between the signature check and the key change
+      backend.operativesByIds = lookUp;
+      olgaRow.sealed = vault.seal('operative', olgaId, { codename: oc, kind: ok, role: 'retired', retired_from: orole, depth: od, enc_pub: oe, sig_pub: os });
+    }
+    return lookUp.call(backend, ids);
+  };
+  const late = await client.passkeyIdentity({ as: after.identity }, oldSecret, 'Olga7777z');
+  const trimmed = await refused(client.rotateKeys(after.identity, late.identity, { tag: late.tag, epoch: late.epoch }));
+  backend.operativesByIds = lookUp;
+  assert.deepEqual([trimmed.status, trimmed.code], [401, 'unauthorized']);
+  assert.equal(storedOperative(olgaId).role, 'retired');
+  assert.equal(storedOperative(olgaId).pin, undefined);
+  assert.equal(olgaRow.sealed.length, live.length);
+  olgaRow.sealed = live;
+  tick(16 * 60e3);
+  // keys of another kind (a passphrase) take the mark away again
+  const plain = await deriveIdentity('olga-zulu', phrase('olga'));
+  await client.rotateKeys(after.identity, plain);
+  assert.equal((await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, 'Olga9999y')).known, false);
+  tick(16 * 60e3);
+
+  // every account record still seals to the same length, and nothing readable was stored
+  assert.equal(new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length)).size, 1);
+  const dump = Object.values(backend._tables).flatMap((t) => [...t.values()]).flatMap((row) => Object.values(row)).join(' ');
+  for (const leak of [first.tag, moved.tag, 'zulu', pin]) assert.equal(dump.includes(leak), false, `database dump leaks ${leak}`);
+
+  // removing the account ends the station's part for good: a new account under the same name starts afresh
+  await client.retireOperative(chief, name);
+  const gone = await client.passkeyIdentity({ codename: name }, secret, pin);
+  assert.equal(gone.known, false);
+  assert.notDeepEqual(gone.identity.sigPub, first.identity.sigPub);
+  const inv2 = await client.createInvite(chief);
+  const reborn = await client.passkeyIdentity({ codename: name, invite: inv2.code }, secret, pin);
+  assert.notDeepEqual(reborn.identity.sigPub, first.identity.sigPub, 'same name, passkey and PIN, but the old keys cannot be made again');
+  await client.revokeInvite(chief, inv2.id);
+  await client.retireOperative(chief, 'olga-zulu');
   tick(16 * 60e3);
 });

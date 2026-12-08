@@ -8,7 +8,7 @@
 // it reaches the database.
 import {
   CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, b64u, randomBytes,
-  randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat,
+  randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
 import { getTransport } from './transports.js';
@@ -36,6 +36,10 @@ const SWEEP_MIN_INTERVAL_MS = 15 * 1000;
 const THROTTLE_MAX_FAILURES = 10;
 const THROTTLE_WINDOW_MS = 15 * 60 * 1000;
 const STRIKE_DECOY_BUCKETS = 256; // unknown codenames share this many strike lists
+const TAG_RE = /^[A-Za-z0-9_-]{43}$/; // what a device says about its passkey (32 bytes); see core/crypto.js pinTag
+const EPOCH_RE = /^[A-Za-z0-9_-]{16}$/; // chosen afresh by the device for every set of keys it makes (12 random bytes)
+const PIN_TAG_KEPT = 22; // characters of the tag kept on file: enough to recognise the passkey by
+const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 class HttpError extends Error {
   constructor(status, code, message, extra) {
@@ -101,6 +105,10 @@ export function createHandler({
   // The founder's row id: fixed for this station (so the founder invitation
   // can only ever be claimed once) but unpredictable without the master key.
   const founderId = vault ? vault.rowId('operative', 'founder') : null;
+  // Everyone else's row id follows from the invitation they joined with, in a
+  // way only this station can compute. That lets the station take its part in
+  // a server-checked PIN before the account exists (see /pin/eval).
+  const accountIdFor = (inviteIx) => vault.rowId('operative-invited', inviteIx);
   const seenNonces = new Map(); // signature -> expiry; best-effort replay guard within one instance
   let lastSweep = 0;
 
@@ -390,7 +398,78 @@ export function createHandler({
     await backend.removeStrike(refund).catch(() => backend.removeStrike(refund)).catch(() => {});
     if (!ok) throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     useOnce(sig);
+    await refundPinTry(me, req.headers.get('x-d3-ticket'));
     return me;
+  }
+
+  // ---- server-checked PIN --------------------------------------------------
+  //
+  // A passkey account's keys are made from the passkey secret, the PIN and an
+  // answer only this station can give (core/crypto.js explains the exchange).
+  // The station's secret for an account follows from the account's row id,
+  // the device's tag and a random value (the "epoch") that the device picks
+  // anew for every set of keys and that goes on file only when those keys do.
+  // So:
+  //  - answers are useless without the passkey secret, and nobody can collect
+  //    them ahead of getting hold of it, because the tag comes from it;
+  //  - answers collected with one set of keys are useless once the keys are
+  //    changed, because the new keys have a new epoch that nobody could know;
+  //  - removing an account ends them for good (a new account, even under the
+  //    same username, has a new row id).
+  // Every answer is a try at the PIN and is charged like one. A try is given
+  // back only to whoever then proves they have the account's keys, by showing
+  // the ticket that came with the answer on a correctly signed request.
+
+  const pinTicket = (strikeId, codename) => `${strikeId}.${vault.index('pin-ticket', `${strikeId}\n${codename}`)}`;
+  const badPin = () => new HttpError(400, 'bad_request', 'Malformed PIN request.');
+  function pinRequest(body) {
+    const { blinded, tag } = body;
+    if (typeof tag !== 'string' || !TAG_RE.test(tag) || typeof blinded !== 'string' || !TAG_RE.test(blinded)) throw badPin();
+    return { blinded, tag };
+  }
+  /** What an account record keeps about its passkey and PIN (`pin`), from what the device sent with its new keys. */
+  function pinMark(body) {
+    if (body.tag == null && body.epoch == null) return undefined; // keys of another kind (a passphrase)
+    if (typeof body.tag !== 'string' || !TAG_RE.test(body.tag) || typeof body.epoch !== 'string' || !EPOCH_RE.test(body.epoch)) {
+      throw new HttpError(400, 'bad_request', 'Malformed passkey tag.');
+    }
+    return `${body.tag.slice(0, PIN_TAG_KEPT)}${body.epoch}`;
+  }
+  const pinOnFile = (me) => (typeof me?.pin === 'string' && me.pin.length === PIN_TAG_KEPT + 16
+    ? { tag: me.pin.slice(0, PIN_TAG_KEPT), epoch: me.pin.slice(PIN_TAG_KEPT) } : null);
+  function pinAnswer(ref, tag, epoch, blinded) {
+    const seed = vault.secret('pin', `${ref}\n${tag}\n${epoch}`);
+    try { return pinEvaluate(seed, blinded); } catch { throw badPin(); } finally { seed.fill(0); }
+  }
+  /**
+   * One counted try at the PIN of `codename` (`me` is its account, or null).
+   * Only a device holding the account's own passkey gets the account's
+   * answer, a list of tries to itself, and to hear that it is known or out of
+   * tries. Everyone else, whether the username exists or not, gets an answer
+   * that belongs to no account and shares a fixed few lists: so a stranger
+   * can neither use up the owner's tries nor tell which usernames exist.
+   */
+  async function pinTry(me, codename, tag, blinded) {
+    const mine = pinOnFile(me);
+    const device = Boolean(mine) && sameSecret(mine.tag, tag.slice(0, PIN_TAG_KEPT));
+    // worked out before the try is counted: a malformed request costs nobody a try
+    const evaluated = pinAnswer(device ? me.id : `no-account\n${vault.index('codename', codename)}`, tag, device ? mine.epoch : '', blinded);
+    const list = device
+      ? vault.index('strike-pin', codename)
+      : vault.index('strike-pin-decoy', String(unb64u(vault.index('strike-pin-other', codename))[0] % STRIKE_DECOY_BUCKETS));
+    const strike = await charge(list);
+    const known = device ? { known: true } : {};
+    if (strike.locked) {
+      await backend.removeStrike(strike.id).catch(() => {}); // refused, so not counted (the list must not grow without bound)
+      throw new HttpError(429, 'too_many', 'Too many tries at this PIN. Wait 15 minutes, then try again.', known);
+    }
+    return json(200, { evaluated, ticket: pinTicket(strike.id, codename), ...known });
+  }
+  async function refundPinTry(me, ticket) {
+    if (typeof ticket !== 'string' || ticket.length > 120) return;
+    const [id, mac] = ticket.split('.');
+    if (!UUID_RE.test(id ?? '') || !mac || !sameSecret(ticket, pinTicket(id, me.codename))) return;
+    await backend.removeStrike(id).catch(() => {}); // a stray strike simply expires
   }
 
   const requireDropId = (body) => {
@@ -406,6 +485,8 @@ export function createHandler({
       const { codename, sig, fields } = readAuth(req, route, bodyText);
       const { invite, enc_pub, sig_pub } = body;
       if (body.codename !== codename) throw new HttpError(400, 'bad_request', 'Codename mismatch.');
+      // A passkey account says which passkey its server-checked PIN belongs to, and which epoch its keys were made with.
+      const pin = pinMark(body);
       // Reject malformed and degenerate keys (small-order points would let anyone sign as this codename).
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
       // Proof of possession: the enrolment itself must be signed by the new key.
@@ -418,9 +499,7 @@ export function createHandler({
       const taken = new HttpError(409, 'codename_taken', 'That username is already in use.');
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index('codename', codename);
-      const record = (kind, role, depth) => ({
-        codename, kind, role, depth, enc_pub, sig_pub, phone_e164: null, created_at: iso(now()),
-      });
+      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, pin });
 
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
@@ -457,7 +536,7 @@ export function createHandler({
       // Trust the row that was actually claimed, not the earlier peek.
       try { inv = inviteOf(row); } catch { throw badInvite; }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
-      const id = crypto.randomUUID();
+      const id = accountIdFor(inviteIx);
       // A handler's commission can only come from the chief; anything else makes a contact.
       const owner = await operativeById(row.owner);
       if (!recruits(owner)) throw badInvite;
@@ -489,6 +568,65 @@ export function createHandler({
         throw e;
       }
       return json(201, { codename, role: rec.role, kind: rec.kind });
+    },
+
+    // The station's part in a server-checked PIN. Not signed: whoever asks
+    // has no keys yet. Body: `blinded` (the hidden PIN), `tag` (from the
+    // passkey), and either `codename` (signing in, opening a message, changing
+    // PIN) or `invite` with the `epoch` of the keys being made (setting up an
+    // account that does not exist yet).
+    // Answers always look the same: a stranger learns neither whether a
+    // username exists nor whether an invitation is good.
+    async '/pin/eval'(req, route, bodyText, body) {
+      // A page on another site can only make a visitor's browser send this
+      // content type after asking this station first, and it is never told yes.
+      if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw badPin();
+      const { blinded, tag } = pinRequest(body);
+
+      if (body.invite !== undefined) {
+        // Setting up: the answer is the one the account will get once it
+        // exists, because its row id follows from the invitation. Nothing can
+        // be guessed here yet (there are no keys to check a guess against), so
+        // these are not charged. A used, cancelled or made-up invitation gets
+        // an answer too, from a secret that belongs to no account.
+        const { invite, epoch } = body;
+        if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badPin();
+        if (typeof epoch !== 'string' || !EPOCH_RE.test(epoch)) throw badPin();
+        const inviteIx = vault.index('invite', invite);
+        let ref = `no-account\n${inviteIx}`;
+        if (founder && sameSecret(invite, founder)) {
+          // only until the station has its admin: afterwards the admin's PIN is tried by username, where tries are counted
+          if ((await backend.operativesByIds([founderId])).length === 0) ref = founderId;
+        } else {
+          const row = await backend.inviteByIndex(inviteIx);
+          let live = false;
+          try { live = Boolean(row) && Date.parse(inviteOf(row).expires_at) > now(); } catch { /* not one this station sealed */ }
+          if (live) ref = accountIdFor(inviteIx);
+        }
+        return json(200, { evaluated: pinAnswer(ref, tag, epoch, blinded) });
+      }
+
+      const codename = String(body.codename ?? '');
+      if (!CODENAME_RE.test(codename)) throw badPin();
+      const found = await operativeByCodename(codename);
+      return pinTry(found && found.role !== 'retired' ? found : null, codename, tag, blinded);
+    },
+
+    // The same, asked by someone who is signed in: for the keys an account is
+    // about to change to, with the `epoch` the device has just picked for
+    // them. No keys are made from such an answer until a key change puts that
+    // epoch on file, so there is nothing to guess and nothing to count; and
+    // because the request is signed, strangers cannot stand in its way.
+    // (Asked with the passkey and epoch already on file, it is a try at the
+    // PIN in force like any other.)
+    async '/pin/eval-own'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { blinded, tag } = pinRequest(body);
+      const { epoch } = body;
+      if (typeof epoch !== 'string' || !EPOCH_RE.test(epoch)) throw badPin();
+      const mine = pinOnFile(me);
+      if (mine && sameSecret(`${mine.tag}${mine.epoch}`, `${tag.slice(0, PIN_TAG_KEPT)}${epoch}`)) return pinTry(me, me.codename, tag, blinded);
+      return json(200, { evaluated: pinAnswer(me.id, tag, epoch, blinded) });
     },
 
     async '/whoami'(req, route, bodyText) {
@@ -593,6 +731,8 @@ export function createHandler({
       const { enc_pub, sig_pub, proof } = body;
       const ts = String(body.ts ?? '');
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
+      // New keys from a passkey and a server-checked PIN come with that passkey's tag and their epoch; any others come without.
+      const pin = pinMark(body);
       if (enc_pub === me.enc_pub || sig_pub === me.sig_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
@@ -606,8 +746,13 @@ export function createHandler({
       const [row] = await backend.operativesByIds([me.id]);
       const current = openOperative(row);
       if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
-      const { id, ...record } = current;
-      if (!(await backend.updateOperative(id, vault.seal('operative', id, { ...record, enc_pub, sig_pub }), row.sealed))) throw busy;
+      // new keys always come with a value of their own (see "server-checked PIN")
+      if (pin !== undefined && current.pin === pin) throw new HttpError(400, 'bad_request', 'New keys need a new epoch.');
+      // removed while this request was on its way: the record stays as removal left it
+      if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      // (fields from older records that nothing reads are dropped here, which keeps every record the same sealed length)
+      const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
+      if (!(await backend.updateOperative(id, vault.seal('operative', id, { ...record, enc_pub, sig_pub, pin }), row.sealed))) throw busy;
       // The keys are changed; nothing below may make this request look failed.
       let destroyed = 0;
       try {

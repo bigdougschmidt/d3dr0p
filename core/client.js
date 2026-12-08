@@ -4,6 +4,7 @@
 import {
   b64u, randomBytes, signRequest, signRotation, publicIdentity, sealDrop, openDrop, parseEnvelope,
   fragmentFingerprint, keyFingerprint, normalizeCodename, utf8, MAX_MESSAGE_BYTES,
+  pinTag, pinBlind, pinFinalize, deriveIdentityFromPasskeyAndStation,
 } from './crypto.js';
 
 export class ApiError extends Error {
@@ -51,7 +52,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     return result;
   }
 
-  async function send(identity, route, payload, { keepalive = false, retried = false } = {}) {
+  async function send(identity, route, payload, { keepalive = false, retried = false, ticket } = {}) {
     if (clockOffset === null) await health();
     // Keys that have been wiped (signed out while this request was waiting its
     // turn) would only produce a bad signature, and the station counts those
@@ -70,6 +71,8 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         'x-d3-ts': ts,
         'x-d3-nonce': nonce,
         'x-d3-sig': signRequest(identity, { station, route, ts, nonce, body }),
+        // a PIN try the station counted; a good signature on this request gives it back
+        ...(ticket ? { 'x-d3-ticket': ticket } : {}),
       },
       body,
     });
@@ -78,7 +81,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     } catch (e) {
       if (e instanceof ApiError && e.code === 'clock_skew' && !retried) {
         clockOffset = null;
-        return send(identity, route, payload, { keepalive, retried: true });
+        return send(identity, route, payload, { keepalive, retried: true, ticket });
       }
       throw e;
     }
@@ -89,8 +92,8 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
    * here, from the very keys this client will encrypt to, never taken from
    * the station's word.
    */
-  async function whoami(identity) {
-    const me = await call(identity, '/whoami');
+  async function whoami(identity, opts) {
+    const me = await call(identity, '/whoami', {}, opts);
     const mine = publicIdentity(identity);
     return {
       ...me,
@@ -114,8 +117,55 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     /** Current station time in ms, as best this client knows. */
     serverNow: () => Date.now() + (clockOffset ?? 0),
 
-    enroll(identity, { invite }) {
-      return call(identity, '/enroll', { invite, ...publicIdentity(identity) });
+    /** `tag` and `epoch` (from passkeyIdentity) mark an account whose PIN the station checks. */
+    enroll(identity, { invite, tag, epoch }) {
+      return call(identity, '/enroll', { invite, ...publicIdentity(identity), ...(tag ? { tag, epoch } : {}) });
+    },
+
+    /**
+     * Keys for a passkey account with a server-checked PIN. The station takes
+     * a blind part in the derivation (it learns neither the PIN nor the keys)
+     * and counts the try. `invite` is given when the account is being set up
+     * and does not exist yet; `as` (the keys in force) when a signed-in
+     * account is making the keys it is about to change to (`ticket`: a try
+     * counted while proving those keys, given back with this request).
+     * Resolves to:
+     *   identity  the keys this passkey, PIN and station give
+     *   tag       what to tell the station about the passkey at enrol / key change
+     *   epoch     likewise: a random value picked here for keys that are new
+     *             (null when the keys are those the account already has)
+     *   ticket    pass it with the next signed request: a good signature gives the try back
+     *   known     true if the station knows this passkey as the account's own
+     *             (false: the account has other keys, or is not there at all)
+     */
+    async passkeyIdentity({ codename, invite, as, ticket }, passkeySecret, pin) {
+      const tag = pinTag(passkeySecret);
+      const hidden = pinBlind(pin);
+      // New keys get a value of their own that nobody could have asked the
+      // station about beforehand; it goes on file together with the keys.
+      const epoch = as || invite ? b64u(randomBytes(12)) : null;
+      let result;
+      if (as) {
+        result = call(as, '/pin/eval-own', { tag, epoch, blinded: hidden.blinded }, { ticket });
+      } else {
+        result = queue.then(async () => {
+          const res = await doFetch(`${root}/pin/eval`, {
+            method: 'POST',
+            cache: 'no-store',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ...(invite ? { invite, epoch } : { codename: normalizeCodename(codename) }), tag, blinded: hidden.blinded }),
+          });
+          return parse(res);
+        });
+        queue = result.catch(() => {});
+      }
+      let answer;
+      try { answer = await result; } catch (e) { hidden.input.fill(0); hidden.blind.fill(0); throw e; }
+      const hardened = pinFinalize(hidden, answer.evaluated);
+      try {
+        const identity = await deriveIdentityFromPasskeyAndStation(as ? as.codename : codename, passkeySecret, pin, hardened);
+        return { identity, tag, epoch, ticket: answer.ticket ?? null, known: answer.known === true };
+      } finally { hardened.fill(0); }
     },
 
     createInvite: (identity, opts = {}) => call(identity, '/invites/create', opts),
@@ -127,11 +177,13 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
      * Replace this operative's keys with `next` (same codename). Packages in
      * flight to or from them are destroyed by the station.
      */
-    async rotateKeys(identity, next) {
+    async rotateKeys(identity, next, { tag, epoch, ticket } = {}) {
       if (clockOffset === null) await health();
       const ts = String(Date.now() + clockOffset);
       const { enc_pub, sig_pub } = publicIdentity(next);
-      return call(identity, '/identity/rotate', { enc_pub, sig_pub, ts, proof: signRotation(next, { station, ts }) });
+      return call(identity, '/identity/rotate', {
+        enc_pub, sig_pub, ts, proof: signRotation(next, { station, ts }), ...(tag ? { tag, epoch } : {}),
+      }, { ticket });
     },
 
     /**
@@ -165,9 +217,9 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
      * The sender's key is looked up in the caller's own contact list, so the
      * station cannot pass off a package as coming from someone else.
      */
-    async revealDrop(identity, envelopeText, { contacts } = {}) {
+    async revealDrop(identity, envelopeText, { contacts, ticket } = {}) {
       const envelope = parseEnvelope(envelopeText);
-      const opened = await call(identity, '/drops/open', { drop_id: envelope.dropId });
+      const opened = await call(identity, '/drops/open', { drop_id: envelope.dropId }, { ticket });
       const sender = await contactFor(identity, opened.from, contacts);
       const plaintext = openDrop({ envelope, fragmentB64: opened.fragment, recipient: identity, sender });
       return {

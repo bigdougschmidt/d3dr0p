@@ -814,8 +814,29 @@ function numberToBytesBE(n, len) {
 function numberToBytesLE(n, len) {
   return numberToBytesBE(n, len).reverse();
 }
+function equalBytes(a, b) {
+  a = abytes2(a);
+  b = abytes2(b);
+  if (a.length !== b.length)
+    return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++)
+    diff |= a[i] ^ b[i];
+  return diff === 0;
+}
 function copyBytes(bytes) {
   return Uint8Array.from(abytes2(bytes));
+}
+function asciiToBytes(ascii) {
+  if (typeof ascii !== "string")
+    throw new TypeError("ascii string expected, got " + typeof ascii);
+  return Uint8Array.from(ascii, (c, i) => {
+    const charCode = c.charCodeAt(0);
+    if (c.length !== 1 || charCode > 127) {
+      throw new RangeError(`string contains non-ASCII character "${ascii[i]}" with code ${charCode} at position ${i}`);
+    }
+    return charCode;
+  });
 }
 function isPosBig(n) {
   return typeof n === "bigint" && _0n <= n;
@@ -856,6 +877,9 @@ function validateObject(object, fields = {}, optFields = {}, title = "object") {
   iter(fields, false);
   iter(optFields, true);
 }
+var notImplemented = () => {
+  throw new Error("not implemented");
+};
 
 // node_modules/@noble/curves/abstract/modular.js
 var _0n2 = /* @__PURE__ */ BigInt(0);
@@ -952,6 +976,17 @@ function invert(number, modulo) {
   if (gcd !== _1n2)
     throw new Error("invert: does not exist");
   return mod(x, modulo);
+}
+function invertCt(a, prime) {
+  if (prime <= _1n2)
+    throw new Error("invertCt: expected prime modulus > 1, got " + prime);
+  const an = mod(a, prime);
+  if (an === _0n2)
+    throw new Error("invertCt: expected non-zero number");
+  const inverse = pow(an, prime - _2n, prime);
+  if (mod(an * inverse, prime) !== _1n2)
+    throw new Error("invertCt: does not exist");
+  return inverse;
 }
 function assertIsSquare(Fp2, root, n) {
   const F = Fp2;
@@ -1284,6 +1319,29 @@ var _Field = class {
 function Field(ORDER, opts = {}) {
   Object.freeze(_Field.prototype);
   return new _Field(ORDER, opts);
+}
+function getFieldBytesLength(fieldOrder) {
+  if (typeof fieldOrder !== "bigint")
+    throw new Error("field order must be bigint");
+  if (fieldOrder <= _1n2)
+    throw new Error("field order must be greater than 1");
+  const bitLength = bitLen(fieldOrder - _1n2);
+  return Math.ceil(bitLength / 8);
+}
+function getMinHashLength(fieldOrder) {
+  const length = getFieldBytesLength(fieldOrder);
+  return length + Math.ceil(length / 2);
+}
+function mapHashToField(key, fieldOrder, isLE2 = false) {
+  abytes2(key);
+  const len = key.length;
+  const fieldLen = getFieldBytesLength(fieldOrder);
+  const minLen = Math.max(getMinHashLength(fieldOrder), 16);
+  if (len < minLen || len > 1024)
+    throw new Error("expected " + minLen + "-1024 bytes of input, got " + len);
+  const num = isLE2 ? bytesToNumberLE(key) : bytesToNumberBE(key);
+  const reduced = mod(num, fieldOrder - _1n2) + _1n2;
+  return isLE2 ? numberToBytesLE(reduced, fieldLen) : numberToBytesBE(reduced, fieldLen);
 }
 
 // node_modules/@noble/curves/abstract/curve.js
@@ -1656,7 +1714,7 @@ function createCurveFields(type, CURVE, curveOpts = {}, FpFnLE) {
       throw new Error(`CURVE.${p} must be positive bigint`);
   }
   const Fp2 = createField(CURVE.p, curveOpts.Fp, FpFnLE);
-  const Fn = createField(CURVE.n, curveOpts.Fn, FpFnLE);
+  const Fn2 = createField(CURVE.n, curveOpts.Fn, FpFnLE);
   const _b = type === "weierstrass" ? "b" : "d";
   const params = ["Gx", "Gy", "a", _b];
   for (const p of params) {
@@ -1664,7 +1722,7 @@ function createCurveFields(type, CURVE, curveOpts = {}, FpFnLE) {
       throw new Error(`CURVE.${p} must be valid field element of CURVE.Fp`);
   }
   CURVE = Object.freeze(Object.assign({}, CURVE));
-  return { CURVE, Fp: Fp2, Fn };
+  return { CURVE, Fp: Fp2, Fn: Fn2 };
 }
 function createKeygen(randomSecretKey, getPublicKey) {
   return function keygen(seed) {
@@ -1690,7 +1748,7 @@ function edwards(params, extraOpts = {}) {
   validateObject(extraOpts, {}, {}, "extraOpts");
   const opts = extraOpts;
   const validated = createCurveFields("edwards", params, opts, opts.FpFnLE);
-  const { Fp: Fp2, Fn } = validated;
+  const { Fp: Fp2, Fn: Fn2 } = validated;
   let CURVE = validated.CURVE;
   const { h: cofactor } = CURVE;
   if (FpLegendre(Fp2, CURVE.a) !== 1)
@@ -1728,7 +1786,7 @@ function edwards(params, extraOpts = {}) {
     static BASE = new Point(CURVE.Gx, CURVE.Gy, Fp2.ONE, Fp2.mul(CURVE.Gx, CURVE.Gy));
     static ZERO = new Point(Fp2.ZERO, Fp2.ONE, Fp2.ONE, Fp2.ZERO);
     static Fp = Fp2;
-    static Fn = Fn;
+    static Fn = Fn2;
     X;
     Y;
     Z;
@@ -1883,7 +1941,7 @@ function edwards(params, extraOpts = {}) {
     }
     // Constant-time multiplication.
     multiply(scalar) {
-      if (!Fn.isValidNot0(scalar))
+      if (!Fn2.isValidNot0(scalar))
         throw new RangeError("invalid scalar: expected 1 <= sc < curve.n");
       const { p, f } = wnaf.mulSecret(this, scalar, cofactor, normalize);
       return normalize([p, f])[0];
@@ -1894,7 +1952,7 @@ function edwards(params, extraOpts = {}) {
     // Keeps the same subgroup-scalar contract: 0 is allowed for public-scalar callers, but
     // n and larger values are rejected instead of being reduced mod n to the identity point.
     multiplyUnsafe(scalar) {
-      if (!Fn.isValid(scalar))
+      if (!Fn2.isValid(scalar))
         throw new RangeError("invalid scalar: expected 0 <= sc < curve.n");
       if (scalar === _0n4)
         return Point.ZERO;
@@ -1966,6 +2024,86 @@ function edwards(params, extraOpts = {}) {
   Object.freeze(Point);
   return Point;
 }
+var PrimeEdwardsPoint = class {
+  static BASE;
+  static ZERO;
+  static Fp;
+  static Fn;
+  ep;
+  /**
+   * Wrap one internal Edwards representative directly.
+   * This is not a canonical encoding boundary: alternate Edwards
+   * representatives may still describe the same abstract wrapper element.
+   */
+  constructor(ep) {
+    this.ep = ep;
+  }
+  // Static methods that must be implemented by subclasses
+  static fromBytes(_bytes) {
+    notImplemented();
+  }
+  static fromHex(_hex) {
+    notImplemented();
+  }
+  get x() {
+    return this.toAffine().x;
+  }
+  get y() {
+    return this.toAffine().y;
+  }
+  // Common implementations
+  clearCofactor() {
+    return this;
+  }
+  assertValidity() {
+    this.ep.assertValidity();
+  }
+  /**
+   * Return affine coordinates of the current internal Edwards representative.
+   * This is a convenience helper, not a canonical Ristretto/Decaf encoding.
+   * Equal abstract elements may expose different `x` / `y`; use
+   * `toBytes()` / `fromBytes()` for canonical roundtrips.
+   */
+  toAffine(invertedZ) {
+    return this.ep.toAffine(invertedZ);
+  }
+  toHex() {
+    return bytesToHex2(this.toBytes());
+  }
+  toString() {
+    return this.toHex();
+  }
+  isTorsionFree() {
+    return true;
+  }
+  isSmallOrder() {
+    return false;
+  }
+  add(other) {
+    this.assertSame(other);
+    return this.init(this.ep.add(other.ep));
+  }
+  subtract(other) {
+    this.assertSame(other);
+    return this.init(this.ep.subtract(other.ep));
+  }
+  multiply(scalar) {
+    return this.init(this.ep.multiply(scalar));
+  }
+  multiplyUnsafe(scalar) {
+    return this.init(this.ep.multiplyUnsafe(scalar));
+  }
+  double() {
+    return this.init(this.ep.double());
+  }
+  negate() {
+    return this.init(this.ep.negate());
+  }
+  precompute(windowSize, isLazy) {
+    this.ep.precompute(windowSize, isLazy);
+    return this;
+  }
+};
 function eddsa(Point, cHash, eddsaOpts = {}) {
   validatePointCons(Point);
   if (typeof cHash !== "function")
@@ -1983,7 +2121,7 @@ function eddsa(Point, cHash, eddsaOpts = {}) {
     toMontgomerySecret: "function"
   });
   const { prehash } = opts;
-  const { BASE, Fp: Fp2, Fn } = Point;
+  const { BASE, Fp: Fp2, Fn: Fn2 } = Point;
   const outputLen = hash.outputLen;
   const expectedLen = 2 * Fp2.BYTES;
   if (outputLen !== void 0) {
@@ -2002,7 +2140,7 @@ function eddsa(Point, cHash, eddsaOpts = {}) {
     return data;
   } : opts.domain;
   function modN_LE(hash2) {
-    return Fn.create(bytesToNumberLE(hash2));
+    return Fn2.create(bytesToNumberLE(hash2));
   }
   function getPrivateScalar(key) {
     const len = lengths.secretKey;
@@ -2035,10 +2173,10 @@ function eddsa(Point, cHash, eddsaOpts = {}) {
     const r = hashDomainToScalar(options.context, prefix, msg);
     const R = BASE.multiply(r).toBytes();
     const k = hashDomainToScalar(options.context, R, pointBytes, msg);
-    const s = Fn.create(r + k * scalar);
-    if (!Fn.isValid(s))
+    const s = Fn2.create(r + k * scalar);
+    if (!Fn2.isValid(s))
       throw new Error("sign failed: invalid s");
-    const rs = concatBytes2(R, Fn.toBytes(s));
+    const rs = concatBytes2(R, Fn2.toBytes(s));
     return abytes2(rs, lengths.signature, "result");
   }
   const verifyOpts = {
@@ -2123,6 +2261,65 @@ function eddsa(Point, cHash, eddsaOpts = {}) {
     lengths
   });
 }
+
+// node_modules/@noble/curves/abstract/hash-to-curve.js
+function i2osp(value, length) {
+  asafenumber(value);
+  asafenumber(length);
+  if (length < 0 || length > 4)
+    throw new Error("invalid I2OSP length: " + length);
+  if (value < 0 || value > 2 ** (8 * length) - 1)
+    throw new Error("invalid I2OSP input: " + value);
+  const res = Array.from({ length }).fill(0);
+  for (let i = length - 1; i >= 0; i--) {
+    res[i] = value & 255;
+    value >>>= 8;
+  }
+  return new Uint8Array(res);
+}
+function strxor(a, b) {
+  const arr = new Uint8Array(a.length);
+  for (let i = 0; i < a.length; i++) {
+    arr[i] = a[i] ^ b[i];
+  }
+  return arr;
+}
+function normDST(DST) {
+  if (!isBytes2(DST) && typeof DST !== "string")
+    throw new Error("DST must be Uint8Array or ascii string");
+  const dst = typeof DST === "string" ? asciiToBytes(DST) : DST;
+  if (dst.length === 0)
+    throw new Error("DST must be non-empty");
+  return dst;
+}
+function expand_message_xmd(msg, DST, lenInBytes, H) {
+  abytes2(msg);
+  asafenumber(lenInBytes);
+  if (typeof H !== "function")
+    throw new Error("expand_message_xmd: expected hash function");
+  asafenumber(H.outputLen, "hash.outputLen");
+  asafenumber(H.blockLen, "hash.blockLen");
+  DST = normDST(DST);
+  if (DST.length > 255)
+    DST = H(concatBytes2(asciiToBytes("H2C-OVERSIZE-DST-"), DST));
+  const { outputLen: b_in_bytes, blockLen: r_in_bytes } = H;
+  const ell = Math.ceil(lenInBytes / b_in_bytes);
+  if (lenInBytes > 65535 || ell > 255)
+    throw new Error("expand_message_xmd: invalid lenInBytes");
+  const DST_prime = concatBytes2(DST, i2osp(DST.length, 1));
+  const Z_pad = new Uint8Array(r_in_bytes);
+  const l_i_b_str = i2osp(lenInBytes, 2);
+  const b = new Array(ell);
+  const b_0 = H(concatBytes2(Z_pad, msg, l_i_b_str, i2osp(0, 1), DST_prime));
+  b[0] = H(concatBytes2(b_0, i2osp(1, 1), DST_prime));
+  for (let i = 1; i < ell; i++) {
+    const args = [strxor(b_0, b[i - 1]), i2osp(i + 1, 1), DST_prime];
+    b[i] = H(concatBytes2(...args));
+  }
+  const pseudo_random_bytes = concatBytes2(...b);
+  return pseudo_random_bytes.slice(0, lenInBytes);
+}
+var _DST_scalar = "HashToScalar-";
 
 // node_modules/@noble/curves/abstract/montgomery.js
 var _0n5 = /* @__PURE__ */ BigInt(0);
@@ -2271,6 +2468,275 @@ function montgomery(curveDef) {
   });
 }
 
+// node_modules/@noble/curves/abstract/oprf.js
+var _DST_scalarBytes = /* @__PURE__ */ asciiToBytes(_DST_scalar);
+function createOPRF(opts) {
+  validateObject(opts, {
+    name: "string",
+    hash: "function",
+    hashToScalar: "function",
+    hashToGroup: "function"
+  });
+  validatePointCons(opts.Point);
+  const { name, Point, hash, hashToGroup: hashToGroupHook, hashToScalar } = opts;
+  const { Fn: Fn2 } = Point;
+  const invertSecret = (value) => invertCt(value, Fn2.ORDER);
+  const hashToGroup = (msg, ctx) => hashToGroupHook(msg, {
+    DST: concatBytes2(asciiToBytes("HashToGroup-"), ctx)
+  });
+  const hashToScalarPrefixed = (msg, ctx) => hashToScalar(msg, { DST: concatBytes2(_DST_scalarBytes, ctx) });
+  const randomScalar = (rng = randomBytes2) => {
+    if (typeof rng !== "function")
+      throw new TypeError('"rng" expected function, got type=' + typeof rng);
+    const t = mapHashToField(rng(getMinHashLength(Fn2.ORDER)), Fn2.ORDER, Fn2.isLE);
+    return Fn2.isLE ? bytesToNumberLE(t) : bytesToNumberBE(t);
+  };
+  const msm = (points, scalars) => mulAddUnsafe(Point, points, scalars);
+  const getCtx = (mode) => concatBytes2(asciiToBytes("OPRFV1-"), new Uint8Array([mode]), asciiToBytes("-" + name));
+  const ctxOPRF = getCtx(0);
+  const ctxVOPRF = getCtx(1);
+  const ctxPOPRF = getCtx(2);
+  function encode(...args) {
+    const res2 = [];
+    for (const a of args) {
+      if (typeof a === "number")
+        res2.push(numberToBytesBE(a, 2));
+      else if (typeof a === "string")
+        res2.push(asciiToBytes(a));
+      else {
+        abytes2(a);
+        res2.push(numberToBytesBE(a.length, 2), a);
+      }
+    }
+    return concatBytes2(...res2);
+  }
+  const inputBytes = (title, bytes) => {
+    abytes2(bytes, void 0, title);
+    if (bytes.length > 65535)
+      throw new Error(`"${title}" expected Uint8Array of length <= 65535, got length=${bytes.length}`);
+    return bytes;
+  };
+  const hashInput = (...bytes) => hash(encode(...bytes, "Finalize"));
+  function getTranscripts(B, C, D, ctx) {
+    const Bm = B.toBytes();
+    const seed = hash(encode(Bm, concatBytes2(asciiToBytes("Seed-"), ctx)));
+    const res2 = [];
+    for (let i = 0; i < C.length; i++) {
+      const Ci = C[i].toBytes();
+      const Di = D[i].toBytes();
+      const di = hashToScalarPrefixed(encode(seed, i, Ci, Di, "Composite"), ctx);
+      res2.push(di);
+    }
+    return res2;
+  }
+  function computeComposites(B, C, D, ctx) {
+    const T = getTranscripts(B, C, D, ctx);
+    const M = msm(C, T);
+    const Z = msm(D, T);
+    return { M, Z };
+  }
+  function computeCompositesFast(k, B, C, D, ctx) {
+    const T = getTranscripts(B, C, D, ctx);
+    const M = msm(C, T);
+    const Z = M.multiply(k);
+    return { M, Z };
+  }
+  function challengeTranscript(B, M, Z, t2, t3, ctx) {
+    const [Bm, a0, a1, a2, a3] = [B, M, Z, t2, t3].map((i) => i.toBytes());
+    return hashToScalarPrefixed(encode(Bm, a0, a1, a2, a3, "Challenge"), ctx);
+  }
+  function generateProof(ctx, k, B, C, D, rng) {
+    const { M, Z } = computeCompositesFast(k, B, C, D, ctx);
+    const r = randomScalar(rng);
+    const t2 = Point.BASE.multiply(r);
+    const t3 = M.multiply(r);
+    const c = challengeTranscript(B, M, Z, t2, t3, ctx);
+    const s = Fn2.sub(r, Fn2.mul(c, k));
+    return concatBytes2(...[c, s].map((i) => Fn2.toBytes(i)));
+  }
+  function verifyProof(ctx, B, C, D, proof) {
+    abytes2(proof, 2 * Fn2.BYTES);
+    const { M, Z } = computeComposites(B, C, D, ctx);
+    const [c, s] = [proof.subarray(0, Fn2.BYTES), proof.subarray(Fn2.BYTES)].map((f) => Fn2.fromBytes(f));
+    const t2 = msm([Point.BASE, B], [s, c]);
+    const t3 = msm([M, Z], [s, c]);
+    const expectedC = challengeTranscript(B, M, Z, t2, t3, ctx);
+    if (!Fn2.eql(c, expectedC))
+      throw new Error("proof verification failed");
+  }
+  function generateKeyPair() {
+    const skS = randomScalar();
+    const pkS = Point.BASE.multiply(skS);
+    return { secretKey: Fn2.toBytes(skS), publicKey: pkS.toBytes() };
+  }
+  function deriveKeyPair(ctx, seed, info) {
+    abytes2(seed, 32, "seed");
+    info = inputBytes("keyInfo", info);
+    const dst = concatBytes2(asciiToBytes("DeriveKeyPair"), ctx);
+    const msg = concatBytes2(seed, encode(info), Uint8Array.of(0));
+    for (let counter = 0; counter <= 255; counter++) {
+      msg[msg.length - 1] = counter;
+      const skS = hashToScalar(msg, { DST: dst });
+      if (Fn2.is0(skS))
+        continue;
+      return {
+        secretKey: Fn2.toBytes(skS),
+        publicKey: Point.BASE.multiply(skS).toBytes()
+      };
+    }
+    throw new Error("Cannot derive key");
+  }
+  const wirePoint = (label, bytes) => {
+    const point = Point.fromBytes(bytes);
+    if (point.equals(Point.ZERO))
+      throw new Error(label + " point at infinity");
+    return point;
+  };
+  function blind(ctx, input, rng = randomBytes2) {
+    input = inputBytes("input", input);
+    const blind2 = randomScalar(rng);
+    const inputPoint = hashToGroup(input, ctx);
+    if (inputPoint.equals(Point.ZERO))
+      throw new Error("Input point at infinity");
+    const blinded = inputPoint.multiply(blind2);
+    return { blind: Fn2.toBytes(blind2), blinded: blinded.toBytes() };
+  }
+  function evaluate(ctx, secretKey, input) {
+    input = inputBytes("input", input);
+    const skS = Fn2.fromBytes(secretKey);
+    const inputPoint = hashToGroup(input, ctx);
+    if (inputPoint.equals(Point.ZERO))
+      throw new Error("Input point at infinity");
+    const unblinded = inputPoint.multiply(skS).toBytes();
+    return hashInput(input, unblinded);
+  }
+  const oprf2 = Object.freeze({
+    generateKeyPair,
+    deriveKeyPair: (seed, keyInfo) => deriveKeyPair(ctxOPRF, seed, keyInfo),
+    blind: (input, rng = randomBytes2) => blind(ctxOPRF, input, rng),
+    blindEvaluate(secretKey, blindedPoint) {
+      const skS = Fn2.fromBytes(secretKey);
+      const elm = wirePoint("blinded", blindedPoint);
+      return elm.multiply(skS).toBytes();
+    },
+    finalize(input, blindBytes, evaluatedBytes) {
+      input = inputBytes("input", input);
+      const blind2 = Fn2.fromBytes(blindBytes);
+      const evalPoint = wirePoint("evaluated", evaluatedBytes);
+      const unblinded = evalPoint.multiply(Fn2.inv(blind2)).toBytes();
+      return hashInput(input, unblinded);
+    },
+    evaluate: (secretKey, input) => evaluate(ctxOPRF, secretKey, input)
+  });
+  const voprf = Object.freeze({
+    generateKeyPair,
+    deriveKeyPair: (seed, keyInfo) => deriveKeyPair(ctxVOPRF, seed, keyInfo),
+    blind: (input, rng = randomBytes2) => blind(ctxVOPRF, input, rng),
+    blindEvaluateBatch(secretKey, publicKey, blinded, rng = randomBytes2) {
+      if (!Array.isArray(blinded))
+        throw new Error("expected array");
+      const skS = Fn2.fromBytes(secretKey);
+      const pkS = wirePoint("public key", publicKey);
+      const blindedPoints = blinded.map((i) => wirePoint("blinded", i));
+      const evaluated = blindedPoints.map((i) => i.multiply(skS));
+      const proof = generateProof(ctxVOPRF, skS, pkS, blindedPoints, evaluated, rng);
+      return { evaluated: evaluated.map((i) => i.toBytes()), proof };
+    },
+    blindEvaluate(secretKey, publicKey, blinded, rng = randomBytes2) {
+      const res2 = this.blindEvaluateBatch(secretKey, publicKey, [blinded], rng);
+      return { evaluated: res2.evaluated[0], proof: res2.proof };
+    },
+    finalizeBatch(items, publicKey, proof) {
+      if (!Array.isArray(items))
+        throw new Error("expected array");
+      const pkS = wirePoint("public key", publicKey);
+      const blindedPoints = items.map((i) => wirePoint("blinded", i.blinded));
+      const evalPoints = items.map((i) => wirePoint("evaluated", i.evaluated));
+      verifyProof(ctxVOPRF, pkS, blindedPoints, evalPoints, proof);
+      return items.map((i, j) => {
+        const input = inputBytes("input", i.input);
+        const blind2 = Fn2.fromBytes(i.blind);
+        const unblinded = evalPoints[j].multiply(Fn2.inv(blind2)).toBytes();
+        return hashInput(input, unblinded);
+      });
+    },
+    finalize(input, blind2, evaluated, blinded, publicKey, proof) {
+      return this.finalizeBatch([{ input, blind: blind2, evaluated, blinded }], publicKey, proof)[0];
+    },
+    evaluate: (secretKey, input) => evaluate(ctxVOPRF, secretKey, input)
+  });
+  const poprf = (info) => {
+    info = copyBytes(inputBytes("info", info));
+    const m = hashToScalarPrefixed(encode("Info", info), ctxPOPRF);
+    const T = Point.BASE.multiply(m);
+    return Object.freeze({
+      generateKeyPair,
+      deriveKeyPair: (seed, keyInfo) => deriveKeyPair(ctxPOPRF, seed, keyInfo),
+      blind(input, publicKey, rng = randomBytes2) {
+        input = inputBytes("input", input);
+        const pkS = wirePoint("public key", publicKey);
+        const tweakedKey = T.add(pkS);
+        if (tweakedKey.equals(Point.ZERO))
+          throw new Error("tweakedKey point at infinity");
+        const blind2 = randomScalar(rng);
+        const inputPoint = hashToGroup(input, ctxPOPRF);
+        if (inputPoint.equals(Point.ZERO))
+          throw new Error("Input point at infinity");
+        const blindedPoint = inputPoint.multiply(blind2);
+        return {
+          blind: Fn2.toBytes(blind2),
+          blinded: blindedPoint.toBytes(),
+          tweakedKey: tweakedKey.toBytes()
+        };
+      },
+      blindEvaluateBatch(secretKey, blinded, rng = randomBytes2) {
+        if (!Array.isArray(blinded))
+          throw new Error("expected array");
+        const skS = Fn2.fromBytes(secretKey);
+        const t = Fn2.add(skS, m);
+        const invT = invertSecret(t);
+        const blindedPoints = blinded.map((i) => wirePoint("blinded", i));
+        const evalPoints = blindedPoints.map((i) => i.multiply(invT));
+        const tweakedKey = Point.BASE.multiply(t);
+        const proof = generateProof(ctxPOPRF, t, tweakedKey, evalPoints, blindedPoints, rng);
+        return { evaluated: evalPoints.map((i) => i.toBytes()), proof };
+      },
+      blindEvaluate(secretKey, blinded, rng = randomBytes2) {
+        const res2 = this.blindEvaluateBatch(secretKey, [blinded], rng);
+        return { evaluated: res2.evaluated[0], proof: res2.proof };
+      },
+      finalizeBatch(items, proof, tweakedKey) {
+        if (!Array.isArray(items))
+          throw new Error("expected array");
+        const inputs = items.map((i) => inputBytes("input", i.input));
+        const evalPoints = items.map((i) => wirePoint("evaluated", i.evaluated));
+        verifyProof(ctxPOPRF, wirePoint("tweakedKey", tweakedKey), evalPoints, items.map((i) => wirePoint("blinded", i.blinded)), proof);
+        return items.map((i, j) => {
+          const blind2 = Fn2.fromBytes(i.blind);
+          const point = evalPoints[j].multiply(Fn2.inv(blind2)).toBytes();
+          return hashInput(inputs[j], info, point);
+        });
+      },
+      finalize(input, blind2, evaluated, blinded, proof, tweakedKey) {
+        return this.finalizeBatch([{ input, blind: blind2, evaluated, blinded }], proof, tweakedKey)[0];
+      },
+      evaluate(secretKey, input) {
+        input = inputBytes("input", input);
+        const skS = Fn2.fromBytes(secretKey);
+        const inputPoint = hashToGroup(input, ctxPOPRF);
+        if (inputPoint.equals(Point.ZERO))
+          throw new Error("Input point at infinity");
+        const t = Fn2.add(skS, m);
+        const invT = invertSecret(t);
+        const unblinded = inputPoint.multiply(invT).toBytes();
+        return hashInput(input, info, unblinded);
+      }
+    });
+  };
+  const res = { name, oprf: oprf2, voprf, poprf, __tests: Object.freeze({ Fn: Fn2, invertSecret }) };
+  return Object.freeze(res);
+}
+
 // node_modules/@noble/curves/ed25519.js
 var _0n6 = /* @__PURE__ */ BigInt(0);
 var _1n6 = /* @__PURE__ */ BigInt(1);
@@ -2343,6 +2809,7 @@ function toMontgomerySecret(secretKey) {
   abytes(secretKey, size);
   return adjustScalarBytes(sha512(secretKey.subarray(0, size))).subarray(0, size);
 }
+var Fn = /* @__PURE__ */ (() => ed25519_Point.Fn)();
 function ed(opts) {
   return eddsa(ed25519_Point, sha512, Object.assign({ adjustScalarBytes, toMontgomery, toMontgomerySecret, zip215: true }, opts));
 }
@@ -2370,6 +2837,195 @@ var x25519 = /* @__PURE__ */ (() => {
     }
   });
 })();
+var SQRT_M1 = ED25519_SQRT_M1;
+var SQRT_AD_MINUS_ONE = /* @__PURE__ */ BigInt("25063068953384623474111414158702152701244531502492656460079210482610430750235");
+var INVSQRT_A_MINUS_D = /* @__PURE__ */ BigInt("54469307008909316920995813868745141605393597292927456921205312896311721017578");
+var ONE_MINUS_D_SQ = /* @__PURE__ */ BigInt("1159843021668779879193775521855586647937357759715417654439879720876111806838");
+var D_MINUS_ONE_SQ = /* @__PURE__ */ BigInt("40440834346308536858101042469323190826248399146238708352240133220865137265952");
+var invertSqrt = (number) => uvRatio(_1n6, number);
+var MAX_255B = /* @__PURE__ */ BigInt("0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+var bytes255ToNumberLE = (bytes) => Fp.create(bytesToNumberLE(bytes) & MAX_255B);
+function calcElligatorRistrettoMap(r0) {
+  const { d } = ed25519_CURVE;
+  const r = Fp.mul(Fp.mulN(SQRT_M1, r0), r0);
+  const Ns = Fp.mul(Fp.addN(r, _1n6), ONE_MINUS_D_SQ);
+  let c = BigInt(-1);
+  const D = Fp.mul(Fp.subN(c, Fp.mulN(d, r)), Fp.add(r, d));
+  let { isValid: Ns_D_is_sq, value: s } = uvRatio(Ns, D);
+  let s_ = Fp.mul(s, r0);
+  if (!Fp.isOdd(s_))
+    s_ = Fp.neg(s_);
+  if (!Ns_D_is_sq)
+    s = s_;
+  if (!Ns_D_is_sq)
+    c = r;
+  const Nt = Fp.sub(Fp.mulN(Fp.mulN(c, Fp.subN(r, _1n6)), D_MINUS_ONE_SQ), D);
+  const s2 = Fp.sqrN(s);
+  const W0 = Fp.mul(Fp.addN(s, s), D);
+  const W1 = Fp.mul(Nt, SQRT_AD_MINUS_ONE);
+  const W2 = Fp.sub(_1n6, s2);
+  const W3 = Fp.add(_1n6, s2);
+  return new ed25519_Point(Fp.mul(W0, W3), Fp.mul(W2, W1), Fp.mul(W1, W3), Fp.mul(W0, W2));
+}
+var _RistrettoPoint = class __RistrettoPoint extends PrimeEdwardsPoint {
+  // Do NOT change syntax: the following gymnastics is done,
+  // because typescript strips comments, which makes bundlers disable tree-shaking.
+  // prettier-ignore
+  static BASE = /* @__PURE__ */ (() => new __RistrettoPoint(ed25519_Point.BASE))();
+  // prettier-ignore
+  static ZERO = /* @__PURE__ */ (() => new __RistrettoPoint(ed25519_Point.ZERO))();
+  // prettier-ignore
+  static Fp = /* @__PURE__ */ (() => Fp)();
+  // prettier-ignore
+  static Fn = /* @__PURE__ */ (() => Fn)();
+  constructor(ep) {
+    super(ep);
+  }
+  /**
+   * Create one Ristretto255 point from affine Edwards coordinates.
+   * This wraps the internal Edwards representative directly and is not a
+   * canonical ristretto255 decoding path.
+   * Use `toBytes()` / `fromBytes()` if canonical ristretto255 bytes matter.
+   */
+  static fromAffine(ap) {
+    return new __RistrettoPoint(ed25519_Point.fromAffine(ap));
+  }
+  assertSame(other) {
+    if (!(other instanceof __RistrettoPoint))
+      throw new Error("RistrettoPoint expected");
+  }
+  init(ep) {
+    return new __RistrettoPoint(ep);
+  }
+  static fromBytes(bytes) {
+    abytes(bytes, 32);
+    const { a, d } = ed25519_CURVE;
+    const s = bytes255ToNumberLE(bytes);
+    if (!equalBytes(Fp.toBytes(s), bytes) || Fp.isOdd(s))
+      throw new Error("invalid ristretto255 encoding 1");
+    const s2 = Fp.sqr(s);
+    const u1 = Fp.add(_1n6, Fp.mulN(a, s2));
+    const u2 = Fp.sub(_1n6, Fp.mulN(a, s2));
+    const u1_2 = Fp.sqr(u1);
+    const u2_2 = Fp.sqr(u2);
+    const v = Fp.sub(Fp.mulN(Fp.mulN(a, d), u1_2), u2_2);
+    const { isValid, value: I } = invertSqrt(Fp.mul(v, u2_2));
+    const Dx = Fp.mul(I, u2);
+    const Dy = Fp.mul(Fp.mulN(I, Dx), v);
+    let x = Fp.mul(Fp.addN(s, s), Dx);
+    if (Fp.isOdd(x))
+      x = Fp.neg(x);
+    const y = Fp.mul(u1, Dy);
+    const t = Fp.mul(x, y);
+    if (!isValid || Fp.isOdd(t) || Fp.is0(y))
+      throw new Error("invalid ristretto255 encoding 2");
+    return new __RistrettoPoint(new ed25519_Point(x, y, Fp.ONE, t));
+  }
+  /**
+   * Converts ristretto-encoded string to ristretto point.
+   * Described in [RFC9496](https://www.rfc-editor.org/rfc/rfc9496#name-decode).
+   * @param hex - Ristretto-encoded 32 bytes. Not every 32-byte string is valid ristretto encoding
+   */
+  static fromHex(hex2) {
+    return __RistrettoPoint.fromBytes(hexToBytes(hex2));
+  }
+  /**
+   * Encodes ristretto point to Uint8Array.
+   * Described in [RFC9496](https://www.rfc-editor.org/rfc/rfc9496#name-encode).
+   */
+  toBytes() {
+    let { X, Y, Z, T } = this.ep;
+    const u1 = Fp.mul(Fp.add(Z, Y), Fp.sub(Z, Y));
+    const u2 = Fp.mul(X, Y);
+    const u2sq = Fp.sqr(u2);
+    const { value: invsqrt } = invertSqrt(Fp.mul(u1, u2sq));
+    const D1 = Fp.mul(invsqrt, u1);
+    const D2 = Fp.mul(invsqrt, u2);
+    const zInv = Fp.mul(Fp.mulN(D1, D2), T);
+    let D;
+    if (Fp.isOdd(Fp.mul(T, zInv))) {
+      let _x = Fp.mul(Y, SQRT_M1);
+      let _y = Fp.mul(X, SQRT_M1);
+      X = _x;
+      Y = _y;
+      D = Fp.mul(D1, INVSQRT_A_MINUS_D);
+    } else {
+      D = D2;
+    }
+    if (Fp.isOdd(Fp.mul(X, zInv)))
+      Y = Fp.neg(Y);
+    let s = Fp.mul(Fp.subN(Z, Y), D);
+    if (Fp.isOdd(s))
+      s = Fp.neg(s);
+    return Fp.toBytes(s);
+  }
+  /**
+   * Compares two Ristretto points.
+   * Described in [RFC9496](https://www.rfc-editor.org/rfc/rfc9496#name-equals).
+   */
+  equals(other) {
+    this.assertSame(other);
+    const { X: X1, Y: Y1 } = this.ep;
+    const { X: X2, Y: Y2 } = other.ep;
+    const one = Fp.eql(Fp.mul(X1, Y2), Fp.mul(Y1, X2));
+    const two = Fp.eql(Fp.mul(Y1, Y2), Fp.mul(X1, X2));
+    return one || two;
+  }
+  is0() {
+    return this.equals(__RistrettoPoint.ZERO);
+  }
+};
+var ristretto255_hasher = /* @__PURE__ */ Object.freeze({
+  Point: _RistrettoPoint,
+  /**
+  * Spec: https://www.rfc-editor.org/rfc/rfc9380.html#name-hashing-to-ristretto255. Caveats:
+  * * There are no test vectors
+  * * encodeToCurve / mapToCurve is undefined
+  * * mapToCurve would be `calcElligatorRistrettoMap(scalars[0])`, not ristretto255_map!
+  * * hashToScalar is undefined too, so we just use OPRF implementation
+  * * We cannot re-use 'createHasher', because ristretto255_map is different algorithm/RFC
+    (os2ip -> bytes255ToNumberLE)
+  * * mapToCurve == calcElligatorRistrettoMap, hashToCurve == ristretto255_map
+  * * hashToScalar is undefined in RFC9380 for ristretto, so we use the OPRF
+    version here. Using `bytes255ToNumblerLE` will create a different result
+    if we use `bytes255ToNumberLE` as os2ip
+  * * current version is closest to spec.
+  */
+  hashToCurve(msg, options) {
+    const DST = options?.DST === void 0 ? "ristretto255_XMD:SHA-512_R255MAP_RO_" : options.DST;
+    const xmd = expand_message_xmd(msg, DST, 64, sha512);
+    return ristretto255_hasher.deriveToCurve(xmd);
+  },
+  hashToScalar(msg, options) {
+    const DST = options?.DST === void 0 ? _DST_scalar : options.DST;
+    const xmd = expand_message_xmd(msg, DST, 64, sha512);
+    return Fn.create(bytesToNumberLE(xmd));
+  },
+  /**
+   * HashToCurve-like construction based on RFC 9496 (Element Derivation).
+   * Converts 64 uniform random bytes into a curve point.
+   *
+   * WARNING: This represents an older hash-to-curve construction from before
+   * RFC 9380 was finalized.
+   * It was later reused as a component in the newer
+   * `hash_to_ristretto255` function defined in RFC 9380.
+   */
+  deriveToCurve(bytes) {
+    abytes(bytes, 64);
+    const r1 = bytes255ToNumberLE(bytes.subarray(0, 32));
+    const R1 = calcElligatorRistrettoMap(r1);
+    const r2 = bytes255ToNumberLE(bytes.subarray(32, 64));
+    const R2 = calcElligatorRistrettoMap(r2);
+    return new _RistrettoPoint(R1.add(R2));
+  }
+});
+var ristretto255_oprf = /* @__PURE__ */ (() => createOPRF({
+  name: "ristretto255-SHA512",
+  Point: _RistrettoPoint,
+  hash: sha512,
+  hashToGroup: ristretto255_hasher.hashToCurve,
+  hashToScalar: ristretto255_hasher.hashToScalar
+}))();
 
 // node_modules/@noble/hashes/hmac.js
 var _HMAC = class {
@@ -2595,7 +3251,7 @@ function checkOpts2(defaults, opts) {
   const merged = Object.assign(defaults, opts);
   return merged;
 }
-function equalBytes(a, b) {
+function equalBytes2(a, b) {
   a = abytes3(a);
   b = abytes3(b);
   if (a.length !== b.length)
@@ -3223,7 +3879,7 @@ var _poly1305_aead = (xorStream) => (key, nonce, AAD) => {
       const data = ciphertext.subarray(0, -tagLength);
       const passedTag = ciphertext.subarray(-tagLength);
       const tag = computeTag(xorStream, key, nonce, data, AAD);
-      if (!equalBytes(passedTag, tag)) {
+      if (!equalBytes2(passedTag, tag)) {
         clean2(tag);
         throw new Error("invalid tag");
       }
@@ -3286,6 +3942,16 @@ function randomToken(bytes = 32) {
   return b64u(randomBytes(bytes));
 }
 var PASSKEY_PRF_INPUT = sha256(utf8(`${PROTOCOL}/passkey-prf`));
+var oprf = ristretto255_oprf.oprf;
+function pinEvaluate(seed, blindedB64) {
+  if (typeof blindedB64 !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(blindedB64)) throw new Error("malformed");
+  const { secretKey } = oprf.deriveKeyPair(seed, utf8(`${PROTOCOL}/pin-key`));
+  try {
+    return b64u(oprf.blindEvaluate(secretKey, unb64u(blindedB64)));
+  } finally {
+    secretKey.fill(0);
+  }
+}
 function fragmentFingerprint(fragmentB64) {
   return sha256hex(unb64u(fragmentB64)).slice(0, 16).toUpperCase();
 }
@@ -3354,6 +4020,7 @@ function createVault(masterSecret) {
   const salt = utf8("d3dr0p/v1/vault");
   const sealKey = hkdf(sha256, ikm, salt, utf8("seal"), 32);
   const indexKey = hkdf(sha256, ikm, salt, utf8("index"), 32);
+  const deriveKey = hkdf(sha256, ikm, salt, utf8("derive"), 32);
   const aad = (scope, rowKey, bind) => utf8(`${scope}
 ${rowKey}
 ${bind}`);
@@ -3369,6 +4036,14 @@ ${value}`)));
 ${scope}
 ${value}`))).slice(0, 32);
       return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    },
+    /**
+     * 32 secret bytes for `value` within `scope`, never stored and never sent
+     * anywhere: key material that only this station can recompute.
+     */
+    secret(scope, value) {
+      return hmac(sha256, deriveKey, utf8(`${scope}
+${value}`));
     },
     /** Encrypt a JSON-serialisable record for the row identified by `rowKey`. */
     seal(scope, rowKey, record, bind = "") {
@@ -3433,6 +4108,10 @@ var SWEEP_MIN_INTERVAL_MS = 15 * 1e3;
 var THROTTLE_MAX_FAILURES = 10;
 var THROTTLE_WINDOW_MS = 15 * 60 * 1e3;
 var STRIKE_DECOY_BUCKETS = 256;
+var TAG_RE = /^[A-Za-z0-9_-]{43}$/;
+var EPOCH_RE = /^[A-Za-z0-9_-]{16}$/;
+var PIN_TAG_KEPT = 22;
+var UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 var HttpError = class extends Error {
   constructor(status, code, message, extra) {
     super(message);
@@ -3493,6 +4172,7 @@ function createHandler({
   const founder = typeof founderInvite === "string" && founderInvite.trim().length >= MIN_FOUNDER_INVITE ? founderInvite.trim() : null;
   const stationId = vault ? vault.index("station", "id").slice(0, 16) : null;
   const founderId = vault ? vault.rowId("operative", "founder") : null;
+  const accountIdFor = (inviteIx) => vault.rowId("operative-invited", inviteIx);
   const seenNonces = /* @__PURE__ */ new Map();
   let lastSweep = 0;
   const openOperative = (row) => row ? { id: row.id, ...vault.open("operative", row.id, row.sealed) } : null;
@@ -3715,7 +4395,58 @@ function createHandler({
     });
     if (!ok) throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     useOnce(sig);
+    await refundPinTry(me, req.headers.get("x-d3-ticket"));
     return me;
+  }
+  const pinTicket = (strikeId, codename) => `${strikeId}.${vault.index("pin-ticket", `${strikeId}
+${codename}`)}`;
+  const badPin = () => new HttpError(400, "bad_request", "Malformed PIN request.");
+  function pinRequest(body) {
+    const { blinded, tag } = body;
+    if (typeof tag !== "string" || !TAG_RE.test(tag) || typeof blinded !== "string" || !TAG_RE.test(blinded)) throw badPin();
+    return { blinded, tag };
+  }
+  function pinMark(body) {
+    if (body.tag == null && body.epoch == null) return void 0;
+    if (typeof body.tag !== "string" || !TAG_RE.test(body.tag) || typeof body.epoch !== "string" || !EPOCH_RE.test(body.epoch)) {
+      throw new HttpError(400, "bad_request", "Malformed passkey tag.");
+    }
+    return `${body.tag.slice(0, PIN_TAG_KEPT)}${body.epoch}`;
+  }
+  const pinOnFile = (me) => typeof me?.pin === "string" && me.pin.length === PIN_TAG_KEPT + 16 ? { tag: me.pin.slice(0, PIN_TAG_KEPT), epoch: me.pin.slice(PIN_TAG_KEPT) } : null;
+  function pinAnswer(ref, tag, epoch, blinded) {
+    const seed = vault.secret("pin", `${ref}
+${tag}
+${epoch}`);
+    try {
+      return pinEvaluate(seed, blinded);
+    } catch {
+      throw badPin();
+    } finally {
+      seed.fill(0);
+    }
+  }
+  async function pinTry(me, codename, tag, blinded) {
+    const mine = pinOnFile(me);
+    const device = Boolean(mine) && sameSecret(mine.tag, tag.slice(0, PIN_TAG_KEPT));
+    const evaluated = pinAnswer(device ? me.id : `no-account
+${vault.index("codename", codename)}`, tag, device ? mine.epoch : "", blinded);
+    const list = device ? vault.index("strike-pin", codename) : vault.index("strike-pin-decoy", String(unb64u(vault.index("strike-pin-other", codename))[0] % STRIKE_DECOY_BUCKETS));
+    const strike = await charge(list);
+    const known = device ? { known: true } : {};
+    if (strike.locked) {
+      await backend.removeStrike(strike.id).catch(() => {
+      });
+      throw new HttpError(429, "too_many", "Too many tries at this PIN. Wait 15 minutes, then try again.", known);
+    }
+    return json(200, { evaluated, ticket: pinTicket(strike.id, codename), ...known });
+  }
+  async function refundPinTry(me, ticket) {
+    if (typeof ticket !== "string" || ticket.length > 120) return;
+    const [id, mac] = ticket.split(".");
+    if (!UUID_RE.test(id ?? "") || !mac || !sameSecret(ticket, pinTicket(id, me.codename))) return;
+    await backend.removeStrike(id).catch(() => {
+    });
   }
   const requireDropId = (body) => {
     const id = String(body.drop_id ?? "");
@@ -3727,6 +4458,7 @@ function createHandler({
       const { codename, sig, fields } = readAuth(req, route, bodyText);
       const { invite, enc_pub, sig_pub } = body;
       if (body.codename !== codename) throw new HttpError(400, "bad_request", "Codename mismatch.");
+      const pin = pinMark(body);
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, "bad_request", "Malformed public keys.");
       if (!verifyRequest(sig_pub, fields, sig)) {
         throw new HttpError(401, "unauthorized", "Enrolment signature did not verify.");
@@ -3735,16 +4467,7 @@ function createHandler({
       const taken = new HttpError(409, "codename_taken", "That username is already in use.");
       if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index("codename", codename);
-      const record = (kind, role, depth2) => ({
-        codename,
-        kind,
-        role,
-        depth: depth2,
-        enc_pub,
-        sig_pub,
-        phone_e164: null,
-        created_at: iso(now())
-      });
+      const record = (kind, role, depth2) => ({ codename, kind, role, depth: depth2, enc_pub, sig_pub, pin });
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
         if (await backend.operativeByIndex(codenameIx)) throw badInvite;
@@ -3782,7 +4505,7 @@ function createHandler({
         throw badInvite;
       }
       if (Date.parse(inv.expires_at) <= now()) throw badInvite;
-      const id = crypto.randomUUID();
+      const id = accountIdFor(inviteIx);
       const owner = await operativeById(row.owner);
       if (!recruits(owner)) throw badInvite;
       const commission = inv.grant === "handler" && owner.role === "admin";
@@ -3805,6 +4528,57 @@ function createHandler({
         throw e;
       }
       return json(201, { codename, role: rec.role, kind: rec.kind });
+    },
+    // The station's part in a server-checked PIN. Not signed: whoever asks
+    // has no keys yet. Body: `blinded` (the hidden PIN), `tag` (from the
+    // passkey), and either `codename` (signing in, opening a message, changing
+    // PIN) or `invite` with the `epoch` of the keys being made (setting up an
+    // account that does not exist yet).
+    // Answers always look the same: a stranger learns neither whether a
+    // username exists nor whether an invitation is good.
+    async "/pin/eval"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw badPin();
+      const { blinded, tag } = pinRequest(body);
+      if (body.invite !== void 0) {
+        const { invite, epoch } = body;
+        if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw badPin();
+        if (typeof epoch !== "string" || !EPOCH_RE.test(epoch)) throw badPin();
+        const inviteIx = vault.index("invite", invite);
+        let ref = `no-account
+${inviteIx}`;
+        if (founder && sameSecret(invite, founder)) {
+          if ((await backend.operativesByIds([founderId])).length === 0) ref = founderId;
+        } else {
+          const row = await backend.inviteByIndex(inviteIx);
+          let live = false;
+          try {
+            live = Boolean(row) && Date.parse(inviteOf(row).expires_at) > now();
+          } catch {
+          }
+          if (live) ref = accountIdFor(inviteIx);
+        }
+        return json(200, { evaluated: pinAnswer(ref, tag, epoch, blinded) });
+      }
+      const codename = String(body.codename ?? "");
+      if (!CODENAME_RE.test(codename)) throw badPin();
+      const found = await operativeByCodename(codename);
+      return pinTry(found && found.role !== "retired" ? found : null, codename, tag, blinded);
+    },
+    // The same, asked by someone who is signed in: for the keys an account is
+    // about to change to, with the `epoch` the device has just picked for
+    // them. No keys are made from such an answer until a key change puts that
+    // epoch on file, so there is nothing to guess and nothing to count; and
+    // because the request is signed, strangers cannot stand in its way.
+    // (Asked with the passkey and epoch already on file, it is a try at the
+    // PIN in force like any other.)
+    async "/pin/eval-own"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { blinded, tag } = pinRequest(body);
+      const { epoch } = body;
+      if (typeof epoch !== "string" || !EPOCH_RE.test(epoch)) throw badPin();
+      const mine = pinOnFile(me);
+      if (mine && sameSecret(`${mine.tag}${mine.epoch}`, `${tag.slice(0, PIN_TAG_KEPT)}${epoch}`)) return pinTry(me, me.codename, tag, blinded);
+      return json(200, { evaluated: pinAnswer(me.id, tag, epoch, blinded) });
     },
     async "/whoami"(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText);
@@ -3894,6 +4668,7 @@ function createHandler({
       const { enc_pub, sig_pub, proof } = body;
       const ts = String(body.ts ?? "");
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, "bad_request", "Malformed public keys.");
+      const pin = pinMark(body);
       if (enc_pub === me.enc_pub || sig_pub === me.sig_pub) throw new HttpError(400, "bad_request", "The new keys must differ from the current ones.");
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
@@ -3904,8 +4679,10 @@ function createHandler({
       const [row] = await backend.operativesByIds([me.id]);
       const current = openOperative(row);
       if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
-      const { id, ...record } = current;
-      if (!await backend.updateOperative(id, vault.seal("operative", id, { ...record, enc_pub, sig_pub }), row.sealed)) throw busy;
+      if (pin !== void 0 && current.pin === pin) throw new HttpError(400, "bad_request", "New keys need a new epoch.");
+      if (current.role === "retired") throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
+      const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
+      if (!await backend.updateOperative(id, vault.seal("operative", id, { ...record, enc_pub, sig_pub, pin }), row.sealed)) throw busy;
       let destroyed = 0;
       try {
         const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];

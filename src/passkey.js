@@ -14,6 +14,12 @@ export const UNLOCK = /iPhone|iPad|iPod/.test(navigator.userAgent) ? 'Face ID' :
 
 const dec = new TextDecoder('utf-8', { fatal: true });
 const PRF = { prf: { eval: { first: PASSKEY_PRF_INPUT } } };
+const TAIL = 16; // random bytes in a passkey's account id
+// Last byte of the account id of every passkey made since the server started
+// checking PINs. The device hands the account id back at each sign-in, so the
+// app knows, without taking the server's word for it, that this passkey's keys
+// are only ever made with the server's part.
+const CHECKED_MARK = 2;
 
 /** iPhone browsers other than Safari handle passkeys their own way; the app is only proven in Safari there. */
 export const OTHER_IOS_BROWSER = /iPhone|iPad|iPod/.test(navigator.userAgent) && /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo|GSA\//.test(navigator.userAgent);
@@ -39,7 +45,9 @@ function secretOf(credential) {
 /**
  * Ask a passkey for its D3Dr0p secret. With no credential id the device
  * offers whichever D3Dr0p passkeys it holds and the codename comes back with
- * the answer. Resolves to { codename, credentialId, secret }.
+ * the answer. Resolves to { codename, credentialId, secret, checked };
+ * `checked` is true for a passkey made since the server started checking
+ * PINs (the passkey itself says so, not the server).
  */
 export async function usePasskey({ credentialId } = {}) {
   let credential;
@@ -57,22 +65,24 @@ export async function usePasskey({ credentialId } = {}) {
   const secret = secretOf(credential);
   if (!secret) throw unsupported();
   let codename = null;
+  let checked = false;
   try {
-    // account id = codename, a zero byte, random bytes (see createPasskey)
+    // account id = codename, a zero byte, random bytes, a mark (see createPasskey)
     const handle = new Uint8Array(credential.response.userHandle ?? []);
     const end = handle.indexOf(0);
     if (handle.length) codename = dec.decode(end < 0 ? handle : handle.subarray(0, end));
+    checked = end >= 0 && handle.length - end - 1 === TAIL + 1 && handle[handle.length - 1] === CHECKED_MARK;
   } catch { /* not one of ours */ }
-  return { codename, credentialId: new Uint8Array(credential.rawId), secret };
+  return { codename, credentialId: new Uint8Array(credential.rawId), secret, checked };
 }
 
 /**
- * Create the passkey for a codename. Resolves to { credentialId, secret };
+ * Create the passkey for a codename. Resolves to { credentialId, secret, checked: true };
  * `secret` is null when the device only releases it on a later usePasskey()
  * (the caller then asks for one more glance).
  */
 export async function createPasskey(codename) {
-  const tail = randomBytes(16);
+  const tail = randomBytes(TAIL);
   const tag = [...tail.subarray(0, 2)].map((b) => b.toString(16).padStart(2, '0')).join('');
   let credential;
   try {
@@ -85,7 +95,7 @@ export async function createPasskey(codename) {
         // account id, and a retried or mistaken enlistment must never be able
         // to replace (and so destroy) the passkey of a working identity.
         // The label carries a short tag too, so a stray from a failed attempt can be told from the real one.
-        user: { id: concat(utf8(codename), new Uint8Array(1), tail), name: `${codename} · ${tag}`, displayName: `${codename} · ${tag}` },
+        user: { id: concat(utf8(codename), new Uint8Array(1), tail, Uint8Array.of(CHECKED_MARK)), name: `${codename} · ${tag}`, displayName: `${codename} · ${tag}` },
         challenge: randomBytes(32),
         pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
         // 'platform': the passkey lives in this device (and its own keychain sync), not on a plugged-in or nearby key
@@ -97,7 +107,7 @@ export async function createPasskey(codename) {
   } catch (e) { throw problem(e); }
   const prf = credential.getClientExtensionResults?.().prf;
   if (!prf || prf.enabled === false) throw unsupported();
-  return { credentialId: new Uint8Array(credential.rawId), secret: secretOf(credential) };
+  return { credentialId: new Uint8Array(credential.rawId), secret: secretOf(credential), checked: true };
 }
 
 /** Tell the device a passkey turned out to be useless (enlistment failed), where the browser supports that. */

@@ -1,6 +1,6 @@
 // D3Dr0p cryptographic core. Runs unchanged in the browser, in Node (agent SDK)
 // and on the server (signature checks only). No state, no I/O.
-import { ed25519, x25519 } from '@noble/curves/ed25519.js';
+import { ed25519, x25519, ristretto255_oprf } from '@noble/curves/ed25519.js';
 import { scryptAsync } from '@noble/hashes/scrypt.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
@@ -119,16 +119,22 @@ export function normalizePin(raw) {
   return String(raw ?? '').replace(/\s+/g, '');
 }
 
-/** Human-readable problem with a PIN, or null if it is acceptable. */
+/**
+ * Human-readable problem with a PIN, or null if it is acceptable. A PIN is
+ * letters and digits (capitals count as different letters), nothing else.
+ */
 export function pinProblem(raw) {
   const pin = normalizePin(raw);
-  if (!/^\d*$/.test(pin)) return 'A PIN is digits only.';
-  if (pin.length < MIN_PIN) return `A PIN must be at least ${MIN_PIN} digits.`;
-  if (pin.length > MAX_PIN) return `A PIN must be at most ${MAX_PIN} digits.`;
+  if (!/^[A-Za-z0-9]*$/.test(pin)) return 'A PIN is letters and digits only.';
+  if (pin.length < MIN_PIN) return `A PIN must be at least ${MIN_PIN} characters.`;
+  if (pin.length > MAX_PIN) return `A PIN must be at most ${MAX_PIN} characters.`;
+  const digits = /^\d+$/.test(pin);
   const steps = new Set();
-  for (let i = 1; i < pin.length; i++) steps.add((Number(pin[i]) - Number(pin[i - 1]) + 10) % 10);
-  // one repeated digit, or a straight run up or down (123456, 987654, 890123)
-  if (steps.size === 1 && [0, 1, 9].includes([...steps][0])) return 'That PIN is too easy to guess.';
+  for (let i = 1; i < pin.length; i++) {
+    steps.add(digits ? (Number(pin[i]) - Number(pin[i - 1]) + 10) % 10 : pin.charCodeAt(i) - pin.charCodeAt(i - 1));
+  }
+  // one repeated character, or a straight run up or down (123456, 987654, 890123, abcdef)
+  if (steps.size === 1 && (digits ? [0, 1, 9] : [0, 1, -1]).includes([...steps][0])) return 'That PIN is too easy to guess.';
   const half = pin.length / 2;
   if (new Set(pin).size <= 2 || (Number.isInteger(half) && pin.slice(0, half) === pin.slice(half))) {
     return 'That PIN is too easy to guess.';
@@ -148,6 +154,89 @@ export async function deriveIdentityFromPasskey(codenameRaw, passkeySecret, pinR
   const problem = pinProblem(pinRaw);
   if (problem) throw new Error(problem);
   const salt = concat(utf8(`${PROTOCOL}/identity-passkey/${codename}\n`), passkeySecret);
+  const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
+  salt.fill(0);
+  const encPriv = seed.slice(0, 32);
+  const sigPriv = seed.slice(32, 64);
+  seed.fill(0);
+  return {
+    codename,
+    encPriv,
+    sigPriv,
+    encPub: x25519.getPublicKey(encPriv),
+    sigPub: ed25519.getPublicKey(sigPriv),
+  };
+}
+
+// ---- server-checked PIN ----------------------------------------------------
+//
+// The identity above can be attacked by someone who holds the passkey secret
+// (the unlocked phone) and anything to check a guess against (a public key, a
+// security code): they try PINs on their own machine until one fits. To close
+// that, the station takes a blind part in turning the PIN into keys (an
+// oblivious pseudorandom function, RFC 9497 over ristretto255): the device
+// sends the PIN hidden under a random blind, the station applies a secret of
+// its own without learning the PIN or the result, and the result goes into
+// the key derivation. Every guess now needs the station, and the station
+// counts them.
+
+const oprf = ristretto255_oprf.oprf;
+const pinInput = (pinRaw) => utf8(`${PROTOCOL}/pin\n${normalizePin(pinRaw)}`);
+
+/**
+ * What a device tells the station about its passkey: a value only a holder
+ * of the passkey secret can produce, and which says nothing about the secret.
+ * The station folds it into its own secret, so its answers are useless to
+ * anyone else and cannot be collected in advance.
+ */
+export function pinTag(passkeySecret) {
+  if (!(passkeySecret instanceof Uint8Array) || passkeySecret.length !== 32) throw new Error('The passkey did not release a usable secret.');
+  return b64u(hkdf(sha256, passkeySecret, utf8(`${PROTOCOL}/pin-tag`), utf8('tag'), 32));
+}
+
+/** Device, step 1: hide the PIN. Send `blinded` to the station; keep the rest. */
+export function pinBlind(pinRaw) {
+  const problem = pinProblem(pinRaw);
+  if (problem) throw new Error(problem);
+  const input = pinInput(pinRaw);
+  const { blind, blinded } = oprf.blind(input);
+  return { input, blind, blinded: b64u(blinded) };
+}
+
+/** Station: apply the station's secret for this account (`seed`, 32 bytes) to a hidden PIN. */
+export function pinEvaluate(seed, blindedB64) {
+  if (typeof blindedB64 !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(blindedB64)) throw new Error('malformed');
+  const { secretKey } = oprf.deriveKeyPair(seed, utf8(`${PROTOCOL}/pin-key`));
+  try {
+    return b64u(oprf.blindEvaluate(secretKey, unb64u(blindedB64))); // throws on anything that is not a proper group element
+  } finally { secretKey.fill(0); }
+}
+
+/** Device, step 2: remove the blind. 64 bytes that depend on the PIN and on the station's secret. */
+export function pinFinalize(state, evaluatedB64) {
+  try {
+    if (typeof evaluatedB64 !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(evaluatedB64)) throw new Error('The server sent an unusable answer.');
+    return oprf.finalize(state.input, state.blind, unb64u(evaluatedB64));
+  } finally {
+    state.input.fill(0);
+    state.blind.fill(0);
+  }
+}
+
+/**
+ * Derive an identity from a passkey secret, a PIN and the station's answer
+ * for that PIN (`hardened`, from pinFinalize). Deterministic like the others.
+ * The slow hash stays, so that even someone holding the station's secret and
+ * the passkey secret pays for every guess.
+ */
+export async function deriveIdentityFromPasskeyAndStation(codenameRaw, passkeySecret, pinRaw, hardened) {
+  const codename = normalizeCodename(codenameRaw);
+  if (!CODENAME_RE.test(codename)) throw new Error('A username is 3 to 24 characters: letters, digits, - or _.');
+  if (!(passkeySecret instanceof Uint8Array) || passkeySecret.length !== 32) throw new Error('The passkey did not release a usable secret.');
+  if (!(hardened instanceof Uint8Array) || hardened.length !== 64) throw new Error('The server sent an unusable answer.');
+  const problem = pinProblem(pinRaw);
+  if (problem) throw new Error(problem);
+  const salt = concat(utf8(`${PROTOCOL}/identity-passkey-2/${codename}\n`), passkeySecret, hardened);
   const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
   salt.fill(0);
   const encPriv = seed.slice(0, 32);

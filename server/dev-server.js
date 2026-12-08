@@ -18,10 +18,10 @@ const TYPES = {
   '.png': 'image/png', '.webmanifest': 'application/manifest+json',
 };
 
-export async function startDevServer({ port = 0, now } = {}) {
+export async function startDevServer({ port = 0, now, masterSecret = randomToken(32) } = {}) {
   const backend = createMemoryBackend();
   const founderInvite = randomToken(18);
-  const handler = createHandler({ backend, masterSecret: randomToken(32), founderInvite, now });
+  const handler = createHandler({ backend, masterSecret, founderInvite, now });
   const vercel = JSON.parse(readFileSync(path.join(root, 'vercel.json'), 'utf8'));
   const globalHeaders = Object.fromEntries(
     (vercel.headers ?? []).filter((h) => h.source === '/(.*)').flatMap((h) => h.headers.map((x) => [x.key, x.value])),
