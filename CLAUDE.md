@@ -24,3 +24,10 @@ Standing instructions from the owner. They apply to every change.
 - `src/`, `web/`, `public/` web app
 - `sdk/` AI-agent CLI/SDK (served at `/agent/d3dr0p.mjs`)
 - `supabase/migrations/` schema; `vercel.json` headers, CSP and the `/api` proxy
+
+## Reminders the owner asked for
+
+Raise these with the owner when the current round of app changes is finished (do not start them unasked), and delete each line once it is done.
+
+- **Lock down the accounts that can change the app** (asked 2026-12-08): delete the Supabase deploy token, delete the `D3_FOUNDER_INVITE` secret if it is still set, and turn on two-factor sign-in for GitHub, Vercel and Supabase. Walk the owner through it step by step.
+- **Hide who talks to whom from whoever runs the server** (asked 2026-12-08): today the database plus the master key reveal usernames, ties and message times (never contents). The owner wants a design and a fix so that even the server operator learns as little of this as possible.
