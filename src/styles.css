@@ -159,10 +159,17 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 .contact-none { padding: 0.9rem 0; }
 /* messages waiting to be read, under the name of whoever sent them: each row is one button */
 .inbox { display: flex; flex-direction: column; gap: 0.5rem; }
-.waiting { display: flex; align-items: center; gap: 0.75rem; width: 100%; min-height: 3.5rem; padding: 0.6rem 0.8rem; background: var(--surface); color: var(--text); border: 1px solid var(--edge); border-radius: 14px; text-align: left; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.waiting { display: flex; flex-direction: column; background: var(--surface); border: 1px solid var(--edge); border-radius: 14px; overflow: hidden; }
+.waiting-open { display: flex; align-items: center; gap: 0.75rem; width: 100%; min-height: 3.5rem; padding: 0.6rem 0.8rem 0.3rem; background: none; border: 0; color: var(--text); text-align: left; font: inherit; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .waiting-when { font-size: 0.9375rem; font-weight: 600; }
-.waiting:disabled { cursor: default; }
-.waiting:disabled .waiting-go { opacity: 0.55; }
+.waiting-open:disabled { cursor: default; }
+.waiting-open:disabled .waiting-go { opacity: 0.55; }
+/* deleting unread is deliberately quiet: small, grey, bottom left, far from "Read" */
+.waiting-delete { align-self: flex-start; min-height: 2.25rem; padding: 0.1rem 0.8rem 0.45rem; font-size: 0.8125rem; font-weight: 400; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: 0.2em; }
+.waiting-ask { display: flex; flex-direction: column; padding: 0.55rem 0.8rem 0.15rem; border-top: 1px solid var(--line); font-size: 0.875rem; }
+.waiting-ask-row { display: flex; justify-content: space-between; }
+.waiting-ask-row .link { min-height: 2.5rem; }
+.link:disabled { opacity: 0.55; cursor: default; }
 .waiting-go { flex: none; padding: 0.4rem 0.85rem; border-radius: 9px; background: var(--ink); color: var(--on-ink); font-size: 0.875rem; font-weight: 600; }
 .info strong { font-weight: 700; overflow-wrap: anywhere; }
 p.from { font-size: 1rem; }

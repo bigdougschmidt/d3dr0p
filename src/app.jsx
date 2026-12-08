@@ -654,13 +654,15 @@ function sentNote(d) {
   if (d.opened_at) return `Your last message: read ${when(d.opened_at)}`;
   if (d.burn_method === 'keys_changed') return 'Your last message was deleted unread, because one of you changed PIN or phone. Send it again if it mattered.';
   if (d.burn_method === 'expired_unread') return 'Your last message was not read in time and deleted itself.';
+  if (d.burn_method === 'burned_by_recipient') return 'Your last message was deleted without being read.';
   return null;
 }
 
 function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
   const { me } = session;
   const { error, run } = useAction();
-  const [opening, setOpening] = useState(''); // id of the message being opened
+  const [opening, setOpening] = useState(''); // id of the message being opened or deleted
+  const [asking, setAsking] = useState(''); // id of the message whose "Delete" was tapped: it asks once more
   const [sent, setSent] = useState(null); // messages this account sent, newest first
   const [find, setFind] = useState('');
   useEffect(() => {
@@ -759,6 +761,27 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
       } finally { wipeIdentity(proof); }
     }).finally(() => { starting.current = false; if (here.current) setOpening(''); });
   };
+  /**
+   * Delete one waiting message without reading it (asked for twice: the quiet
+   * "Delete" link, then "Yes, delete"). It is destroyed on the server like a
+   * message that was read; whoever sent it sees that it went unread.
+   */
+  const remove = (w) => {
+    if (starting.current) return;
+    starting.current = true;
+    setOpening(w.drop_id);
+    run(async () => {
+      const identity = session.identity;
+      try {
+        await api.burnDrop(identity, w.drop_id);
+      } catch (e) {
+        if (!(e instanceof ApiError && e.code === 'not_found')) throw e; // already gone is as good as deleted
+      }
+      if (!alive(identity)) return;
+      markRead(w.drop_id); // off the list at once
+      await refreshMe().catch(() => {});
+    }).finally(() => { starting.current = false; if (here.current) { setOpening(''); setAsking(''); } });
+  };
   const lastSent = (name) => (sent ?? []).find((d) => d.to === name);
   const wanted = find.trim().toLowerCase();
   const shown = me.contacts
@@ -767,28 +790,54 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
     .sort((a, b) => lastFrom(b.codename) - lastFrom(a.codename)); // whoever wrote to you last comes first
   const onlyNew = only ? waitingFrom(only.codename) : [];
   const counted = (n) => (n === 1 ? '1 new message for you' : `${n} new messages for you`);
-  /** The messages one contact sent, each a button that opens that message. */
+  /**
+   * The messages one contact sent. Most of each row is one button that opens
+   * the message. Deleting it unread is a quiet link below, well away from
+   * "Read", and asks once more before anything is deleted.
+   */
   const letters = (name, list) => list.length > 0 && (
     <div class="inbox">
       {list.map((w) => (
-        <button
-          type="button"
-          class="waiting"
-          key={w.drop_id}
-          aria-label={`Read the message from ${name}, sent ${when(w.sent_at)}`}
-          disabled={Boolean(opening)}
-          onClick={() => read(w)}
-        >
-          <span class="contact-who">
-            <span class="waiting-when">Sent {when(w.sent_at)}</span>
-            <small>
-              {w.opened
-                ? `Opened. Deletes itself in ${until(w.burn_deadline)}`
-                : `Deletes itself if unread in ${until(w.expires_at)}`}
-            </small>
-          </span>
-          <span class="waiting-go">{opening === w.drop_id ? 'Opening…' : 'Read'}</span>
-        </button>
+        <div class="waiting" key={w.drop_id}>
+          <button
+            type="button"
+            class="waiting-open"
+            aria-label={`Read the message from ${name}, sent ${when(w.sent_at)}`}
+            disabled={Boolean(opening)}
+            onClick={() => read(w)}
+          >
+            <span class="contact-who">
+              <span class="waiting-when">Sent {when(w.sent_at)}</span>
+              <small>
+                {w.opened
+                  ? `Opened. Deletes itself in ${until(w.burn_deadline)}`
+                  : `Deletes itself if unread in ${until(w.expires_at)}`}
+              </small>
+            </span>
+            <span class="waiting-go">{opening === w.drop_id && asking !== w.drop_id ? 'Opening…' : 'Read'}</span>
+          </button>
+          {asking === w.drop_id ? (
+            <div class="waiting-ask">
+              <span>{`Delete this message${w.opened ? '' : ' without reading it'}? It cannot be brought back.`}</span>
+              <span class="waiting-ask-row">
+                <button type="button" class="link" disabled={Boolean(opening)} onClick={() => setAsking('')}>Keep it</button>
+                <button type="button" class="link link-danger" disabled={Boolean(opening)} onClick={() => remove(w)}>
+                  {opening === w.drop_id ? 'Deleting…' : 'Yes, delete'}
+                </button>
+              </span>
+            </div>
+          ) : (
+            <button
+              type="button"
+              class="link waiting-delete"
+              aria-label={`Delete the message from ${name}, sent ${when(w.sent_at)}`}
+              disabled={Boolean(opening)}
+              onClick={() => setAsking(w.drop_id)}
+            >
+              Delete
+            </button>
+          )}
+        </div>
       ))}
     </div>
   );

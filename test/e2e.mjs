@@ -457,6 +457,7 @@ try {
   await send(chief.page, 'velvet-otter', 'And one from the heron.');
   await send(chief.page, 'velvet-otter', 'Never mind this one.');
   await send(chief.page, 'velvet-otter', 'Garbled on the way.');
+  await send(chief.page, 'velvet-otter', 'Not wanted.');
   assert.equal(await chief.page.getByRole('button', { name: /amber-finch/ }).count(), 0, 'a contact of your contact is not your contact');
 
   // the home screen is one list: each contact, whoever wrote last first, and under
@@ -465,16 +466,16 @@ try {
   await asset.page.locator('.contact-new').first().waitFor();
   const heronCard = asset.page.locator('.contact', { hasText: 'night-heron' });
   const finchCard = asset.page.locator('.contact', { hasText: 'amber-finch' });
-  const sentTimes = async (card) => Promise.all((await card.locator('.waiting').all()).map((b) => b.getAttribute('aria-label')));
+  const sentTimes = async (card) => Promise.all((await card.locator('.waiting-open').all()).map((b) => b.getAttribute('aria-label')));
   assert.equal(await asset.page.getByRole('heading', { name: /Waiting for you|Your contacts/ }).count(), 0);
   assert.deepEqual(await asset.page.locator('.contact .contact-name').allInnerTexts(), ['night-heron', 'amber-finch']);
-  assert.equal(await heronCard.locator('.waiting').count(), 3);
+  assert.equal(await heronCard.locator('.waiting').count(), 4);
   assert.equal(await finchCard.locator('.waiting').count(), 1);
   for (const label of [...await sentTimes(heronCard), ...await sentTimes(finchCard)]) assert.match(label, /^Read the message from (night-heron|amber-finch), sent today, \d/);
   assert.equal(await asset.page.locator('.contact').count(), 2);
   assert.equal(await asset.page.locator('.contact-new').count(), 2);
   await finchCard.getByText('1 new message for you').waitFor();
-  await heronCard.getByText('3 new messages for you').waitFor();
+  await heronCard.getByText('4 new messages for you').waitFor();
   await heronCard.getByText(/^Your last message: read today, \d/).waitFor();
   await snap(asset.page, '15h-home-waiting-list');
   // a message that went away after the list was drawn (here: deleted behind the
@@ -488,20 +489,44 @@ try {
   const [, , neverMind, garbled] = waitingRows();
   assert.ok(neverMind.row.sealed.length > 5000, 'the encrypted message is stored, sealed, in a row of fixed size');
   rewrite(neverMind, { ...neverMind.drop, fragment: null, body: null, burned_at: new Date().toISOString(), burn_method: 'recalled_by_sender' });
-  await heronCard.locator('.waiting').nth(1).click();
+  await heronCard.locator('.waiting-open').nth(1).click();
   await asset.page.locator('.notice', { hasText: 'can no longer be opened' }).waitFor();
-  await heronCard.locator('.waiting').nth(2).waitFor({ state: 'detached' });
-  await heronCard.getByText('2 new messages for you').waitFor();
+  await heronCard.locator('.waiting').nth(3).waitFor({ state: 'detached' });
+  await heronCard.getByText('3 new messages for you').waitFor();
   await snap(asset.page, '15i-gone');
   // a message that reaches the phone damaged (here: changed where it is stored) will never open:
   // the app says so in plain words, deletes it, and does not leave it on the list to fail again
   rewrite(garbled, { ...garbled.drop, body: `${garbled.drop.body.slice(0, -4)}${garbled.drop.body.endsWith('AAAA') ? 'BBBB' : 'AAAA'}` });
-  await heronCard.locator('.waiting').nth(1).click();
+  await heronCard.locator('.waiting-open').nth(1).click();
   await asset.page.locator('.notice', { hasText: 'The message would not open. It was damaged on the way, or it was not sent to this account. It has been deleted: ask night-heron to send it again.' }).waitFor();
-  await heronCard.locator('.waiting').nth(1).waitFor({ state: 'detached' });
-  assert.equal(waitingRows().length, 2);
-  assert.equal(await heronCard.locator('.waiting').count(), 1);
+  await heronCard.locator('.waiting').nth(2).waitFor({ state: 'detached' });
+  assert.equal(waitingRows().length, 3);
+  assert.equal(await heronCard.locator('.waiting').count(), 2);
   assert.equal(await finchCard.locator('.waiting').count(), 1);
+  // a message can be deleted without reading it: a quiet link on its row, which asks once more first
+  const unwanted = heronCard.locator('.waiting').nth(1);
+  const deleteLink = (row) => row.getByRole('button', { name: /^Delete the message from night-heron, sent today, \d/ });
+  assert.equal(await asset.page.getByRole('button', { name: /^Delete the message from/ }).count(), 3, 'every waiting message has its own');
+  await deleteLink(unwanted).click();
+  await unwanted.getByText('Delete this message without reading it? It cannot be brought back.').waitFor();
+  assert.equal(waitingRows().length, 3, 'nothing is deleted by the first tap');
+  await snap(asset.page, '15i2-delete-ask');
+  await unwanted.getByRole('button', { name: 'Keep it' }).click();
+  await deleteLink(unwanted).click();
+  await unwanted.getByRole('button', { name: 'Yes, delete' }).click();
+  await heronCard.locator('.waiting').nth(1).waitFor({ state: 'detached' });
+  await heronCard.getByText('1 new message for you').waitFor();
+  assert.equal(waitingRows().length, 2);
+  const notWanted = [...backend._tables.drops.values()]
+    .map((row) => vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`))
+    .filter((d) => d.burn_method === 'burned_by_recipient' && !d.opened_at);
+  assert.equal(notWanted.length, 1, 'destroyed on the server, unopened');
+  assert.equal(notWanted[0].body, null);
+  assert.equal(notWanted[0].fragment, null);
+  assert.equal(await asset.page.getByText('Not wanted.').count(), 0, 'and never shown');
+  // whoever sent it is told that it went unread
+  await putAway(chief.page);
+  await chief.page.getByText('Your last message was deleted without being read.').waitFor();
   // tapping a message opens that one, and says who it is from
   await waitingFrom(asset.page, 'amber-finch').click();
   await asset.page.getByText('Hello from the finch.').waitFor();
@@ -654,7 +679,7 @@ try {
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
 
   // --- only ash-free, encrypted rows are left on the server
-  assert.equal(backend._tables.drops.size, 8, 'one message still waiting (the wrong face did not open it), and receipts (they go a day after deletion): the first message, the reply, the one destroyed by a key change, two messages read and deleted, the one that was taken back and the one that would not open; the removed contact took theirs along');
+  assert.equal(backend._tables.drops.size, 9, 'one message still waiting (the wrong face did not open it), and receipts (they go a day after deletion): the first message, the reply, the one destroyed by a key change, two messages read and deleted, the one that was taken back, the one that would not open and the one deleted unread; the removed contact took theirs along');
   for (const row of backend._tables.drops.values()) {
     const left = vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`);
     if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');
