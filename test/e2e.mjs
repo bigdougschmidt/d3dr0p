@@ -211,9 +211,11 @@ try {
   await snap(asset.page, '09-gate-wrong-pin');
   await field(asset.page, 'PIN').fill(PIN.asset);
   await click(asset.page, 'Sign in with Face ID');
-  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
+  // the message is listed under the name of whoever sent it, with a red dot by that name
+  await asset.page.locator('.solo.contact-new', { hasText: 'night-heron' }).getByText('1 new message for you').waitFor();
   assert.equal(await asset.page.locator('.waiting').count(), 1);
-  await asset.page.locator('.waiting', { hasText: 'night-heron' }).getByText('Deletes itself if unread in 24 hours').waitFor();
+  await waitingFrom(asset.page, 'night-heron').getByText('Deletes itself if unread in 24 hours').waitFor();
+  assert.equal(await asset.page.getByRole('heading', { name: 'Waiting for you' }).count(), 0, 'one list, not two');
   assert.equal(await asset.page.getByText('boathouse').count(), 0, 'the list says who and when, never what');
   await snap(asset.page, '09b-home-waiting');
   // being signed in is not enough to read: each message asks for Face ID first (the emulated face is the right one here)
@@ -457,16 +459,23 @@ try {
   await send(chief.page, 'velvet-otter', 'Garbled on the way.');
   assert.equal(await chief.page.getByRole('button', { name: /amber-finch/ }).count(), 0, 'a contact of your contact is not your contact');
 
-  // the home screen lists what is waiting, oldest first, and both contacts
+  // the home screen is one list: each contact, whoever wrote last first, and under
+  // each name the messages from them that wait to be read, in the order they were sent
   await click(asset.page, 'Back');
-  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
-  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
-  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['amber-finch', 'night-heron', 'night-heron', 'night-heron']);
+  await asset.page.locator('.contact-new').first().waitFor();
+  const heronCard = asset.page.locator('.contact', { hasText: 'night-heron' });
+  const finchCard = asset.page.locator('.contact', { hasText: 'amber-finch' });
+  const sentTimes = async (card) => Promise.all((await card.locator('.waiting').all()).map((b) => b.getAttribute('aria-label')));
+  assert.equal(await asset.page.getByRole('heading', { name: /Waiting for you|Your contacts/ }).count(), 0);
+  assert.deepEqual(await asset.page.locator('.contact .contact-name').allInnerTexts(), ['night-heron', 'amber-finch']);
+  assert.equal(await heronCard.locator('.waiting').count(), 3);
+  assert.equal(await finchCard.locator('.waiting').count(), 1);
+  for (const label of [...await sentTimes(heronCard), ...await sentTimes(finchCard)]) assert.match(label, /^Read the message from (night-heron|amber-finch), sent today, \d/);
   assert.equal(await asset.page.locator('.contact').count(), 2);
   assert.equal(await asset.page.locator('.contact-new').count(), 2);
-  await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText('1 new message for you').waitFor();
-  await asset.page.locator('.contact', { hasText: 'night-heron' }).getByText('3 new messages for you').waitFor();
-  await asset.page.locator('.contact', { hasText: 'night-heron' }).getByText(/^Your last message: read today, \d/).waitFor();
+  await finchCard.getByText('1 new message for you').waitFor();
+  await heronCard.getByText('3 new messages for you').waitFor();
+  await heronCard.getByText(/^Your last message: read today, \d/).waitFor();
   await snap(asset.page, '15h-home-waiting-list');
   // a message that went away after the list was drawn (here: deleted behind the
   // app's back, as when its sender takes it back): tapping it says so, and the list catches up
@@ -479,18 +488,20 @@ try {
   const [, , neverMind, garbled] = waitingRows();
   assert.ok(neverMind.row.sealed.length > 5000, 'the encrypted message is stored, sealed, in a row of fixed size');
   rewrite(neverMind, { ...neverMind.drop, fragment: null, body: null, burned_at: new Date().toISOString(), burn_method: 'recalled_by_sender' });
-  await asset.page.locator('.waiting').nth(2).click();
+  await heronCard.locator('.waiting').nth(1).click();
   await asset.page.locator('.notice', { hasText: 'can no longer be opened' }).waitFor();
-  await asset.page.locator('.waiting').nth(3).waitFor({ state: 'detached' });
+  await heronCard.locator('.waiting').nth(2).waitFor({ state: 'detached' });
+  await heronCard.getByText('2 new messages for you').waitFor();
   await snap(asset.page, '15i-gone');
   // a message that reaches the phone damaged (here: changed where it is stored) will never open:
   // the app says so in plain words, deletes it, and does not leave it on the list to fail again
   rewrite(garbled, { ...garbled.drop, body: `${garbled.drop.body.slice(0, -4)}${garbled.drop.body.endsWith('AAAA') ? 'BBBB' : 'AAAA'}` });
-  await asset.page.locator('.waiting').nth(2).click();
+  await heronCard.locator('.waiting').nth(1).click();
   await asset.page.locator('.notice', { hasText: 'The message would not open. It was damaged on the way, or it was not sent to this account. It has been deleted: ask night-heron to send it again.' }).waitFor();
-  await asset.page.locator('.waiting').nth(2).waitFor({ state: 'detached' });
+  await heronCard.locator('.waiting').nth(1).waitFor({ state: 'detached' });
   assert.equal(waitingRows().length, 2);
-  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['amber-finch', 'night-heron']);
+  assert.equal(await heronCard.locator('.waiting').count(), 1);
+  assert.equal(await finchCard.locator('.waiting').count(), 1);
   // tapping a message opens that one, and says who it is from
   await waitingFrom(asset.page, 'amber-finch').click();
   await asset.page.getByText('Hello from the finch.').waitFor();
@@ -503,8 +514,9 @@ try {
   await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
   // one message is still waiting, and the list says whose
-  await asset.page.getByRole('heading', { name: 'Waiting for you' }).waitFor();
-  assert.deepEqual(await asset.page.locator('.waiting .contact-name').allInnerTexts(), ['night-heron']);
+  await asset.page.locator('.contact-new').waitFor();
+  assert.equal(await heronCard.locator('.waiting').count(), 1);
+  assert.equal(await finchCard.locator('.waiting').count(), 0);
   assert.equal(await asset.page.locator('.contact-new').count(), 1);
   await asset.page.locator('.contact-new', { hasText: 'night-heron' }).waitFor();
   await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText('Your last message: not read yet').waitFor();
@@ -517,7 +529,7 @@ try {
   await click(asset.page, 'Delete');
   await asset.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
   await click(asset.page, 'Done');
-  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
+  await asset.page.locator('.contact').first().waitFor();
   assert.equal(await asset.page.locator('.contact-new').count(), 0);
   assert.equal(await asset.page.locator('.waiting').count(), 0);
   assert.equal(await asset.page.locator('.info').count(), 0);

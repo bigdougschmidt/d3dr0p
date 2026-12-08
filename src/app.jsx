@@ -700,10 +700,12 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
   const only = me.contacts.length === 1 ? me.contacts[0] : null;
 
   // Messages waiting to be read, oldest first: the server lists who each is
-  // from and when it was sent. Tapping one fetches it and opens it here.
+  // from and when it was sent. The screen is one list, like a messenger: each
+  // contact, and under their name the messages from them, in the order they
+  // were sent. Tapping one fetches it and opens it here.
   const waiting = me.waiting ?? [];
-  const newFrom = (name) => waiting.filter((w) => w.from === name && !w.opened);
-  const hintFor = (name) => me.contacts.find((c) => c.codename === name)?.hint;
+  const waitingFrom = (name) => waiting.filter((w) => w.from === name);
+  const lastFrom = (name) => waiting.map((w) => w.from).lastIndexOf(name); // -1: nothing from them
 
   /**
    * Open one waiting message. Being signed in is not enough to read one: each
@@ -761,8 +763,41 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
   const wanted = find.trim().toLowerCase();
   const shown = me.contacts
     .filter((c) => !wanted || c.codename.includes(wanted))
-    .map((c) => ({ ...c, fresh: newFrom(c.codename) }))
-    .sort((a, b) => (b.fresh.length > 0) - (a.fresh.length > 0)); // whoever has written to you comes first
+    .map((c) => ({ ...c, fresh: waitingFrom(c.codename) }))
+    .sort((a, b) => lastFrom(b.codename) - lastFrom(a.codename)); // whoever wrote to you last comes first
+  const onlyNew = only ? waitingFrom(only.codename) : [];
+  const counted = (n) => (n === 1 ? '1 new message for you' : `${n} new messages for you`);
+  /** The messages one contact sent, each a button that opens that message. */
+  const letters = (name, list) => list.length > 0 && (
+    <div class="inbox">
+      {list.map((w) => (
+        <button
+          type="button"
+          class="waiting"
+          key={w.drop_id}
+          aria-label={`Read the message from ${name}, sent ${when(w.sent_at)}`}
+          disabled={Boolean(opening)}
+          onClick={() => read(w)}
+        >
+          <span class="contact-who">
+            <span class="waiting-when">Sent {when(w.sent_at)}</span>
+            <small>
+              {w.opened
+                ? `Opened. Deletes itself in ${until(w.burn_deadline)}`
+                : `Deletes itself if unread in ${until(w.expires_at)}`}
+            </small>
+          </span>
+          <span class="waiting-go">{opening === w.drop_id ? 'Opening…' : 'Read'}</span>
+        </button>
+      ))}
+    </div>
+  );
+  const howToRead = waiting.length > 0 && (
+    <p class="hint">
+      {session.passkey ? `Each message asks for ${UNLOCK} before it opens. ` : ''}
+      Once you open a message you have 10 minutes to read it. Then it is deleted for good.
+    </p>
+  );
 
   return (
     <section class="screen">
@@ -784,51 +819,20 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
           <Btn kind="secondary" onClick={() => go('keys')}>Update PIN protection</Btn>
         </div>
       )}
-      {waiting.length > 0 && (
-        <div class="group">
-          <h2 class="section">Waiting for you</h2>
-          <div class="inbox">
-            {waiting.map((w) => (
-              <button
-                type="button"
-                class="waiting"
-                key={w.drop_id}
-                aria-label={`Read the message from ${w.from}, sent ${when(w.sent_at)}`}
-                disabled={Boolean(opening)}
-                onClick={() => read(w)}
-              >
-                <Avatar name={w.from} size={42} />
-                <span class="contact-who">
-                  <span class="contact-name">{w.from}</span>
-                  {hintFor(w.from) && <small>{hintFor(w.from)}</small>}
-                  <small>Sent {when(w.sent_at)}</small>
-                  <small>
-                    {w.opened
-                      ? `Opened. Deletes itself in ${until(w.burn_deadline)}`
-                      : `Deletes itself if unread in ${until(w.expires_at)}`}
-                  </small>
-                </span>
-                <span class="waiting-go">{opening === w.drop_id ? 'Opening…' : 'Read'}</span>
-              </button>
-            ))}
-          </div>
-          <p class="hint">
-            {session.passkey ? `Each message asks for ${UNLOCK} before it opens. ` : ''}
-            Once you open a message you have 10 minutes to read it. Then it is deleted for good.
-          </p>
-        </div>
-      )}
       {only && (
         <>
-          <div class="solo">
+          <div class={`solo ${onlyNew.length ? 'contact-new' : ''}`}>
             <Avatar name={only.codename} size={52} />
             <div class="contact-who">
               <span class="contact-name">{only.codename}</span>
               {only.hint && <small>{only.hint}</small>}
               {only.kind === 'agent' && <small>AI agent</small>}
+              {onlyNew.length > 0 && <small class="contact-fresh">{counted(onlyNew.length)}</small>}
             </div>
           </div>
-          <Btn kind={waiting.length > 0 ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
+          {letters(only.codename, onlyNew)}
+          {howToRead}
+          <Btn kind={onlyNew.length > 0 ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
             {`New message to ${only.codename}`}
           </Btn>
           {sentNote(lastSent(only.codename)) && <p class="hint">{sentNote(lastSent(only.codename))}</p>}
@@ -836,7 +840,6 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
       )}
       {me.contacts.length > 1 && (
         <div class="group">
-          <h2 class="section">Your contacts</h2>
           {me.contacts.length >= FIND_FROM && (
             <input
               class="input"
@@ -856,26 +859,26 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead }) {
               const note = sentNote(lastSent(c.codename));
               return (
                 <div class={`contact ${c.fresh.length ? 'contact-new' : ''}`} key={c.codename}>
-                  <Avatar name={c.codename} size={42} />
-                  <div class="contact-who">
-                    <span class="contact-name">{c.codename}</span>
-                    {c.hint && <small>{c.hint}</small>}
-                    {c.kind === 'agent' && <small>AI agent</small>}
-                    {c.fresh.length > 0 && (
-                      <small class="contact-fresh">
-                        {c.fresh.length === 1 ? '1 new message for you' : `${c.fresh.length} new messages for you`}
-                      </small>
-                    )}
-                    {note && <small>{note}</small>}
+                  <div class="contact-head">
+                    <Avatar name={c.codename} size={42} />
+                    <div class="contact-who">
+                      <span class="contact-name">{c.codename}</span>
+                      {c.hint && <small>{c.hint}</small>}
+                      {c.kind === 'agent' && <small>AI agent</small>}
+                      {c.fresh.length > 0 && <small class="contact-fresh">{counted(c.fresh.length)}</small>}
+                      {note && <small>{note}</small>}
+                    </div>
+                    <button type="button" class="btn btn-secondary btn-small" aria-label={`New message to ${c.codename}`} onClick={() => go('compose', { to: c.codename })}>
+                      New message
+                    </button>
                   </div>
-                  <button type="button" class="btn btn-secondary btn-small" aria-label={`New message to ${c.codename}`} onClick={() => go('compose', { to: c.codename })}>
-                    New message
-                  </button>
+                  {letters(c.codename, c.fresh)}
                 </div>
               );
             })}
             {shown.length === 0 && <p class="hint contact-none">No contact with that name.</p>}
           </div>
+          {howToRead}
         </div>
       )}
       {inviter && (has
