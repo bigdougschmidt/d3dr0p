@@ -17,7 +17,7 @@ Every username gets a small picture, drawn by the app from the username alone (`
 
 ## Who can invite whom
 
-Nobody signs up on their own; every member arrives through a one-time invitation link (valid seven days). An invitation that expires or is cancelled gives its place back. The inviter can add a hint about whom it is for (40 characters, no real names); it is stored encrypted like everything else, stays with the tie once the person joins, and is shown only to the inviter.
+Nobody signs up on their own; every member arrives through a one-time invitation link, valid for 24 hours. The sign-up screen asks the server whether the invitation in the link can still be used (`/invites/check`) before it shows a form, so a link the browser still remembers from long ago says so at once. The check is not signed or counted: anyone who has seen the link can ask whether it is still open, which tells them nothing they could not do by using it. An invitation that expires or is cancelled gives its place back. The inviter can add a hint about whom it is for (40 characters, no real names); it is stored encrypted like everything else, stays with the tie once the person joins, and is shown only to the inviter.
 
 | Role | How they get in | Can invite | Can exchange messages with |
 | --- | --- | --- | --- |

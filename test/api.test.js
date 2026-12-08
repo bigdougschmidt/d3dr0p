@@ -308,8 +308,10 @@ test('scheduled sweep destroys due fragments with nobody logged in', { skip: rem
   tick(24 * 3600e3 + 20e3);
   await handler(new Request('http://station.test/api/v1/sweep', { method: 'POST' }));
   assert.equal(storedDrop(d.dropId), null);
+  assert.equal(backend._tables.invites.size, 0, 'an invitation lasts a day: the ones made earlier went with this sweep');
+  await client.createInvite(chief);
   assert.equal(backend._tables.invites.size, 1);
-  tick(7 * 24 * 3600e3);
+  tick(24 * 3600e3 + 20e3);
   await handler(new Request('http://station.test/api/v1/sweep', { method: 'POST' }));
   assert.equal(backend._tables.invites.size, 0, 'expired invitations are purged');
 });
@@ -1204,8 +1206,31 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
   await client.createInvite(hana);
   await rejects(client.createInvite(hana), 429, 'circle_full');
   assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 3 });
-  // seven days on, the two unused invitations have expired: their places are free again and they are gone from the database
-  tick(7 * 24 * 3600e3 + 60e3);
+  // an invitation can be asked about by whoever holds its code, before they fill in anything
+  const openOne = (await client.listInvites(hana)).invites[0];
+  const never = await client.createInvite(chief);
+  const asked = await client.checkInvite(never.code);
+  assert.deepEqual(asked, { valid: true, expires_at: never.expires_at });
+  assert.equal(Date.parse(never.expires_at) - clock, 24 * 3600e3, 'an invitation lasts a day');
+  const rowsBefore = JSON.stringify(Object.values(backend._tables).map((t) => [...t.values()]));
+  await rejects(client.checkInvite(inv.code), 403, 'invalid_invite'); // used
+  await rejects(client.checkInvite(founderInvite), 403, 'invalid_invite'); // the station has its admin
+  await rejects(client.checkInvite(randomToken(18)), 403, 'invalid_invite'); // made up
+  await rejects(client.checkInvite('short'), 403, 'invalid_invite');
+  await rejects(client.checkInvite(openOne.id), 403, 'invalid_invite'); // an invitation's id is not its code
+  await client.checkInvite(never.code);
+  assert.equal(JSON.stringify(Object.values(backend._tables).map((t) => [...t.values()])), rowsBefore, 'asking counts nothing and changes nothing');
+  const plainPost = await handler(new Request('http://station.test/api/v1/invites/check', { method: 'POST', body: JSON.stringify({ invite: never.code }) }));
+  assert.equal(plainPost.status, 400, 'not from a page on another site');
+  await client.revokeInvite(chief, never.id);
+  await rejects(client.checkInvite(never.code), 403, 'invalid_invite'); // cancelled
+  // a day on, the two unused invitations have expired: their places are free again and they are gone from the database
+  const lastMinute = await client.createInvite(chief);
+  tick(24 * 3600e3 - 60e3);
+  assert.equal((await client.checkInvite(lastMinute.code)).valid, true);
+  tick(2 * 60e3);
+  await rejects(client.checkInvite(lastMinute.code), 403, 'invalid_invite'); // expired
+  await rejects(client.enroll(await deriveIdentity('late-zulu', phrase('late')), { invite: lastMinute.code }), 403, 'invalid_invite');
   assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 });
   assert.deepEqual((await client.listInvites(hana)).invites, []);
   assert.equal([...backend._tables.invites.values()].filter((row) => row.owner === [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === 'hana-zulu')).length, 0);

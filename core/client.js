@@ -88,6 +88,24 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
   }
 
   /**
+   * A request from someone with no keys (yet). Waits its turn like the signed
+   * ones, unless `queued` is false: a question that changes nothing and that
+   * nothing depends on must not hold up what the person does next.
+   */
+  function ask(route, payload, queued = true) {
+    const send = async () => parse(await doFetch(`${root}${route}`, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    }));
+    if (!queued) return send();
+    const result = queue.then(send);
+    queue = result.catch(() => {});
+    return result;
+  }
+
+  /**
    * Who am I and who are my contacts. The seals (fingerprints) are computed
    * here, from the very keys this client will encrypt to, never taken from
    * the station's word.
@@ -148,16 +166,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       if (as) {
         result = call(as, '/pin/eval-own', { tag, epoch, blinded: hidden.blinded }, { ticket });
       } else {
-        result = queue.then(async () => {
-          const res = await doFetch(`${root}/pin/eval`, {
-            method: 'POST',
-            cache: 'no-store',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ ...(invite ? { invite, epoch } : { codename: normalizeCodename(codename) }), tag, blinded: hidden.blinded }),
-          });
-          return parse(res);
-        });
-        queue = result.catch(() => {});
+        result = ask('/pin/eval', { ...(invite ? { invite, epoch } : { codename: normalizeCodename(codename) }), tag, blinded: hidden.blinded });
       }
       let answer;
       try { answer = await result; } catch (e) { hidden.input.fill(0); hidden.blind.fill(0); throw e; }
@@ -168,6 +177,8 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       } finally { hardened.fill(0); }
     },
 
+    /** Whether an invitation can still be used: resolves to { valid, expires_at }, or is refused with `invalid_invite`. */
+    checkInvite: (invite) => ask('/invites/check', { invite }, false),
     createInvite: (identity, opts = {}) => call(identity, '/invites/create', opts),
     listInvites: (identity) => call(identity, '/invites/list'),
     revokeInvite: (identity, id) => call(identity, '/invites/revoke', { id }),

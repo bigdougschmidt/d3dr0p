@@ -127,12 +127,27 @@ try {
   await field(chief.page, 'Who is this for? (optional)').fill('gym buddy');
   await click(chief.page, 'Create invitation');
   await chief.page.locator('.person', { hasText: 'Human contact: gym buddy' }).waitFor();
+  await chief.page.locator('.person', { hasText: 'expires in 24 hours' }).waitFor();
   const link = await linkShown(chief.page);
   assert.match(link, /#join=[A-Za-z0-9_-]{24}$/);
+  // one tap makes one invitation: the form steps aside while the link is on screen
+  assert.equal(await chief.page.getByRole('button', { name: 'Create invitation', exact: true }).count(), 0);
+  assert.equal(await chief.page.getByRole('radio').count(), 0);
+  assert.equal(await field(chief.page, 'Who is this for? (optional)').count(), 0);
+  await snap(chief.page, '05a-invitation-made');
+  // (a double tap: the second tap lands on the form that has just come back, and must do nothing)
+  await chief.page.getByRole('button', { name: 'Create another invitation' }).dblclick();
+  await chief.page.getByRole('button', { name: 'Create invitation', exact: true }).waitFor();
+  await chief.page.waitForTimeout(900);
+  assert.equal(await chief.page.locator('.linkbox').count(), 0, 'the link is shown only once');
+  assert.equal(await chief.page.locator('.person').count(), 1, 'asking for the form again makes nothing new');
+  assert.equal(await chief.page.getByRole('radio', { name: /^Human contact/ }).getAttribute('aria-checked'), 'true', 'and does not change who the invitation is for');
   await snap(chief.page, '05-recruit');
 
   // --- the recruit enlists with Face ID and a PIN: nothing long to remember
   await asset.page.goto(link);
+  await asset.page.getByText('Your invitation is ready (it expires in 24 hours). Choose a username.').waitFor();
+  assert.equal(new URL(asset.page.url()).hash, '');
   assert.match(await field(asset.page, 'Username').inputValue(), /^[a-z]+-[a-z]+-\d{4}$/, 'a username is suggested');
   await field(asset.page, 'Username').fill('velvet-otter');
   await field(asset.page, 'PIN').fill('123456');
@@ -436,7 +451,7 @@ try {
   await snap(asset.page, '15g-contact-invites');
   const fourth = await phone('finch');
   await fourth.page.goto(finchLink);
-  await fourth.page.getByText('Your invitation is ready.').waitFor();
+  await fourth.page.getByText('Your invitation is ready (it expires in 24 hours).').waitFor();
   await field(fourth.page, 'Username').fill('amber-finch');
   await field(fourth.page, 'PIN').fill('Finch-4815'); // letters are fine, other characters are not
   await field(fourth.page, 'Repeat PIN').fill('Finch-4815');
@@ -595,6 +610,15 @@ try {
   await asset.page.getByText('Signed out.').waitFor();
   assert.equal(await field(asset.page, 'PIN').inputValue(), '');
 
+  // --- an invitation link that was already used (say, one the browser remembered) says so at once
+  await asset.page.goto(link);
+  await asset.page.getByRole('heading', { name: 'This invitation can no longer be used' }).waitFor();
+  assert.equal(new URL(asset.page.url()).hash, '');
+  assert.equal(await asset.page.locator('input').count(), 0, 'no form to fill in for an invitation that is gone');
+  await snap(asset.page, '17-invitation-used');
+  await click(asset.page, 'Sign in');
+  await asset.page.getByRole('button', { name: 'Sign in with Face ID' }).waitFor();
+
   // --- agent docs page and SDK are served
   await asset.page.goto(`${url}/agents`);
   await asset.page.getByRole('heading', { name: 'D3Dr0p for AI agents' }).waitFor();
@@ -606,10 +630,10 @@ try {
   // the browser logs the refusals this test provokes on purpose: two wrong
   // logins on each of three phones, one burned package, one drop sealed for a
   // stale key, and three pasted links to messages that are already gone
-  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(04|09|10) /];
+  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(03|04|09|10) /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 11);
+  assert.equal(problems.length, 12);
   console.log('e2e: all checks passed');
 } finally {
   await browser.close();

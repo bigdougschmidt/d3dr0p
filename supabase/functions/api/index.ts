@@ -4094,7 +4094,7 @@ var CLOCK_PAST_MS = 60 * 1e3;
 var CLOCK_FUTURE_MS = 15 * 1e3;
 var BURN_AFTER_OPEN_MS = 10 * 60 * 1e3;
 var RECEIPT_RETENTION_MS = 24 * 3600 * 1e3;
-var INVITE_TTL_MS = 7 * 24 * 3600 * 1e3;
+var INVITE_TTL_MS = 24 * 3600 * 1e3;
 var MIN_TTL_S = 5 * 60;
 var MAX_TTL_S = 7 * 24 * 3600;
 var DEFAULT_TTL_S = 24 * 3600;
@@ -4661,6 +4661,30 @@ ${inviteIx}`;
         throw after;
       }
       return json(201, { id, code, kind, grant, label, expires_at: inv.expires_at });
+    },
+    // Whether an invitation can still be used: asked by the sign-up screen as
+    // soon as it opens, so nobody fills in a form for a link that is dead.
+    // Not signed (whoever asks has no account yet). Only someone who holds
+    // the code can ask about it (it is 144 random bits). Nothing is counted,
+    // changed or stored, so whoever has seen the link can watch for free
+    // whether it was used yet; they could as well use it themselves.
+    async "/invites/check"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
+      const dead = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
+      const { invite } = body;
+      if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw dead;
+      if (founder && sameSecret(invite, founder)) {
+        if ((await backend.operativesByIds([founderId])).length > 0) throw dead;
+        return json(200, { valid: true });
+      }
+      const row = await backend.inviteByIndex(vault.index("invite", invite));
+      let inv = null;
+      try {
+        inv = row ? inviteOf(row) : null;
+      } catch {
+      }
+      if (!inv || Date.parse(inv.expires_at) <= now()) throw dead;
+      return json(200, { valid: true, expires_at: inv.expires_at });
     },
     async "/invites/list"(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText);

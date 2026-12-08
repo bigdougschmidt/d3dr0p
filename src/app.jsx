@@ -431,6 +431,9 @@ async function freshSecret(made) {
   try { return (await usePasskey({ credentialId: made.credentialId })).secret; } catch { return null; }
 }
 
+const INVITE_CHECK_WAIT_MS = 6000; // how long the sign-up screen waits to hear whether an invitation is still good
+const FORM_SETTLE_MS = 600; // a form that has just appeared ignores taps this long: the second tap of a double tap is not meant for it
+
 function Enlist({ invite: initial, onDone, onBack }) {
   const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'passphrase');
   const [invite, setInvite] = useState(initial ?? '');
@@ -446,6 +449,22 @@ function Enlist({ invite: initial, onDone, onBack }) {
   const { busy, error, run, setError } = useAction();
   useForgetful(() => { setKey(''); setAgain(''); setPin(''); setPinAgain(''); });
   const len = normalizePassphrase(key).length;
+  // An invitation that came in the link is checked before anything is asked
+  // for: a link that was used long ago (and that the browser still remembers)
+  // says so at once instead of showing a form.
+  const [link, setLink] = useState(initial ? { state: 'checking' } : { state: 'none' }); // checking | ready | unchecked | dead | none
+  useEffect(() => {
+    if (!initial) return undefined;
+    let here = true;
+    const settle = (next) => { if (here) { here = false; clearTimeout(slow); setLink(next); } };
+    // (no answer at all is not a no: the form is shown and signing up will tell)
+    const slow = setTimeout(() => settle({ state: 'unchecked' }), INVITE_CHECK_WAIT_MS);
+    api.checkInvite(initial).then(
+      (res) => settle({ state: 'ready', expires: Number.isFinite(Date.parse(res?.expires_at)) ? res.expires_at : null }),
+      (e) => settle({ state: e instanceof ApiError && e.code === 'invalid_invite' ? 'dead' : 'unchecked' }),
+    );
+    return () => { here = false; clearTimeout(slow); };
+  }, []);
 
   const checkedName = () => {
     const name = normalizeCodename(codename);
@@ -533,11 +552,47 @@ function Enlist({ invite: initial, onDone, onBack }) {
   });
 
   const passkey = mode === 'passkey';
+  if (link.state === 'checking') {
+    return (
+      <section class="screen">
+        <div class="brand"><Logo /></div>
+        <h1 class="title">Set up your account</h1>
+        <p class="lede" role="status">Checking your invitation…</p>
+        <div class="links">
+          <button type="button" class="link link-row" onClick={onBack}>Back to sign in</button>
+        </div>
+      </section>
+    );
+  }
+  if (link.state === 'dead') {
+    return (
+      <section class="screen">
+        <div class="brand"><Logo /></div>
+        <h1 class="title">This invitation can no longer be used</h1>
+        <p class="lede">
+          It was already used, was cancelled, or has expired. Nothing was created. If you already have an account, sign in.
+          Otherwise ask the person who invited you for a new invitation.
+        </p>
+        <Btn onClick={onBack}>Sign in</Btn>
+        <div class="links">
+          <button type="button" class="link link-row" onClick={() => { setInvite(''); setAskInvite(true); setLink({ state: 'none' }); }}>
+            I have a different invitation
+          </button>
+        </div>
+      </section>
+    );
+  }
   return (
     <section class="screen">
       <div class="brand"><Logo /></div>
       <h1 class="title">Set up your account</h1>
-      <p class="lede">{askInvite ? 'Paste the invitation link you were sent, then choose a username.' : 'Your invitation is ready. Choose a username.'}</p>
+      <p class="lede">
+        {askInvite
+          ? 'Paste the invitation link you were sent, then choose a username.'
+          : link.state === 'ready'
+            ? `Your invitation is ready${link.expires ? ` (it expires in ${until(link.expires)})` : ''}. Choose a username.`
+            : 'Choose a username.'}
+      </p>
       <SafariNote />
       {askInvite && (
         <Field
@@ -1176,8 +1231,14 @@ function Recruit({ session, go, refreshMe, alive }) {
   };
   useEffect(() => { run(reload); }, []);
 
-  const forge = () => run(async () => {
-    setFresh(await api.createInvite(session.identity, what === 'handler' ? { grant: 'handler', label } : { kind: what === 'agent' ? 'agent' : 'human', label }));
+  const formBack = useRef(0); // when "Create another invitation" last brought the form back
+  const making = useRef(false);
+  const settled = () => Date.now() - formBack.current >= FORM_SETTLE_MS;
+  const forge = () => (making.current || !settled()) ? undefined : run(async () => {
+    making.current = true;
+    try {
+      setFresh(await api.createInvite(session.identity, what === 'handler' ? { grant: 'handler', label } : { kind: what === 'agent' ? 'agent' : 'human', label }));
+    } finally { making.current = false; }
     setLabel('');
     await reload();
   });
@@ -1223,31 +1284,36 @@ function Recruit({ session, go, refreshMe, alive }) {
   return (
     <section class="screen">
       <h1 class="title">Invite</h1>
-      <p class="lede">An invitation is a link that works once and expires after 7 days.</p>
+      <p class="lede">An invitation is a link that works once and expires after 24 hours.</p>
+      {/* once an invitation is made, the form steps aside: one tap makes one invitation */}
+      {!fresh && (
       <div class="choices" role="radiogroup" aria-label="Who the invitation is for">
         {kinds.map((k) => (
-          <button type="button" role="radio" aria-checked={what === k} class={`choice ${what === k ? 'choice-on' : ''}`} key={k} onClick={() => { setWhat(k); setFresh(null); }}>
+          <button type="button" role="radio" aria-checked={what === k} class={`choice ${what === k ? 'choice-on' : ''}`} key={k} onClick={() => { if (settled()) setWhat(k); }}>
             <strong>{INVITE_KINDS[k][0]}</strong>
             <span>{INVITE_KINDS[k][1]}</span>
           </button>
         ))}
       </div>
-      {left !== null && (
+      )}
+      {!fresh && left !== null && (
         <p class="hint">
           {left > 0
             ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'} (${me.circle.max} in total). An invitation that expires or is cancelled gives its place back.`
             : `You have invited ${me.circle.max} people, which is the limit. Remove someone you invited or cancel an invitation first.`}
         </p>
       )}
-      <Field
-        label="Who is this for? (optional)"
-        value={label}
-        onInput={setLabel}
-        maxLength={40}
-        hint="A hint for you alone, shown next to their username once they join, so you remember who is who. Don't use real names."
-      />
+      {!fresh && (
+        <Field
+          label="Who is this for? (optional)"
+          value={label}
+          onInput={setLabel}
+          maxLength={40}
+          hint="A hint for you alone, shown next to their username once they join, so you remember who is who. Don't use real names."
+        />
+      )}
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={left === 0} onClick={forge}>Create invitation</Btn>
+      {!fresh && <Btn busy={busy} disabled={left === 0} onClick={forge}>Create invitation</Btn>}
       {fresh && fresh.kind === 'human' && (
         <div class="group fresh">
           <p class="info" role="status">Invitation created. Text this link to them now: it is shown only once.</p>
@@ -1261,6 +1327,18 @@ function Recruit({ session, go, refreshMe, alive }) {
           <p class="info" role="status">Invitation created. Give these commands to whoever runs the agent: they are shown only once. The “For AI agents” page explains the rest.</p>
           <pre class="linkbox linkbox-tall">{agentSetup}</pre>
           <CopyButton text={agentSetup}>Copy commands</CopyButton>
+        </div>
+      )}
+      {fresh && (
+        <div class="group">
+          {left !== null && (
+            <p class="hint">
+              {left > 0
+                ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'}.`
+                : `That was your last invitation (${me.circle.max} in total).`}
+            </p>
+          )}
+          {left !== 0 && <Btn kind="secondary" onClick={() => { formBack.current = Date.now(); setFresh(null); }}>Create another invitation</Btn>}
         </div>
       )}
       {pending.length > 0 && (
