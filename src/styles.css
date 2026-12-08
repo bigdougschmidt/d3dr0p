@@ -62,7 +62,12 @@ button { font: inherit; color: inherit; }
 /* ---- top bar ---- */
 .bar { display: flex; align-items: center; gap: 0.75rem; padding-bottom: 0.75rem; border-bottom: 1px solid var(--line); }
 .bar-home { background: none; border: 0; padding: 0.25rem 0; cursor: pointer; display: flex; }
-.bar-name { margin-left: auto; min-width: 0; color: var(--dim); font-size: 0.875rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bar-name { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 0.4rem; color: var(--dim); font-size: 0.875rem; }
+.bar-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.avatar { flex: none; display: block; }
+.solo { display: flex; align-items: center; gap: 0.8rem; }
+.person-who { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
+.person-who > span { min-width: 0; overflow-wrap: anywhere; }
 
 /* ---- logo ---- */
 .logo { display: inline-flex; align-items: center; gap: 0.45rem; color: var(--text); }
@@ -143,8 +148,8 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 
 /* ---- contacts on the home screen ---- */
 .contacts { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
-.contact { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 3.75rem; padding: 0.7rem 0; border-bottom: 1px solid var(--line); }
-.contact-who { min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.contact { display: flex; align-items: center; gap: 0.75rem; min-height: 3.75rem; padding: 0.7rem 0; border-bottom: 1px solid var(--line); }
+.contact-who { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
 .contact-name { font-size: 1.0625rem; font-weight: 600; overflow-wrap: anywhere; }
 .contact-who small { font-size: 0.8125rem; color: var(--dim); }
 .contact-who .contact-fresh { color: var(--text); font-weight: 600; }
@@ -178,7 +183,7 @@ p.from { font-size: 1rem; }
 .person small { display: block; color: var(--dim); font-size: 0.8125rem; }
 
 /* ---- reading a message ---- */
-.from { margin: 0; font-size: 1.0625rem; font-weight: 400; }
+.from { margin: 0; display: flex; align-items: center; gap: 0.7rem; font-size: 1.0625rem; font-weight: 400; }
 .from strong { font-weight: 700; }
 .from small { display: block; color: var(--dim); font-size: 0.875rem; }
 .letter { padding: 1.1rem 1.15rem 1.3rem; background: var(--surface); border: 1px solid var(--line); border-radius: 14px; }

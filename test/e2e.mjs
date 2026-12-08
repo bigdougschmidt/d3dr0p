@@ -65,11 +65,12 @@ const putAway = (page) => page.evaluate(() => {
 const CODE = /^([0-9A-F]{4} ){3}[0-9A-F]{4}$/;
 /** Security codes sit in a closed "Security codes" section on the home screen; read them without opening it. */
 const codeOf = async (page) => { const code = (await page.locator('.code-mine').textContent()).trim(); assert.match(code, CODE); return code; };
-const home = (page) => page.getByRole('button', { name: 'Sent messages', exact: true });
+const home = (page) => page.getByRole('heading', { name: 'Messages', exact: true });
 const pasteLink = 'Open a message by pasting its link';
 /** Home screen: tap a contact to start a message to them. */
 const writeTo = (page, name) => page.getByRole('button', { name: new RegExp(`New message.*${name}|${name}.*New message`) }).click();
-const linkShown = async (page) => (await page.locator('.linkbox').innerText()).trim();
+/** The link in the box on screen (a message link comes with a line of text in front of it). */
+const linkShown = async (page) => (await page.locator('.linkbox').innerText()).trim().match(/https?:\/\/\S+$/)[0];
 
 try {
   const chief = await phone('chief');
@@ -120,7 +121,12 @@ try {
 
   // --- chief invites a contact
   await click(chief.page, 'Invite someone');
+  await chief.page.getByRole('radio', { name: /^Human contact/ }).getByText('They get three free invitations of their own.').waitFor();
+  await chief.page.getByRole('radio', { name: /^AI agent/ }).waitFor();
+  // a hint for the inviter alone, to remember later who this username belongs to
+  await field(chief.page, 'Who is this for? (optional)').fill('gym buddy');
   await click(chief.page, 'Create invitation');
+  await chief.page.locator('.person', { hasText: 'Human contact: gym buddy' }).waitFor();
   const link = await linkShown(chief.page);
   assert.match(link, /#join=[A-Za-z0-9_-]{24}$/);
   await snap(chief.page, '05-recruit');
@@ -165,12 +171,16 @@ try {
   const pkg = pkgLink.split('#')[1];
   assert.match(pkg, /^D3D1\.[0-9A-Z]{10}\.[A-Za-z0-9_-]+$/);
   assert.ok(!pkgLink.includes('boathouse'));
-  // one tap opens Messages with the link already typed in
+  // the link goes out with a line saying who it is from and when, so a thread full of links stays readable
+  const pkgText = (await chief.page.locator('.linkbox').innerText()).trim();
+  assert.match(pkgText, /^You have a new drop from night-heron on [A-Z][a-z]{2} \d{1,2}, \d{1,2}:\d{2}\s?[AP]M:\n/);
+  assert.ok(pkgText.endsWith(pkgLink));
+  // one tap opens Messages with all of it already typed in
   const sms = await chief.page.getByRole('link', { name: 'Send by text' }).getAttribute('href');
-  assert.equal(sms, `sms:&body=${encodeURIComponent(pkgLink)}`);
+  assert.equal(sms, `sms:&body=${encodeURIComponent(pkgText)}`);
   await snap(chief.page, '08-sealed');
-  await click(chief.page, 'Copy link');
-  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkgLink, 'copy button copies the link');
+  await click(chief.page, 'Copy');
+  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkgText, 'copy button copies the line and the link');
   await click(chief.page, 'Done');
 
   // --- asset taps the link in the text: the app opens with the package
@@ -191,9 +201,15 @@ try {
   await asset.page.getByText(/^Sent today, \d/).waitFor(); // when it was sent, not when it was read
   await snap(asset.page, '10-revealed');
 
-  // --- chief sees it was read
-  await click(chief.page, 'Sent messages');
-  await chief.page.locator('.sent-item .state').getByText('Read', { exact: true }).waitFor();
+  // --- chief sees it was read, on the home screen: there is no list of sent messages to look through
+  assert.equal(await chief.page.getByRole('button', { name: 'Sent messages' }).count(), 0);
+  await putAway(chief.page); // (picking the phone up again refreshes the screen)
+  await chief.page.getByText(/^Your last message: read today, \d/).waitFor();
+  // the contact has a picture, and the inviter's hint sits next to the username; the contact never sees that hint
+  await chief.page.locator('.solo', { hasText: 'velvet-otter' }).getByText('gym buddy').waitFor();
+  assert.equal(await chief.page.locator('.solo svg.avatar').count(), 1);
+  assert.equal(await chief.page.locator('.bar-name svg.avatar').count(), 1);
+  assert.equal(await asset.page.getByText('gym buddy').count(), 0);
   await snap(chief.page, '11-sent-read');
 
   // --- asset replies, which deletes what was just read
@@ -207,14 +223,7 @@ try {
   const reply = replyLink.split('#')[1];
   await click(asset.page, 'Done');
 
-  // --- chief: the list shows the deletion; then reads and deletes the reply
-  await click(chief.page, 'Refresh');
-  await chief.page.locator('.sent-item .state').getByText('Deleted', { exact: true }).waitFor();
-  await chief.page.getByText('Deleted by the reader').waitFor();
-  await snap(chief.page, '13-sent-deleted');
-  await click(chief.page, 'Remove from this list');
-  await chief.page.getByText('Nothing here.').waitFor();
-  await click(chief.page, 'Back');
+  // --- chief reads and deletes the reply
   // a link that was cut short in the text thread: the app says so and gives the link field back
   await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply.slice(0, 16 + 64)}`);
   await chief.page.getByText('to open the message from your link').waitFor();
@@ -252,7 +261,7 @@ try {
   await asset.page.getByText('That is not your PIN.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
   await click(asset.page, 'Open with Face ID');
-  await asset.page.locator('.notice', { hasText: 'or it has already been deleted' }).waitFor();
+  await asset.page.locator('.notice', { hasText: 'This message can no longer be opened: deleted by the reader' }).waitFor();
   await snap(asset.page, '15-already-deleted');
 
   // --- the asset leaves a package in flight; then the chief trades the long
@@ -264,6 +273,7 @@ try {
   await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
   await click(asset.page, 'Done');
   await home(asset.page).waitFor();
+  await asset.page.getByText('Your last message: not read yet').waitFor();
   await writeTo(asset.page, 'night-heron'); // and starts writing another, with the chief's old key in hand
 
   await click(chief.page, 'Done');
@@ -304,14 +314,16 @@ try {
   await click(asset.page, 'Encrypt message');
   await asset.page.getByText('Your contact has a new PIN or a new phone').waitFor();
   await snap(asset.page, '15d-stale-contact');
+  // with no list of sent messages, the home screen is where the sender learns the earlier one never arrived
+  await click(asset.page, 'Cancel');
+  await asset.page.getByText('Your last message was deleted unread, because one of you changed PIN or phone.').waitFor();
+  await writeTo(asset.page, 'night-heron');
+  await field(asset.page, 'Your message').fill('New keys, same boathouse.');
   await click(asset.page, 'Encrypt message');
   await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
   const thirdLink = await linkShown(asset.page);
   await click(asset.page, 'Done');
   await asset.page.locator('.code-theirs', { hasText: newCode }).waitFor({ state: 'attached' });
-  await click(asset.page, 'Sent messages');
-  await asset.page.getByText('Deleted because one of you changed PIN or phone').waitFor();
-  await click(asset.page, 'Back');
   await chief.page.evaluate((hash) => { location.hash = hash; }, `#${thirdLink.split('#')[1]}`);
   await chief.page.getByText('to open the message from your link').waitFor();
   await field(chief.page, 'PIN').fill(PIN.chief);
@@ -323,7 +335,7 @@ try {
   // --- the chief invites an organizer: someone with an account and contacts of their own
   await click(chief.page, 'Done');
   await click(chief.page, 'Invite');
-  await chief.page.getByRole('radio', { name: /^An organizer/ }).click();
+  await chief.page.getByRole('radio', { name: /^Organizer/ }).click();
   await click(chief.page, 'Create invitation');
   const handlerLink = await linkShown(chief.page);
   await snap(chief.page, '15e-invite-organizer');
@@ -349,7 +361,7 @@ try {
   await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
   await click(third.page, 'Invite someone');
   await third.page.getByText('You can invite 3 more people').waitFor();
-  assert.equal(await third.page.getByRole('radio', { name: /^An organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
+  assert.equal(await third.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
   await click(third.page, 'Create invitation');
   await third.page.getByText('You can invite 2 more people').waitFor();
   assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{24}$/);
@@ -416,7 +428,7 @@ try {
   // --- a contact invites someone of their own, and then has two people to tell apart
   await click(asset.page, 'Invite');
   await asset.page.getByText('You can invite 3 more people').waitFor();
-  assert.equal(await asset.page.getByRole('radio', { name: /^An organizer/ }).count(), 0, 'only the admin invites organizers');
+  assert.equal(await asset.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'only the admin invites organizers');
   assert.equal(await asset.page.locator('.person').count(), 0, 'the person who invited you is not yours to remove');
   await click(asset.page, 'Create invitation');
   const finchLink = await linkShown(asset.page);
@@ -589,11 +601,11 @@ try {
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
 
   // --- only ash-free, encrypted rows are left on the server
-  assert.equal(backend._tables.drops.size, 4, 'only unshredded receipts remain: the reply, the destroyed drop, and two messages read and deleted; the removed contact took theirs along');
+  assert.equal(backend._tables.drops.size, 5, 'only receipts remain (they go a day after deletion): the first message, the reply, the destroyed drop, and two messages read and deleted; the removed contact took theirs along');
   // the browser logs the refusals this test provokes on purpose: two wrong
   // logins on each of three phones, one burned package, one drop sealed for a
   // stale key, and three pasted links to messages that are already gone
-  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 40[49] /];
+  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(04|09|10) /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
   assert.equal(problems.length, 11);

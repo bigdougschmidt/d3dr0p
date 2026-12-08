@@ -7,15 +7,17 @@ The app speaks plain language; the code and API keep their first names. On scree
 ## How a message travels
 
 1. The sender writes a message in the web app. The app asks the server for a message id and a random **key fragment**, encrypts the message on the device, and shows a block of encrypted text (`D3D1.…`).
-2. The sender taps Send by text. Messages opens with the message already typed in, as a link back to the app (`https://<site>/#D3D1.…`). The message rides after the `#`, which browsers never send to any server. v1 is "manual transport": the sender's own phone sends the text.
-3. The recipient taps the link and signs in with a PIN and Face ID (pasting the text into the app still works). The app fetches the fragment, decrypts on the device and shows the message. The sender's sent list now shows it was read, and when.
-4. The recipient deletes it (or 10 minutes pass). The server destroys the fragment. The text still sitting in the phone's Messages app can never be decrypted again, by anyone, even with the right passphrase. The sender sees when and how it was destroyed; the receipt deletes itself 24 hours later.
+2. The sender taps Send by text. Messages opens with the message already typed in, as a link back to the app (`https://<site>/#D3D1.…`), under a line saying who it is from and when ("You have a new drop from <username> on Dec 8, 3:42 PM:"), so a thread full of links stays readable. That line travels in the open like the rest of the text; it says who and when, never what. The message rides after the `#`, which browsers never send to any server. v1 is "manual transport": the sender's own phone sends the text.
+3. The recipient taps the link and signs in with a PIN and Face ID (pasting the text into the app still works). The app fetches the fragment, decrypts on the device and shows the message. The sender's home screen now shows that their last message to that contact was read, and when.
+4. The recipient deletes it (or 10 minutes pass). The server destroys the fragment. The text still sitting in the phone's Messages app can never be decrypted again, by anyone, even with the right passphrase. The server keeps a receipt of it (who, when, how it ended, never the contents) for 24 hours, then deletes that too.
 
-Unread messages delete themselves after 1 hour, 24 hours or 7 days (sender's choice). Senders can delete a message they sent at any time.
+Unread messages delete themselves after 1 hour, 24 hours or 7 days (sender's choice). The API lets a sender delete a message before it is read (`/drops/recall`), and agents can; the app's list of sent messages, where people did that, is hidden for now: it showed little the home screen does not, and it was one more trace of who wrote to whom.
+
+Every username gets a small picture, drawn by the app from the username alone (`src/avatar.jsx`): the same on every device, nothing fetched, nothing stored. It is decoration; two usernames can look alike, and only security codes tell people apart.
 
 ## Who can invite whom
 
-Nobody signs up on their own; every member arrives through a one-time invitation link (valid seven days).
+Nobody signs up on their own; every member arrives through a one-time invitation link (valid seven days). An invitation that expires or is cancelled gives its place back. The inviter can add a hint about whom it is for (40 characters, no real names); it is stored encrypted like everything else, stays with the tie once the person joins, and is shown only to the inviter.
 
 | Role | How they get in | Can invite | Can exchange messages with |
 | --- | --- | --- | --- |

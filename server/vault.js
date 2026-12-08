@@ -17,7 +17,7 @@ import { utf8, concat, b64u, unb64u, hex } from '../core/crypto.js';
 
 export const MIN_MASTER_SECRET = 32;
 const VERSION = 'v1';
-// Records are padded to a multiple of this many characters before sealing, so
+// Records are padded to a multiple of this many bytes before sealing, so
 // ciphertext length does not give away a record's state or contents.
 const PAD_TO = 256;
 const dec = new TextDecoder('utf-8', { fatal: true });
@@ -55,10 +55,13 @@ export function createVault(masterSecret) {
     },
     /** Encrypt a JSON-serialisable record for the row identified by `rowKey`. */
     seal(scope, rowKey, record, bind = '') {
-      const json = JSON.stringify(record);
-      const padded = json.padEnd(Math.ceil(json.length / PAD_TO) * PAD_TO, ' ');
+      // Padded with spaces to a whole number of blocks, counted in bytes: a
+      // record with accents or emoji in it is no longer than any other.
+      const json = utf8(JSON.stringify(record));
+      const padded = new Uint8Array(Math.max(1, Math.ceil(json.length / PAD_TO)) * PAD_TO).fill(0x20);
+      padded.set(json);
       const nonce = randomBytes(24);
-      const ct = xchacha20poly1305(sealKey, nonce, aad(scope, rowKey, bind)).encrypt(utf8(padded));
+      const ct = xchacha20poly1305(sealKey, nonce, aad(scope, rowKey, bind)).encrypt(padded);
       return `${VERSION}.${b64u(concat(nonce, ct))}`;
     },
     /** Decrypt a record; throws if it, its row or its bound columns were tampered with. */

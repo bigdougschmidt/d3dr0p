@@ -1157,3 +1157,63 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   await client.retireOperative(chief, 'olga-zulu');
   tick(16 * 60e3);
 });
+
+test('an invitation hint stays with the inviter, and an invitation that expires gives its place back', { skip: remote && 'local only' }, async () => {
+  tick(16 * 60e3);
+  // the hint: cleaned up, kept with the invitation, then with the tie it makes
+  const accents = 'é'.repeat(40);
+  const inv = await client.createInvite(chief, { label: `  gym\u0000 buddy ☕ ${'x'.repeat(60)}` });
+  assert.equal(inv.label, `gym  buddy ☕ ${'x'.repeat(27)}`, 'control characters out, 40 characters at most');
+  assert.equal((await client.listInvites(chief)).invites.find((i) => i.id === inv.id).label, inv.label);
+  const hana = await deriveIdentity('hana-zulu', phrase('hana'));
+  await client.enroll(hana, { invite: inv.code });
+  const seenByChief = (await client.whoami(chief)).contacts.find((c) => c.codename === 'hana-zulu');
+  assert.equal(seenByChief.hint, inv.label);
+  // the invited person is never shown it, and gets none for the person who invited them
+  const hanaSees = await client.whoami(hana);
+  assert.equal(JSON.stringify(hanaSees).includes('gym'), false);
+  assert.equal(hanaSees.contacts.find((c) => c.codename === names.chief).hint, undefined);
+  // an organizer's hint is shown to the admin the same way
+  const org = await client.createInvite(chief, { grant: 'handler', label: accents });
+  const olaf = await deriveIdentity('olaf-zulu', phrase('olaf'));
+  await client.enroll(olaf, { invite: org.code });
+  assert.equal((await client.whoami(chief)).members.find((m) => m.codename === 'olaf-zulu').hint, accents);
+  assert.equal(JSON.stringify(await client.whoami(olaf)).includes('é'), false);
+  // a hint made of half characters, or cut through one, is tidied rather than stored as it came
+  const lone = await client.createInvite(chief, { label: '\ud83d'.repeat(40) });
+  assert.equal(lone.label, null);
+  const cut = await client.createInvite(chief, { label: `${'a'.repeat(39)}😀` });
+  assert.equal(cut.label, 'a'.repeat(39), 'never cut through the middle of a character');
+  const wide = await client.createInvite(chief, { label: '好'.repeat(60) });
+  assert.equal(wide.label, '好'.repeat(40));
+  assert.equal(new Set([...backend._tables.invites.values()].map((row) => row.sealed.length)).size, 1);
+  for (const i of [lone, cut, wide]) await client.revokeInvite(chief, i.id);
+  // no hint asked for, none kept
+  const plain = await client.createInvite(hana);
+  const ivy = await deriveIdentity('ivy-zulu', phrase('ivy'));
+  await client.enroll(ivy, { invite: plain.code });
+  assert.equal('hint' in (await client.whoami(hana)).contacts.find((c) => c.codename === 'ivy-zulu'), false);
+  // stored like everything else: unreadable, and no longer for having accents or emoji in it
+  assert.equal(new Set([...backend._tables.channels.values()].map((row) => row.sealed.length)).size, 1);
+  const dump = Object.values(backend._tables).flatMap((t) => [...t.values()]).flatMap((row) => Object.values(row)).join(' ');
+  for (const leak of ['gym', 'buddy', 'ééé']) assert.equal(dump.includes(leak), false, `database dump leaks ${leak}`);
+
+  // places: three in all, open invitations included
+  assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 });
+  await client.createInvite(hana, { label: 'never used' });
+  await client.createInvite(hana);
+  await rejects(client.createInvite(hana), 429, 'circle_full');
+  assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 3 });
+  // seven days on, the two unused invitations have expired: their places are free again and they are gone from the database
+  tick(7 * 24 * 3600e3 + 60e3);
+  assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 });
+  assert.deepEqual((await client.listInvites(hana)).invites, []);
+  assert.equal([...backend._tables.invites.values()].filter((row) => row.owner === [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === 'hana-zulu')).length, 0);
+  const again = await client.createInvite(hana);
+  assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 2 });
+  await client.revokeInvite(hana, again.id);
+  assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 }, 'a cancelled one gives its place back at once');
+
+  await client.retireOperative(chief, 'hana-zulu'); // (takes ivy along)
+  await client.retireOperative(chief, 'olaf-zulu');
+});

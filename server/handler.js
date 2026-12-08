@@ -41,6 +41,23 @@ const EPOCH_RE = /^[A-Za-z0-9_-]{16}$/; // chosen afresh by the device for every
 const PIN_TAG_KEPT = 22; // characters of the tag kept on file: enough to recognise the passkey by
 const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
+/**
+ * An inviter's hint about whom an invitation is for, made safe to keep: no
+ * control characters, no half characters (which would be stored as long
+ * escapes, or show as a broken sign), and at most 40 units long, never cut
+ * through the middle of a character. Returns null when nothing is left.
+ */
+function cleanHint(value) {
+  if (typeof value !== 'string') return null;
+  let out = '';
+  for (const ch of value.slice(0, 400).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim()) {
+    if (ch.length === 1 && /[\ud800-\udfff]/.test(ch)) continue; // half of a pair
+    if (out.length + ch.length > 40) break;
+    out += ch;
+  }
+  return out.trim() || null;
+}
+
 class HttpError extends Error {
   constructor(status, code, message, extra) {
     super(message);
@@ -177,8 +194,12 @@ export function createHandler({
       const other = ops.get(otherId(r));
       const info = channelInfo(r);
       if (!other || !info) continue;
-      if (info.linked === true) contacts.push({ ...other, mine: inviterOf(r, me, other) === me.id });
-      else if (info.sponsor === me.id) members.push(other);
+      // (the hint is the inviter's own note about whom they invited: nobody else is shown it)
+      const hint = typeof info.hint === 'string' ? info.hint : undefined;
+      if (info.linked === true) {
+        const mine = inviterOf(r, me, other) === me.id;
+        contacts.push({ ...other, mine, hint: mine ? hint : undefined });
+      } else if (info.sponsor === me.id) members.push({ ...other, hint });
     }
     return { contacts: contacts.sort(byCodename), members: members.sort(byCodename) };
   }
@@ -552,7 +573,10 @@ export function createHandler({
         throw e;
       }
       try {
-        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id), commission ? { linked: false, sponsor: row.owner } : { linked: true, by: row.owner }));
+        const kept = cleanHint(inv.label); // (cleaned again: an invitation from before this rule may carry anything)
+        const hint = kept ? { hint: kept } : {};
+        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id),
+          commission ? { linked: false, sponsor: row.owner, ...hint } : { linked: true, by: row.owner, ...hint }));
         // Look again with the tie on file: if the recruiter was retired
         // meanwhile, or slipped past their number of places by racing
         // invitations against enrolments, this recruit does not stay.
@@ -643,9 +667,11 @@ export function createHandler({
         role: me.role,
         kind: me.kind,
         can_invite: inviter,
-        contacts: contacts.map((c) => ({ codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, invited_by_me: c.mine })),
+        contacts: contacts.map((c) => ({
+          codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}),
+        })),
         // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
-        ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename })) } : {}),
+        ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })) } : {}),
         ...(inviter && me.role !== 'admin' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {}),
         inbound_live: live.length,
         // Which contacts have something waiting, and since when. No drop ids:
@@ -667,7 +693,8 @@ export function createHandler({
       const grant = body.grant === 'handler' ? 'handler' : 'contact';
       if (grant === 'handler' && me.role !== 'admin') throw new HttpError(403, 'forbidden', 'Only the admin can invite an organizer.');
       const kind = grant === 'contact' && body.kind === 'agent' ? 'agent' : 'human';
-      const label = typeof body.label === 'string' ? body.label.trim().slice(0, 40) || null : null;
+      // The inviter's hint about whom this is for. It stays with the invitation and then with the tie it makes.
+      const label = cleanHint(body.label);
       const full = async (extra) => {
         const open = (await pendingInvites(me)).length + extra;
         if (open > MAX_PENDING_INVITES) return new HttpError(429, 'too_many', 'Too many open invitations. Cancel one first.');
@@ -791,10 +818,10 @@ export function createHandler({
       }
       const overCap = (mine, extra) => {
         if (mine.filter((d) => !d.burned_at).length + extra > MAX_LIVE_DROPS) {
-          return new HttpError(429, 'too_many', 'Too many unread messages on their way. Wait for them to be read, or delete some under Sent messages.');
+          return new HttpError(429, 'too_many', 'Too many unread messages on their way. Wait until some have been read or have expired, then try again.');
         }
         if (mine.length + extra > MAX_TRACKED_DROPS) {
-          return new HttpError(429, 'too_many', 'Your sent list is full. Remove some entries or wait a day for them to clear.');
+          return new HttpError(429, 'too_many', 'You have sent as many messages as this app keeps track of in a day. Try again tomorrow.');
         }
         return null;
       };

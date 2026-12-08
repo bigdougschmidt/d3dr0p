@@ -9,6 +9,7 @@ import {
 import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
 import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, TextButton } from './kit.jsx';
 import { explain, goneReason, suggestCodename, until, when } from './words.js';
+import { Avatar } from './avatar.jsx';
 
 const api = createClient();
 const IDLE_LOCK_MS = 5 * 60 * 1000;
@@ -280,7 +281,6 @@ export function App() {
     case 'retrieve': screen = <Retrieve {...ctx} auto={view.auto} />; break;
     case 'revealed': screen = <Revealed {...ctx} drop={view.drop} />; break;
     case 'burned': screen = <Burned {...ctx} receipt={view.receipt} from={view.from} />; break;
-    case 'ledger': screen = <Ledger {...ctx} />; break;
     case 'recruit': screen = <Recruit {...ctx} />; break;
     case 'keys': screen = <Rekey {...ctx} />; break;
     default: screen = <Gate flash={flash} waiting={Boolean(pending)} onEnter={enter} onEnlist={() => go('enlist', { invite: '' })} />;
@@ -293,7 +293,7 @@ export function App() {
           <button type="button" class="bar-home" onClick={() => view.name !== 'revealed' && go('home')} aria-label="Home">
             <Logo small />
           </button>
-          <span class="bar-name">{session.me.codename}</span>
+          <span class="bar-name"><Avatar name={session.me.codename} size={26} /><span>{session.me.codename}</span></span>
           <button type="button" class="btn btn-secondary btn-small" onClick={() => lock('Signed out.')}>Sign out</button>
         </header>
       )}
@@ -605,6 +605,8 @@ function sentNote(d) {
   if (!d) return null;
   if (d.status === 'live') return 'Your last message: not read yet';
   if (d.opened_at) return `Your last message: read ${when(d.opened_at)}`;
+  if (d.burn_method === 'keys_changed') return 'Your last message was deleted unread, because one of you changed PIN or phone. Send it again if it mattered.';
+  if (d.burn_method === 'expired_unread') return 'Your last message was not read in time and deleted itself.';
   return null;
 }
 
@@ -694,6 +696,14 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
       )}
       {only && (
         <>
+          <div class="solo">
+            <Avatar name={only.codename} size={52} />
+            <div class="contact-who">
+              <span class="contact-name">{only.codename}</span>
+              {only.hint && <small>{only.hint}</small>}
+              {only.kind === 'agent' && <small>AI agent</small>}
+            </div>
+          </div>
           <Btn kind={pending ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
             {`New message to ${only.codename}`}
           </Btn>
@@ -722,8 +732,10 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
               const note = sentNote(lastSent(c.codename));
               return (
                 <div class={`contact ${c.fresh.length ? 'contact-new' : ''}`} key={c.codename}>
+                  <Avatar name={c.codename} size={42} />
                   <div class="contact-who">
                     <span class="contact-name">{c.codename}</span>
+                    {c.hint && <small>{c.hint}</small>}
                     {c.kind === 'agent' && <small>AI agent</small>}
                     {c.fresh.length > 0 && (
                       <small class="contact-fresh">
@@ -742,12 +754,9 @@ function Home({ session, go, lock, refreshMe, alive, pending }) {
           </div>
         </div>
       )}
-      {has ? (
-        <div class="split">
-          <Btn kind="secondary" onClick={() => go('ledger')}>Sent messages</Btn>
-          {inviter && <Btn kind="secondary" onClick={() => go('recruit')}>Invite</Btn>}
-        </div>
-      ) : inviter && <Btn onClick={() => go('recruit')}>Invite someone</Btn>}
+      {inviter && (has
+        ? <Btn kind="secondary" onClick={() => go('recruit')}>Invite</Btn>
+        : <Btn onClick={() => go('recruit')}>Invite someone</Btn>)}
       <div class="links">
         {has && <button type="button" class="link link-row" onClick={() => go('retrieve')}>Open a message by pasting its link</button>}
         {(session.passkey ? !session.passkey.update : passkeysAvailable()) && (
@@ -835,24 +844,28 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
   );
 }
 
-function Sealed({ go, drop }) {
+function Sealed({ session, go, drop }) {
   const canShare = typeof navigator.share === 'function';
   const link = packageLink(drop.envelope);
+  // A line to go with the link, so that in a thread full of links it is plain
+  // which is which. It says who and when, never what.
+  const [stamp] = useState(() => new Date().toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+  const text = `You have a new drop from ${session.identity.codename} on ${stamp}:\n${link}`;
   return (
     <section class="screen">
       <h1 class="title">Ready to send</h1>
-      <p class="lede">Text this link to {drop.to}. Only they can open it, and it is deleted once they have read it.</p>
-      <TextButton text={link}>Send by text</TextButton>
+      <p class="lede">Text this to {drop.to}. Only they can open the link, and the message is deleted once they have read it.</p>
+      <TextButton text={text}>Send by text</TextButton>
       <div class="split">
-        <CopyButton text={link} kind="secondary">Copy link</CopyButton>
+        <CopyButton text={text} kind="secondary">Copy</CopyButton>
         {canShare && (
-          <Btn kind="secondary" onClick={() => navigator.share({ text: link }).catch(() => {})}>Share…</Btn>
+          <Btn kind="secondary" onClick={() => navigator.share({ text }).catch(() => {})}>Share…</Btn>
         )}
       </div>
-      <pre class="linkbox" aria-label="Encrypted message link">{link}</pre>
+      <pre class="linkbox" aria-label="What will be sent: a line saying who it is from, and the encrypted message link">{text}</pre>
       <p class="hint">
         What you wrote is no longer on this device. If the message is not read within {until(drop.expiresAt)}, it
-        deletes itself. You can see when it is read under Sent messages.
+        deletes itself. The Messages screen shows when it is read.
       </p>
       <Btn kind="secondary" onClick={() => go('home')}>Done</Btn>
     </section>
@@ -973,8 +986,11 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, mark
       {seen?.gone && !error && <p class="info" role="status">{seen.gone}</p>}
       {seen?.from && session.me.contacts.some((c) => c.codename === seen.from) && (
         <p class="from" role="status">
-          From <strong>{seen.from}</strong>
-          <small>Sent {when(seen.sentAt)}</small>
+          <Avatar name={seen.from} size={40} />
+          <span>
+            From <strong>{seen.from}</strong>
+            <small>Sent {when(seen.sentAt)}</small>
+          </span>
         </p>
       )}
       {session.passkey
@@ -1038,8 +1054,11 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
   return (
     <section class="screen">
       <h1 class="from">
-        From <strong>{drop.from}</strong>
-        {drop.sentAt && <small>Sent {when(drop.sentAt)}</small>}
+        <Avatar name={drop.from} size={44} />
+        <span>
+          From <strong>{drop.from}</strong>
+          {drop.sentAt && <small>Sent {when(drop.sentAt)}</small>}
+        </span>
       </h1>
       <div class={`letter ${burning ? 'letter-going' : ''}`}>
         <p class="message">{drop.plaintext}</p>
@@ -1077,6 +1096,9 @@ function Burned({ session, go, receipt, from }) {
   );
 }
 
+// The list of sent messages is hidden for now (the owner asked, 2026-12-08): the
+// Messages screen says when the last message to each contact was read, and a
+// list would be one more trace of who wrote to whom. Nothing leads here.
 const SENT_STATE = { live: 'Not read yet', retrieved: 'Read', burned: 'Deleted' };
 
 function Ledger({ session, go }) {
@@ -1129,9 +1151,9 @@ function Ledger({ session, go }) {
 }
 
 const INVITE_KINDS = {
-  person: ['A contact', 'The two of you can message each other. They can invite people of their own.'],
-  agent: ['An AI agent', 'A program you can message. Whoever runs it sets it up.'],
-  handler: ['An organizer', 'Gets an account of their own and can invite up to three people. You cannot message them or see who they invite.'],
+  person: ['Human contact', 'The two of you can securely message each other. They get three free invitations of their own.'],
+  agent: ['AI agent', 'A program you can message. Whoever runs it sets it up.'],
+  handler: ['Organizer', 'Gets an account of their own and can invite up to three people. You cannot message them or see who they invite.'],
 };
 
 function Recruit({ session, go, refreshMe, alive }) {
@@ -1209,11 +1231,17 @@ function Recruit({ session, go, refreshMe, alive }) {
       {left !== null && (
         <p class="hint">
           {left > 0
-            ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'} (${me.circle.max} in total, counting open invitations).`
+            ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'} (${me.circle.max} in total). An invitation that expires or is cancelled gives its place back.`
             : `You have invited ${me.circle.max} people, which is the limit. Remove someone you invited or cancel an invitation first.`}
         </p>
       )}
-      <Field label="Note for yourself (optional)" value={label} onInput={setLabel} maxLength={40} hint="Only you see this. Don't use real names." />
+      <Field
+        label="Who is this for? (optional)"
+        value={label}
+        onInput={setLabel}
+        maxLength={40}
+        hint="A hint for you alone, shown next to their username once they join, so you remember who is who. Don't use real names."
+      />
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={left === 0} onClick={forge}>Create invitation</Btn>
       {fresh && fresh.kind === 'human' && (
@@ -1237,7 +1265,7 @@ function Recruit({ session, go, refreshMe, alive }) {
           <div class="people">
             {pending.map((i) => (
               <div class="person" key={i.id}>
-                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : 'Contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
+                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : 'Human contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
                 <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>Cancel</button>
               </div>
             ))}
@@ -1251,7 +1279,10 @@ function Recruit({ session, go, refreshMe, alive }) {
           <div class="people">
             {mine.map((c) => (
               <div class="person" key={c.codename}>
-                <span>{c.codename}{c.kind === 'agent' && <small>AI agent</small>}</span>
+                <span class="person-who">
+                  <Avatar name={c.codename} size={34} />
+                  <span>{c.codename}{c.hint && <small>{c.hint}</small>}{c.kind === 'agent' && <small>AI agent</small>}</span>
+                </span>
                 <button type="button" class="link link-danger" onClick={() => retire(c.codename)}>
                   {retiring === c.codename ? 'Tap again to remove' : 'Remove'}
                 </button>
@@ -1270,7 +1301,10 @@ function Recruit({ session, go, refreshMe, alive }) {
           <div class="people">
             {me.members.map((m) => (
               <div class="person" key={m.codename}>
-                <span>{m.codename}</span>
+                <span class="person-who">
+                  <Avatar name={m.codename} size={34} />
+                  <span>{m.codename}{m.hint && <small>{m.hint}</small>}</span>
+                </span>
                 <button type="button" class="link link-danger" onClick={() => retire(m.codename)}>
                   {retiring === m.codename ? 'Tap again to remove' : 'Remove'}
                 </button>
