@@ -25,7 +25,9 @@ const DEFAULT_TTL_S = 24 * 3600;
 const MAX_LIVE_DROPS = 20; // per sender, not yet burned
 const MAX_TRACKED_DROPS = 60; // per sender, including burn receipts awaiting their 24h purge
 const MAX_PENDING_INVITES = 10;
-const MAX_HANDLER_CIRCLE = 3; // a handler's contacts plus open invitations
+const MAX_HANDLER_CIRCLE = 3; // people one account (other than the admin) may invite, open invitations included
+const MAX_DEPTH = 5; // how many invitations deep the station goes: the admin is 0, the people the admin invites are 1, ...
+const MAX_BRANCH = 25; // accounts one removal request visits before asking to be run again; must exceed MAX_DEPTH so every run removes someone
 const MIN_FOUNDER_INVITE = 20;
 const SWEEP_MIN_INTERVAL_MS = 15 * 1000;
 // Cover-key guessing: after this many bad signatures for one codename the
@@ -113,9 +115,10 @@ export function createHandler({
 
   const channelKey = (a, b) => [a, b].sort().join('|');
   // Rows in the channels table are one of two things, told apart only inside
-  // the sealed record: a link between two contacts ({ linked: true }), or the
-  // chief's sponsorship of a handler ({ sponsor: <chief id> }), which lets the
-  // chief see and retire the handler but carries no messages.
+  // the sealed record: a link between two contacts ({ linked: true, by: <id of
+  // the one who invited the other> }), or the chief's sponsorship of a handler
+  // ({ sponsor: <chief id> }), which lets the chief see and retire the handler
+  // but carries no messages.
   function channelInfo(row) {
     try { return row ? vault.open('channel', channelKey(row.a, row.b), row.sealed) : null; } catch { return null; }
   }
@@ -125,16 +128,51 @@ export function createHandler({
     return channelIsGenuine(await backend.getChannel(a, b));
   }
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
-  /** Chiefs and handlers in good standing bring people in. */
-  const recruits = (op) => op?.role === 'admin' || op?.role === 'handler';
-  const others = async (me, rows) => (await backend.operativesByIds(rows.map((c) => (c.a === me.id ? c.b : c.a)))).map(openOperative).sort(byCodename);
-  /** Everyone this operative is tied to: contacts they can exchange drops with, and handlers they sponsor. */
+  /** How many invitations lie between an account and the admin. Accounts from before this was recorded were at most two deep. */
+  const depthOf = (op) => (Number.isInteger(op?.depth) ? op.depth : op?.role === 'admin' ? 0 : op?.role === 'handler' ? 1 : 2);
+  /**
+   * Every person in good standing may bring people in, down to a fixed depth
+   * (which bounds how large a group one removal has to take down). AI agents
+   * and accounts being removed may not.
+   */
+  const recruits = (op) => op?.role === 'admin'
+    || ((op?.role === 'handler' || (op?.role === 'operative' && op?.kind === 'human')) && depthOf(op) < MAX_DEPTH);
+  /** The role an account held before its removal began (never "retired" itself). */
+  const roleBefore = (op) => (op?.role !== 'retired' ? op?.role : op.retired_from === 'operative' ? 'operative' : 'handler');
+  /**
+   * Who invited whom across one tie: the id of the inviting end, or null.
+   * `x` and `y` are the two accounts. Links made before invitations recorded
+   * this were always between a recruiter and a plain member, so there the
+   * member is the invited one.
+   */
+  function inviterOf(row, x, y) {
+    const info = channelInfo(row);
+    if (!info || !x || !y) return null;
+    if (info.linked !== true) return info.sponsor === x.id || info.sponsor === y.id ? info.sponsor : null;
+    if (info.by !== undefined) return info.by === x.id || info.by === y.id ? info.by : null;
+    const [rx, ry] = [roleBefore(x), roleBefore(y)];
+    if (rx === 'operative' && ry !== 'operative') return y.id;
+    if (ry === 'operative' && rx !== 'operative') return x.id;
+    return null;
+  }
+  /**
+   * Everyone this operative is tied to: contacts they can exchange drops with
+   * (each marked `mine` if this operative invited them), and handlers they sponsor.
+   */
   async function circleOf(me) {
     const rows = await backend.channelsOf(me.id);
-    return {
-      contacts: await others(me, rows.filter(channelIsGenuine)),
-      members: await others(me, rows.filter((r) => { const info = channelInfo(r); return info?.linked !== true && info?.sponsor === me.id; })),
-    };
+    const otherId = (r) => (r.a === me.id ? r.b : r.a);
+    const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
+    const contacts = [];
+    const members = [];
+    for (const r of rows) {
+      const other = ops.get(otherId(r));
+      const info = channelInfo(r);
+      if (!other || !info) continue;
+      if (info.linked === true) contacts.push({ ...other, mine: inviterOf(r, me, other) === me.id });
+      else if (info.sponsor === me.id) members.push(other);
+    }
+    return { contacts: contacts.sort(byCodename), members: members.sort(byCodename) };
   }
   const contactsOf = async (me) => (await circleOf(me)).contacts;
 
@@ -214,8 +252,8 @@ export function createHandler({
     }
   }
 
-  /** How full a handler's circle is: contacts plus invitations still open. */
-  const circleSize = async (handler) => (await contactsOf(handler)).length + (await pendingInvites(handler)).length;
+  /** How many places an account has used: people it invited plus invitations still open. */
+  const circleSize = async (op) => (await contactsOf(op)).filter((c) => c.mine).length + (await pendingInvites(op)).length;
   async function pendingInvites(me) {
     const out = [];
     for (const row of await backend.invitesByOwner(me.id)) {
@@ -225,6 +263,58 @@ export function createHandler({
       else out.push({ id: row.id, ...inv });
     }
     return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
+  }
+
+  /**
+   * Remove an account together with everyone it invited, and everyone they
+   * invited in turn: nobody is left behind tied to no one, and a removed
+   * account cannot leave a group of its own making on the station.
+   *
+   * Each account is first marked retired, which stops it signing in and makes
+   * any enrolment under it that is still in flight undo itself (an enrolment
+   * looks at its recruiter again after filing its tie, so one that got past
+   * that look is already in the list taken below). Its own row goes last, after
+   * the accounts beneath it: if anything fails on the way, whoever started the
+   * removal still sees the account and can run it again.
+   * Resolves to the number of accounts removed.
+   */
+  async function removeBranch(root) {
+    const seen = new Set();
+    let removed = 0;
+    async function walk(op) {
+      if (!op || op.role === 'admin' || seen.has(op.id)) return;
+      seen.add(op.id);
+      if (seen.size > MAX_BRANCH) throw new HttpError(429, 'more_to_remove', 'That is a large group, and only part of it has been removed. Remove them again to finish.');
+      // Mark it, deciding from the row as it is now and not from the copy the
+      // caller was holding: another removal may have got here first. Its mark
+      // then stands, former role included, because that role is what says who
+      // invited whom across ties made before the inviter was recorded.
+      for (let attempt = 0; ; attempt++) {
+        const [row] = await backend.operativesByIds([op.id]);
+        const current = openOperative(row);
+        if (!current || current.role === 'admin') return; // already removed by another request (or never removable)
+        if (current.role === 'retired') { op = current; break; }
+        // A retired record keeps only what removal and contact lists need, so
+        // it seals to the same length as any other account.
+        const { id, codename, kind, role, depth, enc_pub, sig_pub } = current;
+        const retired = { codename, kind, role: 'retired', retired_from: role, depth, enc_pub, sig_pub };
+        if (await backend.updateOperative(id, vault.seal('operative', id, retired), row.sealed)) { op = { id, ...retired }; break; }
+        // the account changed under us (a key change, most likely): look again
+        if (attempt >= 4) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
+      }
+      for (const inv of await backend.invitesByOwner(op.id)) await backend.removeInvite(inv.id, op.id);
+      const rows = await backend.channelsOf(op.id);
+      const otherId = (r) => (r.a === op.id ? r.b : r.a);
+      const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
+      for (const r of rows) {
+        const other = ops.get(otherId(r));
+        if (other && inviterOf(r, op, other) === op.id) await walk(other);
+      }
+      await backend.removeOperative(op.id);
+      removed++;
+    }
+    await walk(root);
+    return removed;
   }
 
   // ---- authentication ------------------------------------------------------
@@ -328,14 +418,14 @@ export function createHandler({
       const taken = new HttpError(409, 'codename_taken', 'That username is already in use.');
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index('codename', codename);
-      const record = (kind, role) => ({
-        codename, kind, role, enc_pub, sig_pub, phone_e164: null, created_at: iso(now()),
+      const record = (kind, role, depth) => ({
+        codename, kind, role, depth, enc_pub, sig_pub, phone_e164: null, created_at: iso(now()),
       });
 
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
         if (await backend.operativeByIndex(codenameIx)) throw badInvite; // only possible once a chief exists
-        const rec = record('human', 'admin');
+        const rec = record('human', 'admin', 0);
         try {
           await backend.insertOperative({ id: founderId, codename_ix: codenameIx, sealed: vault.seal('operative', founderId, rec) });
         } catch (e) {
@@ -372,7 +462,8 @@ export function createHandler({
       const owner = await operativeById(row.owner);
       if (!recruits(owner)) throw badInvite;
       const commission = inv.grant === 'handler' && owner.role === 'admin';
-      const rec = commission ? record('human', 'handler') : record(inv.kind, 'operative');
+      const depth = depthOf(owner) + 1;
+      const rec = commission ? record('human', 'handler', depth) : record(inv.kind === 'agent' ? 'agent' : 'human', 'operative', depth);
       try {
         await backend.insertOperative({ id, codename_ix: codenameIx, sealed: vault.seal('operative', id, rec) });
       } catch (e) {
@@ -382,16 +473,19 @@ export function createHandler({
         throw e;
       }
       try {
-        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id), commission ? { linked: false, sponsor: row.owner } : { linked: true }));
+        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id), commission ? { linked: false, sponsor: row.owner } : { linked: true, by: row.owner }));
         // Look again with the tie on file: if the recruiter was retired
-        // meanwhile, or a handler slipped past the size of their circle by
-        // racing invitations against enrolments, this recruit does not stay.
+        // meanwhile, or slipped past their number of places by racing
+        // invitations against enrolments, this recruit does not stay.
         const still = await operativeById(row.owner);
         if (!recruits(still) || !(await backend.getChannel(row.owner, id))) throw badInvite;
-        if (still.role === 'handler' && (await circleSize(still)) > MAX_HANDLER_CIRCLE) throw badInvite;
+        if (still.role !== 'admin' && (await circleSize(still)) > MAX_HANDLER_CIRCLE) throw badInvite;
       } catch (e) {
-        // Never leave an operative behind who is linked to nobody and cannot be retired.
-        await backend.removeOperative(id).catch(() => {});
+        // Never leave an operative behind who is linked to nobody and cannot be
+        // retired. The account's row has existed for a moment, long enough for
+        // it to have invited someone itself: take it out the way any account is
+        // removed, marked first and together with whoever joined under it.
+        await removeBranch({ id, ...rec }).catch(() => backend.removeOperative(id).catch(() => {}));
         throw e;
       }
       return json(201, { codename, role: rec.role, kind: rec.kind });
@@ -403,15 +497,25 @@ export function createHandler({
         circleOf(me),
         backend.dropsByRecipient(me.id).then(settleRows),
       ]);
+      const names = new Map(contacts.map((c) => [c.id, c.codename]));
+      const live = inbound.filter((d) => !d.burned_at);
+      const inviter = recruits(me);
       return json(200, {
         codename: me.codename,
         role: me.role,
         kind: me.kind,
-        contacts: contacts.map((c) => ({ codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub })),
+        can_invite: inviter,
+        contacts: contacts.map((c) => ({ codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, invited_by_me: c.mine })),
         // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
         ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename })) } : {}),
-        ...(me.role === 'handler' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.length + (await pendingInvites(me)).length } } : {}),
-        inbound_live: inbound.filter((d) => !d.burned_at).length,
+        ...(inviter && me.role !== 'admin' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {}),
+        inbound_live: live.length,
+        // Which contacts have something waiting, and since when. No drop ids:
+        // the message itself travels by text, and only its link opens it.
+        waiting: live
+          .filter((d) => names.has(d.sender))
+          .sort((a, b) => a.created_at.localeCompare(b.created_at))
+          .map((d) => ({ from: names.get(d.sender), sent_at: d.created_at, opened: Boolean(d.opened_at) })),
         transport: carrier.name,
         server_time: iso(now()),
       });
@@ -429,8 +533,8 @@ export function createHandler({
       const full = async (extra) => {
         const open = (await pendingInvites(me)).length + extra;
         if (open > MAX_PENDING_INVITES) return new HttpError(429, 'too_many', 'Too many open invitations. Cancel one first.');
-        if (me.role === 'handler' && open + (await contactsOf(me)).length > MAX_HANDLER_CIRCLE) {
-          return new HttpError(429, 'circle_full', `This account can have ${MAX_HANDLER_CIRCLE} contacts, open invitations included.`);
+        if (me.role !== 'admin' && open + (await contactsOf(me)).filter((c) => c.mine).length > MAX_HANDLER_CIRCLE) {
+          return new HttpError(429, 'circle_full', `This account can invite ${MAX_HANDLER_CIRCLE} people, open invitations included.`);
         }
         return null;
       };
@@ -463,41 +567,21 @@ export function createHandler({
       return json(200, { revoked: await backend.removeInvite(id, me.id) });
     },
 
-    // Remove a contact from the station for good (lost phone, leaked cover key).
-    // Their identity, links, pending drops and receipts are all deleted.
+    // Remove someone you invited from the station for good (lost phone, leaked
+    // passphrase). Their identity, links, pending drops and receipts are all
+    // deleted, and so is everyone they invited in turn.
     async '/operatives/retire'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (!recruits(me)) throw new HttpError(403, 'forbidden', 'This account cannot remove people.');
       const name = String(body.codename ?? '').toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      const tie = target && target.id !== me.id ? channelInfo(await backend.getChannel(me.id, target.id)) : null;
-      // A recruiter may retire a contact they recruited; the chief may also retire a handler they commissioned.
-      const contact = tie?.linked === true && target.role === 'operative';
-      const member = me.role === 'admin' && tie?.linked !== true && tie?.sponsor === me.id && (target.role === 'handler' || target.role === 'retired');
-      if (!contact && !member) throw new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      let also = 0;
-      if (member) {
-        // A handler takes their circle with them: nobody is left behind linked
-        // to no one. First the handler is marked retired, which stops them
-        // signing in and makes any enrolment still in flight undo itself (it
-        // looks at its recruiter again after filing its tie, so one that got
-        // past that look is already in the list taken below). The handler's
-        // own row goes last: if anything fails on the way, the chief still
-        // sees the handler and can retire them again.
-        if (target.role !== 'retired') {
-          const [row] = await backend.operativesByIds([target.id]);
-          const { id, ...record } = openOperative(row) ?? {};
-          if (!id || !(await backend.updateOperative(id, vault.seal('operative', id, { ...record, role: 'retired' }), row.sealed))) {
-            throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
-          }
-        }
-        for (const inv of await backend.invitesByOwner(target.id)) await backend.removeInvite(inv.id, target.id);
-        for (const c of (await contactsOf(target)).filter((x) => x.role === 'operative')) { await backend.removeOperative(c.id); also++; }
-        await backend.removeOperative(target.id);
-      } else {
-        await backend.removeOperative(target.id);
-      }
-      return json(200, { retired: target.codename, also });
+      const tie = target && target.id !== me.id ? await backend.getChannel(me.id, target.id) : null;
+      // Only the one who invited an account may remove it: never the other way
+      // round, never a contact's other contacts, and never the chief.
+      const mine = Boolean(tie) && target.role !== 'admin' && inviterOf(tie, me, target) === me.id;
+      if (!mine) throw new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
+      const removed = await removeBranch(target);
+      return json(200, { retired: target.codename, also: Math.max(0, removed - 1) }); // (another request may have removed part of it)
     },
 
     // Replace this operative's keys (moving to a passkey, changing a PIN).
@@ -546,7 +630,8 @@ export function createHandler({
       const me = await requireOperative(req, route, bodyText);
       const toName = String(body.to ?? '').toLowerCase();
       const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
-      if (!to || to.id === me.id || !(await linked(me.id, to.id))) {
+      // (an account that is being removed takes no more messages)
+      if (!to || to.id === me.id || to.role === 'retired' || !(await linked(me.id, to.id))) {
         throw new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
       }
       // The sender says which key it is about to encrypt to. If the contact
@@ -624,6 +709,21 @@ export function createHandler({
         opened_at: drop.opened_at,
         burn_deadline: drop.burn_deadline,
       });
+    },
+
+    // Who a waiting message is from and when it was sent, without opening it
+    // (no fragment is handed out and no timer starts).
+    async '/drops/peek'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const ix = dropIx(requireDropId(body));
+      const missing = new HttpError(404, 'not_found', 'No message with that id was sent to this account. It may already be deleted.');
+      const peek = await backend.getDrop(ix);
+      if (!peek || peek.recipient !== me.id) throw missing;
+      const drop = await mutateDrop(ix);
+      if (!drop || drop.recipient !== me.id || drop.burned_at) throw missing;
+      const from = await operativeById(drop.sender);
+      if (!from) throw missing;
+      return json(200, { from: from.codename, sent_at: drop.created_at, opened: Boolean(drop.opened_at) });
     },
 
     async '/drops/burn'(req, route, bodyText, body) {

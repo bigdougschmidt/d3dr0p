@@ -53,6 +53,10 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
 
   async function send(identity, route, payload, { keepalive = false, retried = false } = {}) {
     if (clockOffset === null) await health();
+    // Keys that have been wiped (signed out while this request was waiting its
+    // turn) would only produce a bad signature, and the station counts those
+    // against the codename's guessing limit. Send nothing instead.
+    if (identity?.wiped) throw new Error('Signed out before this could be sent.');
     const body = JSON.stringify(payload);
     const ts = String(Date.now() + clockOffset);
     const nonce = b64u(randomBytes(12));
@@ -175,6 +179,17 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         burnDeadline: opened.burn_deadline,
         fingerprint: fragmentFingerprint(opened.fragment),
       };
+    },
+
+    /**
+     * Who a waiting package is from and when it was sent, without opening it:
+     * no key fragment is fetched and no timer starts. This is the station's
+     * word only; the sender is proven when the package is opened.
+     */
+    async peekDrop(identity, envelopeText) {
+      const envelope = parseEnvelope(envelopeText);
+      const seen = await call(identity, '/drops/peek', { drop_id: envelope.dropId });
+      return { dropId: envelope.dropId, from: seen.from, sentAt: seen.sent_at, opened: seen.opened };
     },
 
     burnDrop: (identity, dropId, opts) => call(identity, '/drops/burn', { drop_id: dropId }, opts),

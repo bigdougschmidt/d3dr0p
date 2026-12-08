@@ -33,7 +33,8 @@ node d3dr0p.mjs enroll --invite INVITATION_CODE</code></pre>
 <pre><code>export D3DR0P_SEALS='chief=AB12 CD34 EF56 7890'</code></pre>
 
 <h2>Commands</h2>
-<pre><code>node d3dr0p.mjs whoami
+<pre><code>node d3dr0p.mjs whoami                                                   # contacts, and who has a message waiting for you
+printf '%s' "$PACKAGE" | node d3dr0p.mjs peek                             # who it is from and when it was sent; opens nothing
 printf '%s' "$MESSAGE" | node d3dr0p.mjs drop --to CODENAME --ttl 24h    # message on stdin
 printf '%s' "$PACKAGE" | node d3dr0p.mjs reveal --burn                    # encrypted text on stdin
 node d3dr0p.mjs burn DROP_ID
@@ -62,9 +63,10 @@ op.close();                                       // wipes the keys from memory<
 <thead><tr><th>Endpoint</th><th>Body</th><th>Returns</th></tr></thead>
 <tbody>
 <tr><td><code>/enroll</code></td><td><code>invite, codename, enc_pub, sig_pub</code></td><td><code>codename, role, kind</code></td></tr>
-<tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>contacts[]</code> with public keys, <code>inbound_live</code></td></tr>
+<tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>can_invite</code> (always <code>false</code> for an agent), <code>contacts[]</code> with public keys, <code>inbound_live</code>, and <code>waiting[]</code>: one entry per message waiting for you, oldest first, each with <code>from, sent_at, opened</code>. The messages themselves arrive from the sender as links; <code>waiting</code> only says whose to expect</td></tr>
 <tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code>, optional <code>to_enc_pub</code></td><td><code>drop_id, fragment, expires_at, to</code>; <code>409 stale_contact</code> if <code>to_enc_pub</code> is no longer the recipient's key (fetch <code>/whoami</code> again, check the new security code)</td></tr>
 <tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, sent_at, opened_at, burn_deadline</code>; <code>410 burned</code> once deleted</td></tr>
+<tr><td><code>/drops/peek</code></td><td><code>drop_id</code></td><td><code>from, sent_at, opened</code> for a message waiting for you. Hands out no key and starts no timer; <code>404</code> if it is gone or not yours</td></tr>
 <tr><td><code>/drops/burn</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (recipient only)</td></tr>
 <tr><td><code>/drops/recall</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (sender only)</td></tr>
 <tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, deletion time and reason</td></tr>

@@ -1,4 +1,4 @@
-// End-to-end test in real (headless) browsers: two phones, one full exchange.
+// End-to-end test in real (headless) browsers: four phones, full exchanges between them.
 // Usage: node test/e2e.mjs [screenshot-dir]
 import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
@@ -241,13 +241,14 @@ try {
   // Inside the safehouse a reveal asks for Face ID again, not the PIN.
   await click(asset.page, pasteLink);
   await field(asset.page, 'Message link').fill(`${pkgLink.slice(0, 50)}\n${pkgLink.slice(50)}`);
+  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor(); // said at once, before any PIN
   assert.equal(await field(asset.page, 'Passphrase').count(), 0, 'no passphrase is asked of a Face ID account');
   await field(asset.page, 'PIN').fill('482916'); // being signed in with the right face is not enough
   await click(asset.page, 'Open with Face ID');
   await asset.page.getByText('That is not your PIN.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
   await click(asset.page, 'Open with Face ID');
-  await asset.page.getByText('or it has already been deleted').waitFor();
+  await asset.page.locator('.notice', { hasText: 'or it has already been deleted' }).waitFor();
   await snap(asset.page, '15-already-deleted');
 
   // --- the asset leaves a package in flight; then the chief trades the long
@@ -334,10 +335,10 @@ try {
   await field(third.page, 'Repeat PIN').fill('571306');
   await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
   await click(third.page, 'Invite someone');
-  await third.page.getByText('You can add 3 more contacts').waitFor();
+  await third.page.getByText('You can invite 3 more people').waitFor();
   assert.equal(await third.page.getByRole('radio', { name: /^An organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
   await click(third.page, 'Create invitation');
-  await third.page.getByText('You can add 2 more contacts').waitFor();
+  await third.page.getByText('You can invite 2 more people').waitFor();
   assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{24}$/);
   await snap(third.page, '15f-organizer-invites');
   // the chief sees the organizer on the invite screen, not among their contacts
@@ -347,6 +348,97 @@ try {
   await chief.page.getByRole('heading', { name: 'Organizers' }).waitFor();
   await chief.page.locator('.person', { hasText: 'grey-heron' }).waitFor();
   await click(chief.page, 'Back');
+
+  // --- a contact invites someone of their own, and then has two people to tell apart
+  await click(asset.page, 'Invite');
+  await asset.page.getByText('You can invite 3 more people').waitFor();
+  assert.equal(await asset.page.getByRole('radio', { name: /^An organizer/ }).count(), 0, 'only the admin invites organizers');
+  assert.equal(await asset.page.locator('.person').count(), 0, 'the person who invited you is not yours to remove');
+  await click(asset.page, 'Create invitation');
+  const finchLink = await linkShown(asset.page);
+  await snap(asset.page, '15g-contact-invites');
+  const fourth = await phone('finch');
+  await fourth.page.goto(finchLink);
+  await fourth.page.getByText('Your invitation is ready.').waitFor();
+  await field(fourth.page, 'Username').fill('amber-finch');
+  await field(fourth.page, 'PIN').fill('604815');
+  await field(fourth.page, 'Repeat PIN').fill('604815');
+  await withFaceId(fourth.page, 'Create account', home(fourth.page));
+  // the new person and the admin each write to the same contact
+  const send = async (page, to, text) => {
+    await writeTo(page, to);
+    await field(page, 'Your message').fill(text);
+    await click(page, 'Encrypt message');
+    await page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+    const link = await linkShown(page);
+    await click(page, 'Done');
+    await home(page).waitFor();
+    return link;
+  };
+  const finchMsg = await send(fourth.page, 'velvet-otter', 'Hello from the finch.');
+  const heronMsg = await send(chief.page, 'velvet-otter', 'And one from the heron.');
+  assert.equal(await chief.page.getByRole('button', { name: /amber-finch/ }).count(), 0, 'a contact of your contact is not your contact');
+
+  // the home screen lists both contacts and says who has written
+  await click(asset.page, 'Back');
+  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
+  await asset.page.locator('.info', { hasText: 'You have 2 new messages, from amber-finch and night-heron.' }).waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 2);
+  assert.equal(await asset.page.locator('.contact-new').count(), 2);
+  await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText(/^New message for you, sent today, \d/).waitFor();
+  await asset.page.locator('.contact', { hasText: 'night-heron' }).getByText(/^Your last message: read today, \d/).waitFor();
+  await snap(asset.page, '15h-home-two-contacts');
+  // tapping the link from a text says who it is from before anything is opened
+  await asset.page.evaluate((hash) => { location.hash = hash; }, `#${finchMsg.split('#')[1]}`);
+  await asset.page.getByText('to open the message from your link').waitFor();
+  await asset.page.locator('.from', { hasText: 'amber-finch' }).getByText(/^Sent today, \d/).waitFor();
+  await snap(asset.page, '15i-open-shows-sender');
+  await field(asset.page, 'PIN').fill(PIN.asset);
+  await click(asset.page, 'Open with Face ID');
+  await asset.page.getByText('Hello from the finch.').waitFor();
+  await asset.page.locator('.from', { hasText: 'amber-finch' }).waitFor();
+  // the reply goes to whoever wrote, not to the other contact
+  await click(asset.page, 'Reply');
+  await asset.page.getByText('To amber-finch.').waitFor();
+  await field(asset.page, 'Your message').fill('Finch, got it.');
+  await click(asset.page, 'Encrypt message');
+  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  await click(asset.page, 'Done');
+  // one message is still waiting, and the list says whose
+  await asset.page.locator('.info', { hasText: 'night-heron sent you a message today' }).waitFor();
+  assert.equal(await asset.page.locator('.contact-new').count(), 1);
+  await asset.page.locator('.contact-new', { hasText: 'night-heron' }).waitFor();
+  await asset.page.locator('.contact', { hasText: 'amber-finch' }).getByText('Your last message: not read yet').waitFor();
+  await snap(asset.page, '15j-home-one-waiting');
+  // the sender sees the same thing from the other side
+  await fourth.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // as when the phone is picked up again
+  await fourth.page.locator('.info', { hasText: 'velvet-otter sent you a message today' }).waitFor();
+  // a pasted link names its sender too
+  await click(asset.page, pasteLink);
+  await field(asset.page, 'Message link').fill(heronMsg);
+  await asset.page.locator('.from', { hasText: 'night-heron' }).waitFor();
+  await field(asset.page, 'PIN').fill(PIN.asset);
+  await click(asset.page, 'Open with Face ID');
+  await asset.page.getByText('And one from the heron.').waitFor();
+  await click(asset.page, 'Delete');
+  await asset.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
+  await click(asset.page, 'Done');
+  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
+  assert.equal(await asset.page.locator('.contact-new').count(), 0);
+  assert.equal(await asset.page.locator('.info').count(), 0);
+  // each account removes only the people it invited
+  await fourth.ctx.close();
+  await click(asset.page, 'Invite');
+  await asset.page.getByRole('heading', { name: 'People you invited' }).waitFor();
+  assert.equal(await asset.page.locator('.person').count(), 1);
+  await asset.page.locator('.person', { hasText: 'amber-finch' }).getByRole('button', { name: 'Remove' }).click();
+  await snap(asset.page, '15k-remove');
+  await click(asset.page, 'Tap again to remove');
+  await asset.page.getByText('amber-finch was removed.').waitFor();
+  await asset.page.getByText('You can invite 3 more people').waitFor();
+  await click(asset.page, 'Back');
+  await asset.page.getByRole('button', { name: 'New message to night-heron' }).waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 0, 'back to one contact, and the single button');
 
   // --- the asset changes PIN: old PIN dead, new PIN works, same passkey
   await home(asset.page).waitFor();
@@ -374,6 +466,7 @@ try {
   // --- once signed in, three wrong PINs sign you out; the next guess is the server's to count
   await click(asset.page, pasteLink);
   await field(asset.page, 'Message link').fill(thirdLink);
+  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor();
   for (const guess of ['482916', '482917']) {
     await field(asset.page, 'PIN').fill(guess);
     await click(asset.page, 'Open with Face ID');
@@ -391,6 +484,7 @@ try {
   // (last passkey step of the test: the emulated sensor stays refused afterwards)
   await click(asset.page, pasteLink);
   await field(asset.page, 'Message link').fill(thirdLink);
+  await asset.page.locator('.info', { hasText: 'or it has already been deleted' }).waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
   await asset.faceId(false);
   await click(asset.page, 'Open with Face ID');
@@ -426,13 +520,14 @@ try {
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
 
   // --- only ash-free, encrypted rows are left on the server
-  assert.equal(backend._tables.drops.size, 3, 'only unshredded receipts remain: the reply, the destroyed drop, the last drop');
+  assert.equal(backend._tables.drops.size, 4, 'only unshredded receipts remain: the reply, the destroyed drop, and two messages read and deleted; the removed contact took theirs along');
   // the browser logs the refusals this test provokes on purpose: two wrong
-  // logins on each phone, one burned package, one drop sealed for a stale key
+  // logins on each phone, one burned package, one drop sealed for a stale key,
+  // and three pasted links to messages that are already gone
   const expected = [/(chief|asset) console error: .* 401 /, /asset console error: .* 40[49] /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 6);
+  assert.equal(problems.length, 9);
   console.log('e2e: all checks passed');
 } finally {
   await browser.close();

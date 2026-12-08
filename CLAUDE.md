@@ -13,7 +13,7 @@ Standing instructions from the owner. They apply to every change.
 ## Commands
 
 - `npm ci` then `npm test` (protocol tests, in-memory backend)
-- `npm run test:e2e` (builds, then runs three emulated phones through a full exchange; Playwright is expected to be available globally)
+- `npm run test:e2e` (builds, then runs four emulated phones through full exchanges; Playwright is expected to be available globally)
 - `npm run build` writes `dist/` (Vercel) and `supabase/functions/api/index.ts` (Edge Function bundle, generated, committed so deploys are reproducible)
 - `npm run dev` serves the built app locally with an in-memory station and prints a founder invitation
 

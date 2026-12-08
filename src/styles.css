@@ -101,7 +101,7 @@ textarea.input { resize: vertical; min-height: 6rem; }
 .input.masked { -webkit-text-security: disc; text-security: disc; font-family: var(--mono); letter-spacing: 0.12em; }
 .input::placeholder { color: var(--dim); opacity: 0.7; }
 .input:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; border-color: var(--text); }
-.btn:focus-visible, .link:focus-visible, .chip:focus-visible, .pick:focus-visible, .choice:focus-visible, .bar-home:focus-visible, summary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.btn:focus-visible, .link:focus-visible, .chip:focus-visible, .choice:focus-visible, .bar-home:focus-visible, summary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
 .meter { height: 3px; background: var(--line); border-radius: 2px; overflow: hidden; margin-top: -0.6rem; }
 .meter span { display: block; height: 100%; background: var(--dim); transition: width 0.2s; }
 .meter-ok span { background: var(--ok); }
@@ -137,14 +137,22 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 .info { margin: 0; padding: 0.75rem 0.9rem; border-radius: 10px; background: var(--tint); font-size: 0.9375rem; }
 
 /* ---- home ---- */
-.picks { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
-.pick { display: flex; align-items: center; justify-content: space-between; gap: 1rem; width: 100%; min-height: 3.5rem; padding: 0.7rem 0; background: none; border: 0; border-bottom: 1px solid var(--line); text-align: left; cursor: pointer; }
-.pick-name { font-size: 1.0625rem; font-weight: 600; overflow-wrap: anywhere; }
-.pick-name small { display: block; font-size: 0.8125rem; font-weight: 400; color: var(--dim); }
-.pick-go { flex: none; color: var(--dim); font-size: 0.9375rem; }
 .codes summary { min-height: 2.75rem; padding: 0.6rem 0; font-size: 1rem; cursor: pointer; }
 .codes .hint { margin-bottom: 0.6rem; }
 .code { font-family: var(--mono); font-size: 0.875rem; }
+
+/* ---- contacts on the home screen ---- */
+.contacts { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
+.contact { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; min-height: 3.75rem; padding: 0.7rem 0; border-bottom: 1px solid var(--line); }
+.contact-who { min-width: 0; display: flex; flex-direction: column; gap: 0.1rem; }
+.contact-name { font-size: 1.0625rem; font-weight: 600; overflow-wrap: anywhere; }
+.contact-who small { font-size: 0.8125rem; color: var(--dim); }
+.contact-who .contact-fresh { color: var(--text); font-weight: 600; }
+.contact-new .contact-name::before { content: ""; display: inline-block; width: 0.55rem; height: 0.55rem; margin-right: 0.45rem; border-radius: 50%; background: var(--red); vertical-align: 0.08em; }
+.contact .btn { flex: none; white-space: nowrap; }
+.contact-none { padding: 0.9rem 0; }
+.info strong { font-weight: 700; overflow-wrap: anywhere; }
+p.from { font-size: 1rem; }
 
 /* ---- choices ---- */
 .chips { display: flex; border: 1px solid var(--edge); border-radius: 10px; overflow: hidden; }

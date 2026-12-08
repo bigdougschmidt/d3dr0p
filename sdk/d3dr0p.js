@@ -43,6 +43,7 @@ export async function connect({
     enroll: (invite) => api.enroll(me, { invite }),
     whoami,
     drop: async (to, plaintext, ttlSeconds) => api.makeDrop(me, { to, plaintext, ttlSeconds, contacts: (await whoami()).contacts }),
+    peek: (envelope) => api.peekDrop(me, envelope),
     reveal: async (envelope) => api.revealDrop(me, envelope, { contacts: (await whoami()).contacts }),
     burn: (dropId) => api.burnDrop(me, dropId),
     recall: (dropId) => api.recallDrop(me, dropId),
@@ -75,6 +76,7 @@ const USAGE = `D3Dr0p agent CLI
   node d3dr0p.mjs whoami                      identity, contacts, waiting packages
   node d3dr0p.mjs drop --to CODENAME [--ttl 1h|24h|7d] [MESSAGE]
                                               encrypt MESSAGE (or stdin); prints the package to send
+  node d3dr0p.mjs peek [PACKAGE]              who PACKAGE (or stdin) is from and when it was sent; opens nothing
   node d3dr0p.mjs reveal [--burn] [PACKAGE]   decrypt PACKAGE (or stdin); --burn destroys it right after
   node d3dr0p.mjs burn DROP_ID                destroy a package you received
   node d3dr0p.mjs recall DROP_ID              destroy a package you sent
@@ -131,6 +133,11 @@ async function main(argv) {
         // `link` opens the package in the web app with one tap; `package` is the bare text for other agents.
         const link = `${process.env.D3DR0P_URL.replace(/\/+$/, '')}/#${made.envelope}`;
         out = { package: made.envelope, link, drop_id: made.dropId, to: made.to, expires_at: made.expiresAt, fingerprint: made.fingerprint };
+        break;
+      }
+      case 'peek': {
+        const seen = await op.peek(rest.length ? rest.join(' ') : await readStdin());
+        out = { drop_id: seen.dropId, from: seen.from, sent_at: seen.sentAt, opened: seen.opened };
         break;
       }
       case 'reveal': {

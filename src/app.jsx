@@ -22,8 +22,12 @@ const PUBLIC_VIEWS = ['gate', 'enlist'];
 const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
 /** A private copy of an identity's keys, for one operation that must outlive a lock. */
 const copyIdentity = (id) => ({ ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice() });
-/** The admin and organizers (role "handler") can invite people; everyone else cannot. */
-const recruits = (me) => me.role === 'admin' || me.role === 'handler';
+const HOME_REFRESH_MS = 30 * 1000; // how often the home screen asks whether a message has arrived or been read
+const FIND_FROM = 7; // with this many contacts, the home screen offers a search field
+/** People can invite, AI agents cannot; the server says which. (A server from before it said so let the admin and organizers invite.) */
+const recruits = (me) => me.can_invite ?? (me.role === 'admin' || me.role === 'handler');
+/** "ada", "ada and ben", "ada, ben and cy". */
+const listNames = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 const SafariNote = () => (OTHER_IOS_BROWSER
   ? <p class="info">{UNLOCK} sign-in works best in Safari. If it fails here, open this page in Safari.</p>
   : null);
@@ -190,8 +194,9 @@ export function App() {
     setView(next ?? (pendingRef.current ? { name: 'retrieve', auto: true } : { name: 'home' }));
   };
   const refreshMe = async () => {
-    const me = await api.whoami(session.identity);
-    setSession((s) => (s ? { ...s, me } : s));
+    const identity = session.identity;
+    const me = await api.whoami(identity);
+    setSession((s) => (s && s.identity === identity ? { ...s, me } : s)); // never onto a later sign-in
     return me;
   };
   // True while the safehouse is open; with an identity, only while that same
@@ -217,7 +222,11 @@ export function App() {
   };
   const scrubReveal = () => setView((v) => (v.name === 'revealed' ? { ...v, drop: { ...v.drop, plaintext: '' } } : v));
   const clearPending = () => setPending(null);
-  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending, rekey, proofFailed, proofPassed };
+  /** A message has just been opened: it is no longer waiting, whatever the last answer from the server said. */
+  const markRead = (from, sentAt) => setSession((s) => (s
+    ? { ...s, me: { ...s.me, waiting: (s.me.waiting ?? []).filter((w) => !(w.from === from && w.sent_at === sentAt)) } }
+    : s));
+  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, pending, clearPending, markRead, rekey, proofFailed, proofPassed };
   const shown = !session && !PUBLIC_VIEWS.includes(view.name) ? 'gate' : view.name; // never a blank or stale screen when locked
 
   let screen;
@@ -535,13 +544,66 @@ function Enlist({ invite: initial, onDone, onBack }) {
   );
 }
 
-function Home({ session, go, refreshMe, pending }) {
+/** What became of the last message sent to a contact, if that is still worth a line. */
+function sentNote(d) {
+  if (!d) return null;
+  if (d.status === 'live') return 'Your last message: not read yet';
+  if (d.opened_at) return `Your last message: read ${when(d.opened_at)}`;
+  return null;
+}
+
+function Home({ session, go, lock, refreshMe, alive, pending }) {
   const { me } = session;
   const { error, run } = useAction();
-  useEffect(() => { run(refreshMe); }, []);
+  const [sent, setSent] = useState(null); // messages this account sent, newest first
+  const [find, setFind] = useState('');
+  useEffect(() => {
+    const identity = session.identity;
+    let loading = false;
+    const load = async () => {
+      if (loading || !alive(identity)) return; // one at a time: refreshes never pile up behind a slow one
+      loading = true;
+      try {
+        await refreshMe();
+        if (!alive(identity)) return; // signed out meanwhile: ask nothing more
+        const list = (await api.receipts(identity)).sent;
+        if (alive(identity)) setSent(list);
+      } catch (e) {
+        // The server no longer takes these keys: the PIN was changed on another
+        // device, the account was removed, or sign-in is blocked for a while.
+        // Asking again would only count as more wrong tries, so stop here.
+        if (e instanceof ApiError && e.code === 'unauthorized' && alive(identity)) {
+          lock('Signed out because the server did not accept this sign-in. If you changed your PIN on another device, use the new one. Otherwise wait a few minutes and sign in again.');
+          return;
+        }
+        throw e;
+      } finally { loading = false; }
+    };
+    run(load);
+    // Keep the list current while it is on screen: a message may arrive, or one of yours may be read.
+    const quiet = () => { if (!document.hidden) load().catch(() => {}); };
+    const timer = setInterval(quiet, HOME_REFRESH_MS);
+    document.addEventListener('visibilitychange', quiet);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', quiet);
+    };
+  }, []);
   const inviter = recruits(me);
   const has = me.contacts.length > 0;
-  const waiting = me.inbound_live;
+  const only = me.contacts.length === 1 ? me.contacts[0] : null;
+
+  // Messages waiting to be read, by sender. The server lists who and when; the
+  // message itself is in the link that person sent by text.
+  const fresh = (me.waiting ?? []).filter((w) => !w.opened);
+  const newFrom = (name) => fresh.filter((w) => w.from === name);
+  const senders = [...new Set(fresh.map((w) => w.from))];
+  const lastSent = (name) => (sent ?? []).find((d) => d.to === name);
+  const wanted = find.trim().toLowerCase();
+  const shown = me.contacts
+    .filter((c) => !wanted || c.codename.includes(wanted))
+    .map((c) => ({ ...c, fresh: newFrom(c.codename) }))
+    .sort((a, b) => (b.fresh.length > 0) - (a.fresh.length > 0)); // whoever has written to you comes first
 
   return (
     <section class="screen">
@@ -554,26 +616,65 @@ function Home({ session, go, refreshMe, pending }) {
         </p>
       )}
       <Notice>{error}</Notice>
-      {pending
-        ? <Btn onClick={() => go('retrieve')}>Open the message from your link</Btn>
-        : waiting > 0 && (
-          <p class="info">
-            {waiting === 1 ? 'You have an unread message.' : `You have ${waiting} unread messages.`} Tap the link in your texts to open it.
-          </p>
-        )}
-      {me.contacts.length === 1 && (
-        <Btn kind={pending ? 'secondary' : 'primary'} onClick={() => go('compose', { to: me.contacts[0].codename })}>
-          {`New message to ${me.contacts[0].codename}`}
-        </Btn>
+      {pending && <Btn onClick={() => go('retrieve')}>Open the message from your link</Btn>}
+      {!pending && fresh.length === 1 && (
+        <p class="info" role="status">
+          <strong>{fresh[0].from}</strong> sent you a message {when(fresh[0].sent_at)}. To read it, tap the link they texted you.
+        </p>
+      )}
+      {!pending && fresh.length > 1 && (
+        <p class="info" role="status">
+          You have {fresh.length} new messages, from <strong>{listNames(senders)}</strong>. To read one, tap the link that person texted you.
+        </p>
+      )}
+      {only && (
+        <>
+          <Btn kind={pending ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
+            {`New message to ${only.codename}`}
+          </Btn>
+          {sentNote(lastSent(only.codename)) && <p class="hint">{sentNote(lastSent(only.codename))}</p>}
+        </>
       )}
       {me.contacts.length > 1 && (
-        <div class="picks">
-          {me.contacts.map((c) => (
-            <button type="button" class="pick" key={c.codename} onClick={() => go('compose', { to: c.codename })}>
-              <span class="pick-name">{c.codename}{c.kind === 'agent' && <small>AI agent</small>}</span>
-              <span class="pick-go">New message</span>
-            </button>
-          ))}
+        <div class="group">
+          <h2 class="section">Your contacts</h2>
+          {me.contacts.length >= FIND_FROM && (
+            <input
+              class="input"
+              type="search"
+              aria-label="Find a contact"
+              placeholder="Find a contact"
+              value={find}
+              onInput={(e) => setFind(e.currentTarget.value)}
+              autocomplete="off"
+              autocapitalize="none"
+              spellcheck={false}
+              maxLength={24}
+            />
+          )}
+          <div class="contacts">
+            {shown.map((c) => {
+              const note = sentNote(lastSent(c.codename));
+              return (
+                <div class={`contact ${c.fresh.length ? 'contact-new' : ''}`} key={c.codename}>
+                  <div class="contact-who">
+                    <span class="contact-name">{c.codename}</span>
+                    {c.kind === 'agent' && <small>AI agent</small>}
+                    {c.fresh.length > 0 && (
+                      <small class="contact-fresh">
+                        {c.fresh.length === 1 ? `New message for you, sent ${when(c.fresh[0].sent_at)}` : `${c.fresh.length} new messages for you`}
+                      </small>
+                    )}
+                    {note && <small>{note}</small>}
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-small" aria-label={`New message to ${c.codename}`} onClick={() => go('compose', { to: c.codename })}>
+                    New message
+                  </button>
+                </div>
+              );
+            })}
+            {shown.length === 0 && <p class="hint contact-none">No contact with that name.</p>}
+          </div>
         </div>
       )}
       {has ? (
@@ -594,7 +695,7 @@ function Home({ session, go, refreshMe, pending }) {
         <details class="codes">
           <summary>Security codes</summary>
           <p class="hint">
-            To be sure nobody is in the middle, compare these with your contact in person or on a call. Both of
+            To be sure nobody is in the middle, compare these with each contact in person or on a call. Both of
             you should see the same code next to each name.
           </p>
           <dl class="rows">
@@ -693,10 +794,30 @@ function Sealed({ go, drop }) {
   );
 }
 
-function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto, proofFailed, proofPassed }) {
+function Retrieve({ session, go, openDropRef, alive, pending, clearPending, markRead, auto, proofFailed, proofPassed }) {
   const [pkg, setPkg] = useState(pending ?? '');
   const [key, setKey] = useState('');
+  const [seen, setSeen] = useState(null); // { from, sentAt } once the server has said who the link is from, or { gone } if it is no longer there
   const { busy, error, run } = useAction();
+
+  // Ask who the link is from and when it was sent. This opens nothing and
+  // starts no timer; the sender is proven only when the message is opened.
+  useEffect(() => {
+    setSeen(null);
+    const text = pkg.trim();
+    if (auto || !text) return undefined; // signing in from a link opens it at once
+    try { parseEnvelope(text); } catch { return undefined; }
+    const identity = session.identity;
+    let current = true;
+    const timer = setTimeout(() => {
+      if (!alive(identity)) return;
+      api.peekDrop(identity, text).then(
+        (s) => { if (current && alive(identity)) setSeen(s); },
+        (e) => { if (current && e instanceof ApiError && e.code === 'not_found') setSeen({ gone: explain(e) }); }, // say so before a PIN is asked for
+      );
+    }, 300);
+    return () => { current = false; clearTimeout(timer); };
+  }, [pkg]);
 
   /** Fetch the key fragment (the delete timer starts here), decrypt, show. `signer` holds the keys to use. */
   const open = async (signer, text) => {
@@ -718,6 +839,7 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
     }
     openDropRef.current = drop.dropId;
     clearPending();
+    markRead(drop.from, drop.sentAt);
     setPkg(''); setKey('');
     go('revealed', { drop });
   };
@@ -775,6 +897,13 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
       </p>
       {!pending && (
         <Field label="Message link" value={pkg} onInput={setPkg} multiline rows={4} mono maxLength={8000} action={<PasteButton onPaste={setPkg} />} />
+      )}
+      {seen?.gone && !error && <p class="info" role="status">{seen.gone}</p>}
+      {seen?.from && session.me.contacts.some((c) => c.codename === seen.from) && (
+        <p class="from" role="status">
+          From <strong>{seen.from}</strong>
+          <small>Sent {when(seen.sentAt)}</small>
+        </p>
       )}
       {session.passkey
         ? <Field label="PIN" value={key} onInput={setKey} masked numeric maxLength={MAX_PIN + 4} onEnter={reveal} />
@@ -928,12 +1057,12 @@ function Ledger({ session, go }) {
 }
 
 const INVITE_KINDS = {
-  person: ['A contact', 'The two of you can message each other.'],
+  person: ['A contact', 'The two of you can message each other. They can invite people of their own.'],
   agent: ['An AI agent', 'A program you can message. Whoever runs it sets it up.'],
-  handler: ['An organizer', 'Gets an account of their own and can invite up to three contacts. You cannot message them or see who they invite.'],
+  handler: ['An organizer', 'Gets an account of their own and can invite up to three people. You cannot message them or see who they invite.'],
 };
 
-function Recruit({ session, go, refreshMe }) {
+function Recruit({ session, go, refreshMe, alive }) {
   const { me } = session;
   const admin = me.role === 'admin';
   const [retiring, setRetiring] = useState('');
@@ -941,6 +1070,7 @@ function Recruit({ session, go, refreshMe }) {
   const [label, setLabel] = useState('');
   const [fresh, setFresh] = useState(null);
   const [pending, setPending] = useState([]);
+  const [removed, setRemoved] = useState('');
   const { busy, error, run } = useAction();
   const reload = async () => {
     setPending((await api.listInvites(session.identity)).invites);
@@ -954,8 +1084,33 @@ function Recruit({ session, go, refreshMe }) {
     await reload();
   });
   const retire = (codename) => (retiring === codename
-    ? run(async () => { await api.retireOperative(session.identity, codename); setRetiring(''); await refreshMe(); })
-    : setRetiring(codename));
+    ? run(async () => {
+      setRemoved('');
+      const identity = session.identity;
+      // A large group goes in several requests; keep going until the server says it is done.
+      let res;
+      let runs = 0;
+      while (!res) {
+        try {
+          res = await api.retireOperative(identity, codename);
+        } catch (e) {
+          // (once it is under way, "no such contact" means another request finished the job)
+          if (runs > 0 && e instanceof ApiError && e.code === 'no_such_contact') { res = { also: 0 }; break; }
+          if (!(e instanceof ApiError && e.code === 'more_to_remove') || ++runs >= 12) throw e;
+          if (!alive(identity)) return;
+        }
+      }
+      if (!alive(identity)) return;
+      setRetiring('');
+      setRemoved(runs > 0
+        ? `${codename} was removed, and so was everyone they invited.`
+        : res.also > 0
+          ? `${codename} was removed, and so ${res.also === 1 ? 'was the one person' : `were the ${res.also} people`} they invited.`
+          : `${codename} was removed.`);
+      await refreshMe();
+    })
+    : (setRemoved(''), setRetiring(codename)));
+  const mine = me.contacts.filter((c) => c.invited_by_me ?? true);
   const link = fresh && `${location.origin}/#join=${fresh.code}`;
   const agentSetup = fresh && [
     `curl -fsSO ${location.origin}/agent/d3dr0p.mjs`,
@@ -982,8 +1137,8 @@ function Recruit({ session, go, refreshMe }) {
       {left !== null && (
         <p class="hint">
           {left > 0
-            ? `You can add ${left} more ${left === 1 ? 'contact' : 'contacts'} (${me.circle.max} in total, counting open invitations).`
-            : 'You have no places left. Remove a contact or cancel an invitation first.'}
+            ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'} (${me.circle.max} in total, counting open invitations).`
+            : `You have invited ${me.circle.max} people, which is the limit. Remove someone you invited or cancel an invitation first.`}
         </p>
       )}
       <Field label="Note for yourself (optional)" value={label} onInput={setLabel} maxLength={40} hint="Only you see this. Don't use real names." />
@@ -1017,11 +1172,12 @@ function Recruit({ session, go, refreshMe }) {
           </div>
         </div>
       )}
-      {me.contacts.length > 0 && (
+      {removed && <p class="info" role="status">{removed}</p>}
+      {mine.length > 0 && (
         <div class="group">
-          <h2 class="section">Your contacts</h2>
+          <h2 class="section">People you invited</h2>
           <div class="people">
-            {me.contacts.map((c) => (
+            {mine.map((c) => (
               <div class="person" key={c.codename}>
                 <span>{c.codename}{c.kind === 'agent' && <small>AI agent</small>}</span>
                 <button type="button" class="link link-danger" onClick={() => retire(c.codename)}>
@@ -1030,7 +1186,10 @@ function Recruit({ session, go, refreshMe }) {
               </div>
             ))}
           </div>
-          <p class="hint">Removing someone deletes their account and any unread messages between you. Do this if their phone is lost, then send them a new invitation.</p>
+          <p class="hint">
+            Removing someone deletes their account, any unread messages between you, and everyone they invited.
+            Do this if their phone is lost, then send them a new invitation.
+          </p>
         </div>
       )}
       {admin && (me.members ?? []).length > 0 && (

@@ -19,11 +19,18 @@ Nobody signs up on their own; every member arrives through a one-time invitation
 
 | Role | How they get in | Can invite | Can exchange messages with |
 | --- | --- | --- | --- |
-| **Admin** (one, the owner) | The founder invitation, set as a Supabase secret | Contacts for themselves, and **organizers** | Their own contacts |
-| **Organizer** | An organizer invitation from the admin | Up to three contacts of their own (open invitations count) | Their own contacts |
-| **Member** (person or AI agent) | A contact invitation from the admin or a organizer | Nobody | Whoever invited them |
+| **Admin** (one, the owner) | The founder invitation, set as a Supabase secret | Any number of contacts for themselves, and **organizers** | Their own contacts |
+| **Organizer** | An organizer invitation from the admin | Up to three contacts of their own | Their own contacts (not the admin) |
+| **Member**, a person | A contact invitation from anyone who can invite | Up to three contacts of their own | Whoever invited them, and the people they invited |
+| **Member**, an AI agent | An agent invitation from anyone who can invite | Nobody | Whoever invited them |
 
-An organizer and the admin are not contacts: neither can send the other a message, and the app never shows the admin who an organizer brings in. The admin sees only the usernames of the organizers they invited and can remove them, which also removes everyone that organizer invited (the admin is told how many). Whoever runs the server, holding the database and the master key, can still work out usernames and who is tied to whom; never a message. The admin and organizers can remove the contacts they invited themselves.
+The limit of three counts open invitations as well as people who have joined. Invitations go five deep at most (the admin's contacts are level one); someone at the fifth level can message but not invite.
+
+Contacts come in pairs. Being invited ties you to the one person who invited you, not to their other contacts: if ada invites ben and cy, ben and cy cannot message each other, and the app shows neither of them the other. (It is not a secret that a username exists: anyone who can invite can find out whether a username is taken by trying to sign up with it, ten tries per 15 minutes.) The home screen lists your contacts, marks the ones who have a message waiting for you (the server says who and when; the message itself is in the link they texted), and shows whether your last message to each was read.
+
+Only the person who invited an account can remove it, and removing it also removes everyone that account invited, and everyone they invited in turn (the remover is told how many). So the admin can take down any branch from its root, and nobody can remove the person who invited them. A very large branch is removed over more than one request (the app keeps going until it is done); every account in it is locked out as soon as the removal reaches it.
+
+An organizer and the admin are not contacts: neither can send the other a message, and the app never shows the admin who an organizer, or anyone else, brings in. The admin sees only the usernames of their own contacts and of the organizers they invited. Whoever runs the server, holding the database and the master key, can still work out usernames and who is tied to whom; never a message.
 
 ## Security model
 

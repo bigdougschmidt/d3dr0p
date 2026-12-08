@@ -6,8 +6,9 @@ import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
 import { createVault } from '../server/vault.js';
 import { createClient, ApiError } from '../core/client.js';
+import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import {
-  deriveIdentity, deriveIdentityFromPasskey, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop,
+  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop,
   signRequest, b64u, publicIdentity,
 } from '../core/crypto.js';
 
@@ -22,6 +23,10 @@ const handler = createHandler({ backend, masterSecret, founderInvite, now: () =>
 const storedDrop = (dropId) => {
   const row = backend._tables.drops.get(vault.index('drop', dropId));
   return row ? vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`) : null;
+};
+const storedOperative = (id) => {
+  const row = backend._tables.operatives.get(id);
+  try { return row ? vault.open('operative', id, row.sealed) : null; } catch { return null; }
 };
 const station = vault.index('station', 'id').slice(0, 16);
 /** Send a hand-built signed request straight to the handler. */
@@ -75,7 +80,7 @@ test('identity is deterministic and passphrase rules are enforced', async () => 
   await assert.rejects(deriveIdentity('okname', 'short'), /at least 40/);
 });
 
-test('invitations: single use, admin only, bad codes rejected', async () => {
+test('invitations: single use, people only, bad codes rejected', async () => {
   asset = await deriveIdentity(names.asset, phrase('asset'));
   await rejects(client.enroll(asset, { invite: 'not-a-real-invite-code-0000' }), 403, 'invalid_invite');
   if (adminInvite) await rejects(client.enroll(asset, { invite: adminInvite }), 403, 'invalid_invite');
@@ -84,13 +89,17 @@ test('invitations: single use, admin only, bad codes rejected', async () => {
   assert.equal((await client.enroll(asset, { invite: inv.code })).role, 'operative');
   const mole = await deriveIdentity(names.mole, phrase('mole'));
   await rejects(client.enroll(mole, { invite: inv.code }), 403, 'invalid_invite');
-  await rejects(client.createInvite(asset, {}), 403, 'forbidden');
   const imposter = await deriveIdentity(names.asset, phrase('imposter'));
   const inv2 = await client.createInvite(chief, { kind: 'agent' });
   await rejects(client.enroll(imposter, { invite: inv2.code }), 409, 'codename_taken');
   // the failed attempt must not have spent the invitation
   bot = await deriveIdentity(names.bot, phrase('bot'));
   assert.equal((await client.enroll(bot, { invite: inv2.code, kind: 'agent' })).kind, 'agent');
+  // people can invite; AI agents cannot
+  await rejects(client.createInvite(bot, {}), 403, 'forbidden');
+  await rejects(client.retireOperative(bot, names.chief), 403, 'forbidden');
+  assert.equal((await client.whoami(bot)).can_invite, false);
+  assert.equal((await client.whoami(asset)).can_invite, true);
 });
 
 test('authentication: wrong cover key, unknown codename, stale and tampered requests', async () => {
@@ -539,7 +548,8 @@ test('key rotation races: one of two rivals wins; a drop slipped in under the ol
 
 test('the chief can retire an operative; everything about them is removed', { skip: remote && 'local only' }, async () => {
   await client.makeDrop(chief, { to: names.bot, plaintext: 'last orders' });
-  await rejects(client.retireOperative(asset, names.bot), 403, 'forbidden');
+  await rejects(client.retireOperative(asset, names.bot), 404, 'no_such_contact');
+  await rejects(client.retireOperative(asset, names.chief), 404, 'no_such_contact');
   await rejects(client.retireOperative(chief, names.chief), 404);
   assert.equal((await client.retireOperative(chief, names.bot)).retired, names.bot);
   await rejects(client.whoami(bot), 401, 'unauthorized');
@@ -592,8 +602,7 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   await client.burnDrop(wren, d.dropId);
 
   // who may retire whom
-  await rejects(client.createInvite(wren), 403, 'forbidden');
-  await rejects(client.retireOperative(wren, 'hawk-zulu'), 403, 'forbidden');
+  await rejects(client.retireOperative(wren, 'hawk-zulu'), 404, 'no_such_contact');
   await rejects(client.retireOperative(chief, 'wren-zulu'), 404, 'no_such_contact');
   await rejects(client.retireOperative(hawk, names.chief), 404, 'no_such_contact');
   const other = await client.createInvite(chief, { grant: 'handler' });
@@ -633,7 +642,7 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   assert.ok((await client.whoami(chief)).members.some((m) => m.codename === 'hawk-zulu'), 'still on the roster, to be retired again');
   // (a recruit arriving in the middle of it does not stay)
   await rejects(client.enroll(await pk('late-zulu'), { invite: spare.code }), 403, 'invalid_invite');
-  assert.equal((await client.whoami(wren)).codename, 'wren-zulu', 'the circle is still there until the retirement is finished');
+  await rejects(client.whoami(wren), 401, 'unauthorized'); // everyone under the handler is locked out with them
   tick(16 * 60e3);
 
   // the chief retires the handler: the handler, their circle and their open invitations all go
@@ -648,5 +657,282 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   for (const table of Object.values(backend._tables)) {
     for (const row of table.values()) assert.ok(!/zulu|handler|sponsor|grant/.test(JSON.stringify(row)));
   }
+  tick(16 * 60e3);
+});
+
+test('everyone can invite: chains of contacts, who may remove whom, and who has a message waiting', { skip: remote && 'local only' }, async () => {
+  const pk = (name) => deriveIdentityFromPasskey(name, randomBytes(32), '482913');
+  const join = async (inviter, name, opts) => {
+    const who = await pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
+    return who;
+  };
+  const namesOf = async (who) => (await client.whoami(who)).contacts.map((c) => c.codename);
+
+  // the chief invites ada; ada, a plain contact, invites people of her own
+  const ada = await join(chief, 'ada-zulu');
+  await rejects(client.createInvite(ada, { grant: 'handler' }), 403, 'forbidden');
+  const ben = await join(ada, 'ben-zulu');
+  const cy = await join(ada, 'cy-zulu', { kind: 'agent' });
+  const open = await client.createInvite(ada);
+  await rejects(client.createInvite(ada), 429, 'circle_full');
+  const adaView = await client.whoami(ada);
+  assert.deepEqual(adaView.circle, { max: 3, used: 3 });
+  assert.equal(adaView.can_invite, true);
+  assert.deepEqual(adaView.contacts.map((c) => [c.codename, c.invited_by_me]), [['ben-zulu', true], [names.chief, false], ['cy-zulu', true]]);
+  assert.equal((await client.whoami(chief)).contacts.find((c) => c.codename === 'ada-zulu').invited_by_me, true);
+  assert.equal((await client.whoami(chief)).circle, undefined, 'the admin has no limit');
+  await client.revokeInvite(ada, open.id);
+
+  // each tie is between two people only: nobody reaches a contact's other contacts
+  assert.deepEqual(await namesOf(ben), ['ada-zulu']);
+  assert.ok(!(await namesOf(chief)).includes('ben-zulu'));
+  await rejects(client.call(ben, '/drops/create', { to: names.chief }), 404, 'no_such_contact');
+  await rejects(client.call(ben, '/drops/create', { to: 'cy-zulu' }), 404, 'no_such_contact');
+  await rejects(client.createInvite(cy), 403, 'forbidden');
+
+  // only the one who invited an account can remove it
+  await rejects(client.retireOperative(ada, names.chief), 404, 'no_such_contact');
+  await rejects(client.retireOperative(ben, 'ada-zulu'), 404, 'no_such_contact');
+  await rejects(client.retireOperative(chief, 'ben-zulu'), 404, 'no_such_contact');
+  await rejects(client.retireOperative(ben, 'cy-zulu'), 404, 'no_such_contact');
+  await rejects(client.retireOperative(cy, 'ada-zulu'), 403, 'forbidden');
+
+  // who has something waiting for ada, oldest first, without handing out anything that opens it
+  const fromBen = await client.makeDrop(ben, { to: 'ada-zulu', plaintext: 'ben here' });
+  tick(1000);
+  const fromChief = await client.makeDrop(chief, { to: 'ada-zulu', plaintext: 'chief here' });
+  let view = await client.whoami(ada);
+  assert.deepEqual(view.waiting.map((w) => [w.from, w.opened]), [['ben-zulu', false], [names.chief, false]]);
+  assert.equal(view.waiting[0].sent_at, storedDrop(fromBen.dropId).created_at);
+  assert.equal(view.inbound_live, 2);
+  assert.ok(!JSON.stringify(view).includes(fromBen.dropId) && !JSON.stringify(view).includes(fromChief.dropId));
+  assert.deepEqual(Object.keys(view.waiting[0]).sort(), ['from', 'opened', 'sent_at']);
+  assert.deepEqual((await client.whoami(ben)).waiting, []);
+
+  // a link can be asked who it is from; that opens nothing and starts no timer
+  const seen = await client.peekDrop(ada, fromBen.envelope);
+  assert.deepEqual(seen, { dropId: fromBen.dropId, from: 'ben-zulu', sentAt: storedDrop(fromBen.dropId).created_at, opened: false });
+  assert.equal(storedDrop(fromBen.dropId).opened_at, null);
+  assert.ok(storedDrop(fromBen.dropId).fragment);
+  const peeked = await (await raw(ada, '/drops/peek', JSON.stringify({ drop_id: fromBen.dropId }))).json();
+  assert.deepEqual(Object.keys(peeked).sort(), ['from', 'opened', 'sent_at']);
+  // not for anyone else, the sender included; same answer as a message that does not exist
+  await rejects(client.peekDrop(chief, fromBen.envelope), 404, 'not_found');
+  await rejects(client.peekDrop(ben, fromBen.envelope), 404, 'not_found');
+  const noSuch = fromBen.dropId.slice(0, -1) + (fromBen.dropId.endsWith('A') ? 'B' : 'A');
+  await rejects(client.call(ada, '/drops/peek', { drop_id: noSuch }), 404, 'not_found');
+  await rejects(client.call(ada, '/drops/peek', { drop_id: '../x' }), 400);
+
+  assert.equal((await client.revealDrop(ada, fromBen.envelope)).plaintext, 'ben here');
+  assert.equal((await client.peekDrop(ada, fromBen.envelope)).opened, true);
+  assert.deepEqual((await client.whoami(ada)).waiting.map((w) => [w.from, w.opened]), [['ben-zulu', true], [names.chief, false]]);
+  await client.burnDrop(ada, fromBen.dropId);
+  await rejects(client.peekDrop(ada, fromBen.envelope), 404, 'not_found');
+  assert.deepEqual((await client.whoami(ada)).waiting.map((w) => w.from), [names.chief]);
+  // a message that ran out of time is no longer waiting
+  tick(25 * 3600e3);
+  assert.deepEqual((await client.whoami(ada)).waiting, []);
+  await rejects(client.peekDrop(ada, fromChief.envelope), 404, 'not_found');
+
+  // invitations stop five deep, so a removal always has a bounded way down
+  const dee = await join(ben, 'dee-zulu');
+  const eli = await join(dee, 'eli-zulu');
+  const fay = await join(eli, 'fay-zulu');
+  assert.equal((await client.whoami(eli)).can_invite, true);
+  const fayView = await client.whoami(fay);
+  assert.equal(fayView.can_invite, false);
+  assert.equal(fayView.circle, undefined);
+  await rejects(client.createInvite(fay), 403, 'forbidden');
+  // an invitation made in time does not outlive the rule: eli's invitee would be six deep only if eli were
+  const spare = await client.createInvite(eli);
+
+  // ties made before the inviter was recorded still say who invited whom: the member is the invited one
+  const tie = [...backend._tables.channels.values()].find((row) => {
+    const ends = [storedOperative(row.a)?.codename, storedOperative(row.b)?.codename];
+    return ends.includes('ada-zulu') && ends.includes(names.chief);
+  });
+  assert.ok(tie, 'found the tie between the chief and ada');
+  assert.ok(vault.open('channel', [tie.a, tie.b].sort().join('|'), tie.sealed).by, 'new ties record the inviter');
+  tie.sealed = vault.seal('channel', [tie.a, tie.b].sort().join('|'), { linked: true });
+  assert.equal((await client.whoami(chief)).contacts.find((c) => c.codename === 'ada-zulu').invited_by_me, true);
+  assert.equal((await client.whoami(ada)).contacts.find((c) => c.codename === names.chief).invited_by_me, false);
+  await rejects(client.retireOperative(ada, names.chief), 404, 'no_such_contact');
+
+  // removing ada removes everyone she invited, and everyone they invited in turn; a run that fails can be repeated
+  const realRemove = backend.removeOperative;
+  backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); };
+  await rejects(client.retireOperative(chief, 'ada-zulu'), 500);
+  for (const who of [ada, ben, dee, eli, fay]) await rejects(client.whoami(who), 401, 'unauthorized');
+  await rejects(client.enroll(await pk('late-zulu'), { invite: spare.code }), 403, 'invalid_invite');
+  tick(16 * 60e3);
+  assert.deepEqual(await client.retireOperative(chief, 'ada-zulu'), { retired: 'ada-zulu', also: 5 });
+  for (const who of [ada, ben, cy, dee, eli, fay]) await rejects(client.whoami(who), 401, 'unauthorized');
+  assert.ok(!(await namesOf(chief)).includes('ada-zulu'));
+  assert.equal(backend._tables.invites.size, 0);
+  assert.ok(![...backend._tables.operatives.values()].some((row) => /-zulu$/.test(storedOperative(row.id)?.codename ?? '') && !Object.values(names).includes(storedOperative(row.id).codename)));
+  for (const table of Object.values(backend._tables)) {
+    for (const row of table.values()) assert.ok(!/zulu|retired|depth|linked/.test(JSON.stringify(row)));
+  }
+  tick(16 * 60e3);
+});
+
+test('a large group is removed over several runs, and every run removes someone', { skip: remote && 'local only' }, async () => {
+  // keys straight from random bytes: seventy accounts without seventy slow key derivations
+  const pk = (codename) => {
+    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  };
+  const join = async (inviter, name) => {
+    const who = await pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter)).code });
+    return who;
+  };
+  const root = await join(chief, 'oak-zulu');
+  const group = [root];
+  // three under each, level by level, until the group is bigger than one run will take
+  for (let i = 0; group.length < 70; i++) {
+    for (let k = 0; k < 3 && group.length < 70; k++) group.push(await join(group[i], `oak${group.length}-zulu`));
+    tick(16 * 60e3);
+  }
+  const before = backend._tables.operatives.size;
+  let done = null;
+  let runs = 0;
+  while (!done) {
+    runs++;
+    assert.ok(runs <= 6, 'the removal finishes in a few runs');
+    const size = backend._tables.operatives.size;
+    try {
+      done = await client.retireOperative(chief, 'oak-zulu');
+    } catch (e) {
+      assert.equal(e.code, 'more_to_remove');
+      assert.equal(e.status, 429);
+      await rejects(client.whoami(root), 401, 'unauthorized'); // locked out from the first run on
+      assert.ok(backend._tables.operatives.size < size, 'every run removes someone');
+      assert.ok((await client.whoami(chief)).contacts.some((c) => c.codename === 'oak-zulu'), 'still listed, so the removal can be run again');
+    }
+  }
+  assert.ok(runs > 1, 'a group this size takes more than one run');
+  assert.equal(done.retired, 'oak-zulu');
+  assert.equal(backend._tables.operatives.size, before - group.length);
+  for (const who of [group[1], group[30], group[69]]) await rejects(client.whoami(who), 401, 'unauthorized');
+  assert.equal(backend._tables.channels.size, [...backend._tables.channels.values()].filter((c) => backend._tables.operatives.has(c.a) && backend._tables.operatives.has(c.b)).length, 'no tie is left pointing at a removed account');
+  tick(16 * 60e3);
+});
+
+test('two removals that overlap leave nobody behind, on accounts from before the inviter was recorded', { skip: remote && 'local only' }, async () => {
+  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  const pk = (codename) => {
+    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  };
+  const join = async (inviter, name, opts) => {
+    const who = pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
+    return who;
+  };
+  const idOf = (name) => [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === name);
+  const reseal = (id, change) => {
+    const row = backend._tables.operatives.get(id);
+    row.sealed = vault.seal('operative', id, change(storedOperative(id)));
+  };
+  // an organizer, their contact and that contact's own invitee; usernames as long as they come
+  const long = (start) => start.padEnd(24, '-zulu');
+  const organizer = await join(chief, long('org'), { grant: 'handler' });
+  const org = idOf(long('org'));
+  const yank = await join(organizer, long('yank'));
+  await join(yank, long('zed'));
+  // ...as the database held them before this was recorded: no depth on the accounts, no inviter on the tie
+  for (const name of ['org', 'yank']) reseal(idOf(long(name)), ({ depth, ...rest }) => rest);
+  const tie = [...backend._tables.channels.values()].find((r) => [r.a, r.b].includes(org) && [r.a, r.b].includes(idOf(long('yank'))));
+  tie.sealed = vault.seal('channel', [tie.a, tie.b].sort().join('|'), { linked: true });
+
+  // Request A stalls just as it reaches the contact; request B runs meanwhile and fails part-way.
+  const yankId = idOf(long('yank'));
+  const realByIds = backend.operativesByIds;
+  const realRemove = backend.removeOperative;
+  let reached; let release;
+  const atContact = new Promise((r) => { reached = r; });
+  const held = new Promise((r) => { release = r; });
+  backend.operativesByIds = async (ids) => {
+    if (ids.length === 1 && ids[0] === yankId) { backend.operativesByIds = realByIds; reached(); await held; }
+    return realByIds(ids);
+  };
+  const failOnce = () => { backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); }; };
+  const a = client.retireOperative(chief, long('org')).then(() => 'done', (e) => e.status);
+  await atContact;
+  failOnce();
+  await rejects(fresh().retireOperative(chief, long('org')), 500);
+  assert.equal(storedOperative(yankId).retired_from, 'operative');
+  failOnce();
+  release();
+  assert.equal(await a, 500);
+  // the second request's mark stands: the contact is still known as a plain member, so the tie still says who invited whom
+  assert.deepEqual([storedOperative(yankId).role, storedOperative(yankId).retired_from], ['retired', 'operative']);
+  // a half-removed account takes no messages, and looks like any other row in the database
+  await rejects(client.call(chief, '/drops/create', { to: long('org') }), 404, 'no_such_contact');
+  const lengths = new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length));
+  assert.equal(lengths.size, 1, 'every account record seals to the same length, removal in progress or not');
+  tick(16 * 60e3);
+  assert.deepEqual(await client.retireOperative(chief, long('org')), { retired: long('org'), also: 2 });
+  for (const name of ['org', 'yank', 'zed']) assert.equal(idOf(long(name)), undefined);
+  tick(16 * 60e3);
+});
+
+test('a client never signs with keys that have been wiped', async () => {
+  let sent = 0;
+  const counting = createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => { sent++; return handler(new Request(url, init)); } });
+  const gone = await deriveIdentity(names.chief, phrase('chief'));
+  if (!remote) assert.equal((await counting.whoami(gone)).role, 'admin');
+  await counting.health();
+  const before = sent;
+  wipeIdentity(gone);
+  await assert.rejects(counting.whoami(gone), /Signed out/);
+  await assert.rejects(counting.receipts(gone), /Signed out/);
+  assert.equal(sent, before, 'nothing went to the server');
+  if (!remote) assert.equal((await client.whoami(chief)).role, 'admin', 'and nothing was counted against the account');
+});
+
+test('an enrolment that is undone takes along anyone who joined under it meanwhile', { skip: remote && 'local only' }, async () => {
+  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  const pk = (codename) => {
+    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  };
+  const join = async (inviter, name) => {
+    const who = pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter)).code });
+    return who;
+  };
+  const idOf = (name) => [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === name);
+  // pat has two invitees and one open invitation: three of three places
+  const pat = await join(chief, 'pat-zulu');
+  await join(pat, 'pal1-zulu');
+  await join(pat, 'pal2-zulu');
+  const inv = await client.createInvite(pat);
+  // eve joins with it; her request stalls just before her tie to pat is written
+  const realInsert = backend.insertChannel;
+  let reached; let release;
+  const atTie = new Promise((r) => { reached = r; });
+  const held = new Promise((r) => { release = r; });
+  backend.insertChannel = async (...args) => { backend.insertChannel = realInsert; reached(); await held; return realInsert(...args); };
+  const eve = pk('eve-zulu');
+  const joining = fresh().enroll(eve, { invite: inv.code }).then(() => 'joined', (e) => e.code);
+  await atTie;
+  // meanwhile pat takes the place the spent invitation freed, and eve, whose account already exists, brings in fay
+  await fresh().createInvite(pat);
+  const fay = pk('fay-zulu');
+  await fresh().enroll(fay, { invite: (await fresh().createInvite(eve)).code });
+  assert.equal((await fresh().whoami(fay)).codename, 'fay-zulu');
+  release();
+  assert.equal(await joining, 'invalid_invite', 'pat is over three places, so eve does not stay');
+  // ...and neither does fay: nobody is left on the station with no one able to remove them
+  assert.equal(idOf('eve-zulu'), undefined);
+  assert.equal(idOf('fay-zulu'), undefined);
+  await rejects(client.whoami(fay), 401, 'unauthorized');
+  assert.ok([...backend._tables.channels.values()].every((c) => backend._tables.operatives.has(c.a) && backend._tables.operatives.has(c.b)));
+  tick(16 * 60e3);
+  assert.deepEqual(await client.retireOperative(chief, 'pat-zulu'), { retired: 'pat-zulu', also: 2 });
+  assert.equal(backend._tables.invites.size, 0);
   tick(16 * 60e3);
 });

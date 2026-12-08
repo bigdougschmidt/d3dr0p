@@ -167,6 +167,7 @@ export function wipeIdentity(id) {
   if (!id) return;
   id.encPriv?.fill(0);
   id.sigPriv?.fill(0);
+  id.wiped = true; // the client refuses to sign with it from here on
 }
 
 export function publicIdentity(id) {
