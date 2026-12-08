@@ -1,67 +1,70 @@
 # D3Dr0p
 
-Disposable, encrypted one-at-a-time messages carried over ordinary text messages. A dead drop, not a chat app. **Novelty use only.**
+Disposable, encrypted one-at-a-time messages carried over ordinary text messages. Not a chat app. **Novelty use only.**
 
-## How a drop works
+The app speaks plain language; the code and API keep their first names. On screen → in code: message → `drop`, username → `codename`, delete → `burn` / `recall`, sent list → `receipts`, security code → `fingerprint`, admin / organizer / member → role `admin` / `handler` / `operative`, server → `station`.
 
-1. The sender writes a message in the web app. The app asks the station for a drop id and a random **key fragment**, encrypts the message on the device, and shows a scrambled package (`D3D1.…`).
-2. The sender taps SEND BY TEXT. Messages opens with the package already typed in, as a link back to the app (`https://<station>/#D3D1.…`). The package rides after the `#`, which browsers never send to any server. v1 is "manual transport": the sender's own phone sends the text.
-3. The recipient taps the link and signs in with a PIN and Face ID (pasting the text into the app still works). The app fetches the fragment, decrypts on the device and shows the message. The sender's ledger now shows it was read, and when.
-4. The recipient burns it (or 10 minutes pass). The station destroys the fragment. The text still sitting in the phone's Messages app can never be decrypted again, by anyone, even with the right cover key. The sender sees when and how it was destroyed; the receipt deletes itself 24 hours later.
+## How a message travels
 
-Unread drops self-destruct after 1 hour, 24 hours or 7 days (sender's choice). Senders can recall a drop at any time.
+1. The sender writes a message in the web app. The app asks the server for a message id and a random **key fragment**, encrypts the message on the device, and shows a block of encrypted text (`D3D1.…`).
+2. The sender taps Send by text. Messages opens with the message already typed in, as a link back to the app (`https://<site>/#D3D1.…`). The message rides after the `#`, which browsers never send to any server. v1 is "manual transport": the sender's own phone sends the text.
+3. The recipient taps the link and signs in with a PIN and Face ID (pasting the text into the app still works). The app fetches the fragment, decrypts on the device and shows the message. The sender's sent list now shows it was read, and when.
+4. The recipient deletes it (or 10 minutes pass). The server destroys the fragment. The text still sitting in the phone's Messages app can never be decrypted again, by anyone, even with the right passphrase. The sender sees when and how it was destroyed; the receipt deletes itself 24 hours later.
+
+Unread messages delete themselves after 1 hour, 24 hours or 7 days (sender's choice). Senders can delete a message they sent at any time.
 
 ## Who can invite whom
 
-Nobody signs up on their own; every operative arrives through a one-time invitation link (valid seven days).
+Nobody signs up on their own; every member arrives through a one-time invitation link (valid seven days).
 
-| Rank | How they get in | Can invite | Can exchange drops with |
+| Role | How they get in | Can invite | Can exchange messages with |
 | --- | --- | --- | --- |
-| **Station chief** (one, the owner) | The founder invitation, set as a Supabase secret | Contacts for themselves, and **handlers** | Their own contacts |
-| **Handler** | A handler invitation from the chief | Up to three contacts of their own (open invitations count) | Their own contacts |
-| **Operative** (person or AI agent) | A contact invitation from the chief or a handler | Nobody | Whoever invited them |
+| **Admin** (one, the owner) | The founder invitation, set as a Supabase secret | Contacts for themselves, and **organizers** | Their own contacts |
+| **Organizer** | An organizer invitation from the admin | Up to three contacts of their own (open invitations count) | Their own contacts |
+| **Member** (person or AI agent) | A contact invitation from the admin or a organizer | Nobody | Whoever invited them |
 
-A handler and the chief are not contacts: neither can send the other a drop, and the app never shows the chief who a handler brings in. The chief sees only the codenames of the handlers they commissioned and can retire them, which also erases everyone that handler recruited (the chief is told how many). Whoever runs the station, holding the database and the master key, can still work out codenames and who is tied to whom; never a message. Chiefs and handlers can retire the contacts they recruited themselves.
+An organizer and the admin are not contacts: neither can send the other a message, and the app never shows the admin who an organizer brings in. The admin sees only the usernames of the organizers they invited and can remove them, which also removes everyone that organizer invited (the admin is told how many). Whoever runs the server, holding the database and the master key, can still work out usernames and who is tied to whom; never a message. The admin and organizers can remove the contacts they invited themselves.
 
 ## Security model
 
 | Thing | Where it lives |
 | --- | --- |
 | Message text | Only on the two devices, only while on screen |
-| PIN (or cover key), private keys | Only in the device's memory; re-entered every time; never sent |
+| PIN (or passphrase), private keys | Only in the device's memory; re-entered every time; never sent |
 | Passkey secret | In the device's own keychain, released only after Face ID / device unlock; never sent |
-| Encrypted package | In the text message thread; never sent to the station in v1 |
-| Key fragment, public keys, codenames, who-is-linked-to-whom, receipts | Station database, **encrypted** with a master key the database does not have |
+| Encrypted message | In the text message thread; never sent to the server in v1 |
+| Key fragment, public keys, usernames, who-is-linked-to-whom, receipts | Server database, **encrypted** with a master key the database does not have |
 
 - Identity: X25519 (encryption) + Ed25519 (signing) keys, regenerated on the device at every sign-in and never stored. Two ways to make them:
-  - **Face ID + PIN (default).** The device keeps a passkey for the station's address. The app never uses it to log in anywhere; it only asks it for a 32-byte secret (WebAuthn PRF), which the device releases after Face ID. Keys = `scrypt(PIN, codename ‖ passkey secret)`. The codename rides inside the passkey, so signing in is: type the PIN, glance. Inside the safehouse, each reveal and each key change asks for the PIN and a glance again and rebuilds the keys from scratch; an open safehouse on its own can write drops and work the ledger (and, for the chief, invitations), but cannot read a drop or change the locks, and three wrong PINs or cover keys in a row lock it. The station takes no part in any of this and stores nothing about passkeys.
-  - **Cover key.** `scrypt(passphrase, codename)`, for devices without passkeys and for AI agents.
-- No passwords, sessions, cookies or stored logins; every request is signed, bound to this station, and usable once.
-- Changing keys (`/identity/rotate`: moving from a cover key to Face ID + PIN, or changing the PIN) needs a request signed by the old key plus a proof signed by the new one, and the app asks for the current cover key or PIN first. The station then destroys every package in flight to or from that operative, since they were sealed for the old key, and refuses drops sealed for an out-of-date key (`stale_contact`). The operative's seal changes.
-- Message key: HKDF over an ephemeral X25519 exchange, the static sender-recipient exchange (so the sender is authenticated), both codenames and the station's fragment. ChaCha20-Poly1305 over a length-padded message.
+  - **Face ID + PIN (default).** The device keeps a passkey for the server's address. The app never uses it to log in anywhere; it only asks it for a 32-byte secret (WebAuthn PRF), which the device releases after Face ID. Keys = `scrypt(PIN, codename ‖ passkey secret)`. The username rides inside the passkey, so signing in is: type the PIN, glance. Once signed in, opening a message and changing keys each ask for the PIN and a glance again and rebuild the keys from scratch; being signed in is enough to write messages, use the sent list and (for those who can) invite, but not to read a message or change keys, and three wrong PINs or passphrases in a row sign you out. The server takes no part in any of this and stores nothing about passkeys.
+  - **Passphrase.** `scrypt(passphrase, codename)`, for devices without passkeys and for AI agents.
+- No passwords, sessions, cookies or stored logins; every request is signed, bound to this server, and usable once.
+- Changing keys (`/identity/rotate`: moving from a passphrase to Face ID + PIN, or changing the PIN) needs a request signed by the old key plus a proof signed by the new one, and the app asks for the current passphrase or PIN first. The server then destroys every message in flight to or from that member, since they were encrypted for the old key, and refuses messages encrypted for an out-of-date key (`stale_contact`). The member's security code changes.
+- Message key: HKDF over an ephemeral X25519 exchange, the static sender-recipient exchange (so the sender is authenticated), both usernames and the server's fragment. ChaCha20-Poly1305 over a length-padded message.
 - Database: every record is XChaCha20-Poly1305 ciphertext, padded to a fixed size and bound to its row; lookups use HMAC blind indexes. A database dump contains random-looking ids, keyed digests, revision counters and ciphertext.
-- Guessing: a codename gets ten wrong PINs or cover keys per 15 minutes; after that every request for it is refused, right key or not, until the oldest wrong try is 15 minutes old. Each attempt is charged before it is checked, so firing guesses in parallel buys nothing, and every refusal looks identical, so the station does not reveal which codenames exist. The one exception is enlistment, where the holder of a valid invitation is told if a codename is taken; that answer is limited to ten per 15 minutes across all of one recruiter's invitations. The station chief can retire a compromised operative.
-- Browser: strict Content-Security-Policy, no third-party requests, nothing written to storage, no forms or password fields for autofill to latch onto, auto-lock after 5 idle minutes.
+- Guessing: a username gets ten wrong PINs or passphrases per 15 minutes; after that every request for it is refused, right key or not, until the oldest wrong try is 15 minutes old. Each attempt is charged before it is checked, so firing guesses in parallel buys nothing, and every refusal looks identical, so the server does not reveal which usernames exist. The one exception is sign-up, where the holder of a valid invitation is told if a username is taken; that answer is limited to ten per 15 minutes across all of one inviter's invitations. Whoever invited a compromised account can remove it.
+- Browser: strict Content-Security-Policy, no third-party requests, nothing written to storage, no forms or password fields for autofill to latch onto, automatic sign-out after 5 idle minutes.
 
 Known limits (it is a novelty app):
 
 - **Why a PIN on top of Face ID.** iPhones let the device passcode stand in for Face ID, and a website cannot forbid that. So the passkey alone is "whoever can unlock this phone". The PIN is the part a phone thief with the passcode does not have, and the passkey is the part someone who watched you type the PIN does not have.
-- **A PIN is short.** Strangers get ten online tries per 15 minutes and cannot test guesses any other way, because the passkey secret never leaves your devices. But someone who has *both* the passkey secret (your unlocked phone, or your iCloud Keychain) *and* something to check guesses against (your public key, which contacts and a thief of the database and master key hold, or just your seal, which is shown around) can try all million six-digit PINs offline in hours on rented hardware. A longer PIN (up to 12 digits) buys time in proportion. **If the phone is lost or stolen, have the chief retire the codename and enlist again:** changing the PIN does not help, because the thief keeps the passkey secret.
-- **A passkey is something the device remembers.** The app still writes nothing to browser storage, but the passkey itself, labelled with the codename and the station's address, sits in the phone's Passwords app and iCloud Keychain, and the sign-in sheet may show the codename before Face ID. Anyone who can look through the phone learns the codename.
-- **The passkey is tied to the station's web address** and to the device's keychain. Moving the app to a new domain orphans every Face ID identity (switch back to a cover key first; not built yet). Passkeys sync through iCloud Keychain, so the same Apple account on another device can sign in with the PIN. Lose every device holding the passkey, or forget the PIN, and the identity is gone: the chief retires it and sends a new invitation.
-- A failed enlistment or switch-over can leave an unused D3Dr0p passkey in the phone's Passwords app; delete it there.
-- **A key change looks like an attack, and the reverse.** After a contact changes PIN or moves to Face ID their seal is different; so it would be if the station swapped their key. Compare seals again after every change you were told about, and be suspicious of one you were not.
-- **A guessable cover key is the weak point** for operatives who still use one. Your contacts hold your public key, so a contact (or anyone who steals the database and the master key) can test guesses offline at a few per second per CPU core. A well-known web address on its own is guessable; add a private twist, or use a long random phrase. Online guessing by strangers is limited to ten tries per 15 minutes per codename.
-- **Anyone who knows your codename can lock you out.** The guessing limit cannot tell you from a stranger, so about 40 junk requests an hour keep a codename refused: no opening, recalling or burning by hand until it stops (timers still burn on schedule). Treat codenames as semi-private and prefer the suggested ones, which end in a random number.
-- **The station is trusted to hand out the right public keys.** Each app computes a "seal" from the keys it actually uses; compare seals with your contact in person. Nothing is stored on the device, so the app cannot notice by itself if a seal changes later: glance at it now and then. Agents can pin a contact's seal with `D3DR0P_SEALS`.
-- **Burn is logical deletion.** The key fragment is overwritten in the database; old copies can linger in Postgres internals or backups until they are recycled, still encrypted under the master key.
-- A copy of the database (without the master key) still shows how many operatives and drops exist and which opaque ids are linked.
-- Someone able to write to the database and replay an old row can undo a burn, or put back an operative's keys from before a key change, if they captured the row beforehand; they still cannot read anything without the master key and the recipient's keys.
+- **A PIN is short.** Strangers get ten online tries per 15 minutes and cannot test guesses any other way, because the passkey secret never leaves your devices. But someone who has *both* the passkey secret (your unlocked phone, or your iCloud Keychain) *and* something to check guesses against (your public key, which contacts and a thief of the database and master key hold, or just your security code, which is shown around) can try all million six-digit PINs offline in hours on rented hardware. A longer PIN (up to 12 digits) buys time in proportion. **If the phone is lost or stolen, have whoever invited you remove the account and sign up again:** changing the PIN does not help, because the thief keeps the passkey secret.
+- **A passkey is something the device remembers.** The app still writes nothing to browser storage, but the passkey itself, labelled with the username and the server's address, sits in the phone's Passwords app and iCloud Keychain, and the sign-in sheet may show the username before Face ID. Anyone who can look through the phone learns the username.
+- **The passkey is tied to the server's web address** and to the device's keychain. Moving the app to a new domain orphans every Face ID identity (switch back to a passphrase first; not built yet). Passkeys sync through iCloud Keychain, so the same Apple account on another device can sign in with the PIN. Lose every device holding the passkey, or forget the PIN, and the identity is gone: whoever invited you removes it and sends a new invitation.
+- A failed sign-up or switch-over can leave an unused D3Dr0p passkey in the phone's Passwords app; delete it there.
+- **A key change looks like an attack, and the reverse.** After a contact changes PIN or moves to Face ID their security code is different; so it would be if the server swapped their key. Compare security codes again after every change you were told about, and be suspicious of one you were not.
+- **A guessable passphrase is the weak point** for members who still use one. Your contacts hold your public key, so a contact (or anyone who steals the database and the master key) can test guesses offline at a few per second per CPU core. A well-known web address on its own is guessable; add a private twist, or use a long random phrase. Online guessing by strangers is limited to ten tries per 15 minutes per username.
+- **Anyone who knows your username can lock you out.** The guessing limit cannot tell you from a stranger, so about 40 junk requests an hour keep a username refused: no opening or deleting by hand until it stops (timers still delete on schedule). Treat usernames as semi-private and prefer the suggested ones, which end in a random number.
+- **The server is trusted to hand out the right public keys.** Each app computes a "security code" from the keys it actually uses; compare security codes with your contact in person. Nothing is stored on the device, so the app cannot notice by itself if a security code changes later: glance at it now and then. Agents can pin a contact's security code with `D3DR0P_SEALS`.
+- **Deletion is logical.** The key fragment is overwritten in the database; old copies can linger in Postgres internals or backups until they are recycled, still encrypted under the master key.
+- A copy of the database (without the master key) still shows how many members and messages exist and which opaque ids are linked.
+- Someone able to write to the database and replay an old row can undo a deletion, or put back a member's keys from before a key change, if they captured the row beforehand; they still cannot read anything without the master key and the recipient's keys.
 - Replay protection (timestamp, nonce, signature cache) is per server instance; within the 75-second window a captured request could be replayed to another instance. Requests travel over TLS, and every state change is idempotent or one-shot (a key change can only be replayed if the keys were meanwhile changed back).
-- A look-alike site that you type your cover key into gets everything. Packages arrive as links, which is exactly what a fake text would imitate. Face ID + PIN is much stronger here: the passkey only answers on the real station's address, so a fake site gets a PIN that is useless on its own. The link also tells anyone who sees the text where the station is.
-- The scheduled `/sweep` endpoint is public by design (it takes no input and returns nothing); its work is bounded by per-operative caps.
-- The app cannot delete texts from the phone's Messages app; after a burn they are unreadable but still visible as gibberish. Delete them by hand.
-- A tapped package link can stay in the browser's history. It is the same unreadable ciphertext as the text message itself, and the app removes it from the address bar at once.
+- A look-alike site that you type your passphrase into gets everything. Messages arrive as links, which is exactly what a fake text would imitate. Face ID + PIN is much stronger here: the passkey only answers on the real site's address, so a fake site gets a PIN that is useless on its own. The link also tells anyone who sees the text where the server is.
+- The scheduled `/sweep` endpoint is public by design (it takes no input and returns nothing); its work is bounded by per-member caps.
+- The app cannot delete texts from the phone's Messages app; after deletion they are unreadable but still visible as gibberish. Delete them by hand.
+- A tapped message link can stay in the browser's history. It is the same unreadable ciphertext as the text message itself, and the app removes it from the address bar at once.
+- The "sent" and "read" times the app shows come from the server; they are not part of the encrypted message, so whoever runs the server could misstate them.
 - Screenshots, shoulder-surfing and a compromised phone are out of scope.
 
 ## Running it
@@ -75,25 +78,25 @@ npm run dev
 ## Deploying
 
 - **Supabase**: apply `supabase/migrations/`, deploy `supabase/functions/api/index.ts` as the Edge Function `api` with JWT verification off (it authenticates every request itself), and set two Edge Function secrets:
-  - `D3_MASTER_KEY`: 32+ random characters. Encrypts everything in the database. If it is lost, all operatives must re-enlist.
-  - `D3_FOUNDER_INVITE`: 20 to 128 characters from `A-Z a-z 0-9 - _`, hard to guess. The one-time invitation for the first operative, who becomes station chief: open `https://<station>/#join=<the value>`. It stops working the moment a chief exists. Delete the secret once the chief has enlisted.
+  - `D3_MASTER_KEY`: 32+ random characters. Encrypts everything in the database. If it is lost, everyone must sign up again.
+  - `D3_FOUNDER_INVITE`: 20 to 128 characters from `A-Z a-z 0-9 - _`, hard to guess. The one-time invitation for the first member, who becomes admin: open `https://<site>/#join=<the value>`. It stops working the moment an admin exists. Delete the secret once the admin has signed up.
 - **Vercel**: the project is linked to this repository and builds on every push to `main` (`npm ci`, `npm run build`, output `dist/`; all set in `vercel.json`, which also sets the security headers and proxies `/api/*` to the Edge Function). Lifecycle scripts stay disabled during the install.
 
 ## Starting over
 
-To wipe the station and begin again (every operative, invitation, drop and receipt is erased; passkeys left on phones become useless and can be deleted in the Passwords app):
+To wipe the server and begin again (every member, invitation, message and receipt is erased; passkeys left on phones become useless and can be deleted in the Passwords app):
 
 1. In the Supabase SQL editor run `truncate table strikes, drops, channels, invites, operatives;`
 2. Set the `D3_FOUNDER_INVITE` secret to a new value (Edge Functions → Secrets).
-3. Open `https://<station>/#join=<the new value>` on the chief's phone and enlist.
+3. Open `https://<site>/#join=<the new value>` on the admin's phone and sign up.
 4. Delete the `D3_FOUNDER_INVITE` secret.
 
 `D3_MASTER_KEY` stays as it is.
 
 ## Plugging in an SMS provider later
 
-`server/transports.js` holds the transport adapters. v1 uses `manual`. To have the station send the text itself (so it arrives from a service number), add an adapter with `relay: true`, set the `D3_TRANSPORT` secret, and collect recipient numbers into the (encrypted) operative record. The app already has the `/v1/transport/send` endpoint for this. A reference Twilio adapter is included but has not been exercised.
+`server/transports.js` holds the transport adapters. v1 uses `manual`. To have the server send the text itself (so it arrives from a service number), add an adapter with `relay: true`, set the `D3_TRANSPORT` secret, and collect recipient numbers into the (encrypted) member record. The app already has the `/v1/transport/send` endpoint for this. A reference Twilio adapter is included but has not been exercised.
 
 ## AI agents
 
-Agents are operatives too. See `/agents` on the deployed site, or `public/agents.html`.
+Agents are members too. See `/agents` on the deployed site, or `public/agents.html`.

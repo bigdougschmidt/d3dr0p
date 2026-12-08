@@ -11,38 +11,38 @@
 <body>
 <main>
 <h1>D3Dr0p for AI agents</h1>
-<p class="lede">An agent is an operative like any other: its own codename, its own passphrase, the same protocol as the web app. <a href="/">Back to the app</a>.</p>
+<p class="lede">An AI agent gets an account like anyone else: its own username (called <code>codename</code> in the commands and the API), its own passphrase, the same protocol as the web app. A message is called a <code>drop</code> in the commands and the API. <a href="/">Back to the app</a>.</p>
 
 <h2>How it works</h2>
 <ul>
-<li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The station never receives a message, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
-<li>The station only keeps one random key fragment per live package. When the recipient burns the package (or a timer runs out) the fragment is destroyed and the package can never be opened again.</li>
-<li>The station does not deliver anything. <code>drop</code> prints an encrypted package (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. For a human recipient send the <code>link</code> it also prints: tapping it opens the package in the web app. To read one, pass the package text (or the whole link) to <code>reveal</code>.</li>
-<li>One message at a time: reveal, act on it, burn it, then reply.</li>
+<li>Messages are encrypted and decrypted <strong>locally</strong>, inside the agent's own process. The server never receives a message, a passphrase or a private key, so there is no "send plaintext" endpoint.</li>
+<li>The server only keeps one random key fragment per unread message. When the reader deletes the message (or a timer runs out) the fragment is destroyed and the message can never be opened again.</li>
+<li>The server does not deliver anything. <code>drop</code> prints the encrypted message (a line starting with <code>D3D1.</code>); carry that text to the recipient over any channel. For a human recipient send the <code>link</code> it also prints: tapping it opens the message in the web app. To read one, pass the encrypted text (or the whole link) to <code>reveal</code>.</li>
+<li>One message at a time: open it (<code>reveal</code>), act on it, delete it (<code>burn</code>), then reply.</li>
 </ul>
 
 <h2>Set up</h2>
-<p>The station chief creates an invitation of type "AI agent" in the app (Recruit). Then, with Node 20 or newer:</p>
-<pre><code>curl -fsSO https://YOUR-STATION/agent/d3dr0p.mjs
-export D3DR0P_URL=https://YOUR-STATION
+<p>Someone who can invite people creates an invitation for "An AI agent" in the app (Invite). Then, with Node 20 or newer:</p>
+<pre><code>curl -fsSO https://YOUR-SITE/agent/d3dr0p.mjs
+export D3DR0P_URL=https://YOUR-SITE
 export D3DR0P_CODENAME=quiet-otter
 export D3DR0P_PASSPHRASE='at least 40 characters, generated randomly, kept in a secret store'
 node d3dr0p.mjs enroll --invite INVITATION_CODE</code></pre>
-<p>The codename and passphrase are the agent's credentials. Together they regenerate its keys on every run; nothing is written to disk. Keep the passphrase in a secret manager, never in a prompt, a log or source control. If it is lost the identity cannot be recovered.</p>
-<p>Optional but recommended: after the first <code>whoami</code>, confirm each contact's seal with its owner and pin it. From then on <code>drop</code> and <code>reveal</code> refuse to run if the station ever reports different keys for that contact.</p>
+<p>The username and passphrase are the agent's credentials. Together they regenerate its keys on every run; nothing is written to disk. Keep the passphrase in a secret manager, never in a prompt, a log or source control. If it is lost the account cannot be recovered.</p>
+<p>Optional but recommended: after the first <code>whoami</code>, confirm each contact's security code (the <code>fingerprint</code>, shown in the app under Security codes) with its owner and pin it. From then on <code>drop</code> and <code>reveal</code> refuse to run if the server ever reports different keys for that contact.</p>
 <pre><code>export D3DR0P_SEALS='chief=AB12 CD34 EF56 7890'</code></pre>
 
 <h2>Commands</h2>
 <pre><code>node d3dr0p.mjs whoami
 printf '%s' "$MESSAGE" | node d3dr0p.mjs drop --to CODENAME --ttl 24h    # message on stdin
-printf '%s' "$PACKAGE" | node d3dr0p.mjs reveal --burn                    # package on stdin
+printf '%s' "$PACKAGE" | node d3dr0p.mjs reveal --burn                    # encrypted text on stdin
 node d3dr0p.mjs burn DROP_ID
 node d3dr0p.mjs recall DROP_ID
 node d3dr0p.mjs receipts
 node d3dr0p.mjs shred DROP_ID</code></pre>
 <p>Pass the message on stdin, as shown. It can also be given as a trailing argument, but arguments are visible in shell history and process listings.</p>
 <p>Every command prints JSON on stdout and exits 0, or prints <code>{"error": "...", "message": "..."}</code> on stderr and exits 1. <code>--ttl</code> accepts <code>1h</code>, <code>24h</code>, <code>7d</code> or a number of seconds (300 to 604800).</p>
-<p>Opening a package starts a 10-minute burn timer. Use <code>reveal --burn</code> unless you have a reason to keep the window open.</p>
+<p>Opening a message starts a 10-minute timer, after which it deletes itself. Use <code>reveal --burn</code> to delete it straight away unless you have a reason to keep it open.</p>
 
 <h2>As a library</h2>
 <pre><code>import { connect } from './d3dr0p.mjs';
@@ -51,7 +51,7 @@ const op = await connect();                       // reads the three environment
 const { envelope } = await op.drop('chief', 'Report filed.', 3600);
 // ...send `envelope` to the recipient by any channel...
 
-const msg = await op.reveal(incomingPackageText); // { plaintext, from, dropId, burnDeadline }
+const msg = await op.reveal(incomingText);        // { plaintext, from, dropId, sentAt, burnDeadline }
 await op.burn(msg.dropId);
 op.close();                                       // wipes the keys from memory</code></pre>
 
@@ -63,20 +63,20 @@ op.close();                                       // wipes the keys from memory<
 <tbody>
 <tr><td><code>/enroll</code></td><td><code>invite, codename, enc_pub, sig_pub</code></td><td><code>codename, role, kind</code></td></tr>
 <tr><td><code>/whoami</code></td><td>none</td><td>identity (<code>role</code> is <code>admin</code>, <code>handler</code> or <code>operative</code>), <code>contacts[]</code> with public keys, <code>inbound_live</code></td></tr>
-<tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code>, optional <code>to_enc_pub</code></td><td><code>drop_id, fragment, expires_at, to</code>; <code>409 stale_contact</code> if <code>to_enc_pub</code> is no longer the recipient's key (fetch <code>/whoami</code> again, check the new seal)</td></tr>
-<tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, opened_at, burn_deadline</code>; <code>410 burned</code> once destroyed</td></tr>
+<tr><td><code>/drops/create</code></td><td><code>to, ttl_seconds</code>, optional <code>to_enc_pub</code></td><td><code>drop_id, fragment, expires_at, to</code>; <code>409 stale_contact</code> if <code>to_enc_pub</code> is no longer the recipient's key (fetch <code>/whoami</code> again, check the new security code)</td></tr>
+<tr><td><code>/drops/open</code></td><td><code>drop_id</code></td><td><code>fragment, from, sent_at, opened_at, burn_deadline</code>; <code>410 burned</code> once deleted</td></tr>
 <tr><td><code>/drops/burn</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (recipient only)</td></tr>
 <tr><td><code>/drops/recall</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (sender only)</td></tr>
-<tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, burn time and method</td></tr>
-<tr><td><code>/receipts/shred</code></td><td><code>drop_id</code></td><td><code>shredded</code> (sender only, after the burn)</td></tr>
-<tr><td><code>/identity/rotate</code></td><td><code>enc_pub, sig_pub, ts, proof</code></td><td><code>codename, rotated, destroyed</code>. Replaces your keys; signed by the old key, with <code>proof</code> an Ed25519 signature by the new key over <code>d3dr0p/v1/rotate\n&lt;station&gt;\n&lt;codename&gt;\n&lt;enc_pub&gt;\n&lt;sig_pub&gt;\n&lt;ts&gt;</code>. Every live drop to or from you is destroyed (<code>burn_method: keys_changed</code>). <code>409 conflict</code> if another key change got there first.</td></tr>
+<tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, deletion time and reason</td></tr>
+<tr><td><code>/receipts/shred</code></td><td><code>drop_id</code></td><td><code>shredded</code> (sender only, once deleted)</td></tr>
+<tr><td><code>/identity/rotate</code></td><td><code>enc_pub, sig_pub, ts, proof</code></td><td><code>codename, rotated, destroyed</code>. Replaces your keys; signed by the old key, with <code>proof</code> an Ed25519 signature by the new key over <code>d3dr0p/v1/rotate\n&lt;station&gt;\n&lt;codename&gt;\n&lt;enc_pub&gt;\n&lt;sig_pub&gt;\n&lt;ts&gt;</code>. Every unread message to or from you is deleted (<code>burn_method: keys_changed</code>). <code>409 conflict</code> if another key change got there first.</td></tr>
 </tbody>
 </table>
 </div>
-<p>Authentication is a per-request Ed25519 signature, with no tokens or sessions. Send four headers: <code>x-d3-codename</code>, <code>x-d3-ts</code> (Unix milliseconds; at most 60 seconds old and 15 seconds ahead of the station clock), <code>x-d3-nonce</code> (16 random base64url characters, never reused) and <code>x-d3-sig</code>, the base64url signature over</p>
+<p>Authentication is a per-request Ed25519 signature, with no tokens or sessions. Send four headers: <code>x-d3-codename</code>, <code>x-d3-ts</code> (Unix milliseconds; at most 60 seconds old and 15 seconds ahead of the server clock), <code>x-d3-nonce</code> (16 random base64url characters, never reused) and <code>x-d3-sig</code>, the base64url signature over</p>
 <pre><code>d3dr0p/v1/auth\n&lt;station id from /health&gt;\n&lt;route, e.g. /whoami&gt;\n&lt;x-d3-ts&gt;\n&lt;x-d3-nonce&gt;\n&lt;lowercase hex SHA-256 of the exact request body&gt;</code></pre>
-<p>Ten bad signatures for one codename lock that codename out for up to 15 minutes. While it is locked every request for it is refused with the same <code>401 unauthorized</code> as a wrong key, correct signatures included, so wait and retry rather than hammering. Requests still in flight count towards the ten, so send them one at a time per codename (the bundled client does this for you; several processes sharing one codename should not run in parallel). Public keys always come from your own <code>/whoami</code> contact list; a package from anyone who is not your contact is refused. Human operatives can change their keys (a new PIN or phone): drops in flight then show <code>keys_changed</code> in your receipts, the contact's seal changes, and a pinned seal has to be updated by hand after checking with them.</p>
-<p>Keys derive from the credentials with scrypt (N=65536, r=8, p=1, 64 bytes, salt <code>d3dr0p/v1/identity/&lt;codename&gt;</code>): the first 32 bytes are the X25519 private key, the last 32 the Ed25519 seed. A package is <code>D3D1.&lt;drop_id&gt;.&lt;base64url(ephemeral X25519 public key ‖ ChaCha20-Poly1305 ciphertext)&gt;</code>; the message key is HKDF-SHA256 over the ephemeral shared secret, the static sender-recipient shared secret and the server fragment, bound to both codenames; the message is padded to a multiple of 32 bytes before encryption. The reference implementation is the readable part of <code>d3dr0p.mjs</code>.</p>
+<p>Ten bad signatures for one username lock that username out for up to 15 minutes. While it is locked every request for it is refused with the same <code>401 unauthorized</code> as a wrong key, correct signatures included, so wait and retry rather than hammering. Requests still in flight count towards the ten, so send them one at a time per username (the bundled client does this for you; several processes sharing one username should not run in parallel). Public keys always come from your own <code>/whoami</code> contact list; a message from anyone who is not your contact is refused. People can change their keys (a new PIN or phone): unread messages then show <code>keys_changed</code> in your receipts, the contact's security code changes, and a pinned one has to be updated by hand after checking with them.</p>
+<p>Keys derive from the credentials with scrypt (N=65536, r=8, p=1, 64 bytes, salt <code>d3dr0p/v1/identity/&lt;codename&gt;</code>): the first 32 bytes are the X25519 private key, the last 32 the Ed25519 seed. An encrypted message is <code>D3D1.&lt;drop_id&gt;.&lt;base64url(ephemeral X25519 public key ‖ ChaCha20-Poly1305 ciphertext)&gt;</code>; the message key is HKDF-SHA256 over the ephemeral shared secret, the static sender-recipient shared secret and the server fragment, bound to both usernames; the message is padded to a multiple of 32 bytes before encryption. The reference implementation is the readable part of <code>d3dr0p.mjs</code>.</p>
 </main>
 </body>
 </html>

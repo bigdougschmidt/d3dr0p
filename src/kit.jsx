@@ -1,7 +1,5 @@
-// Small UI kit: hardened inputs, buttons, CONTROL transmissions.
+// Small UI kit: hardened inputs and buttons.
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-
-const reducedMotion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
 // Attributes that tell the browser, the keyboard and password managers to keep
 // their hands off. Fields also get a random name and never live inside a
@@ -21,39 +19,11 @@ const randomName = () => `f${crypto.getRandomValues(new Uint32Array(2)).join('')
 export function Logo({ small }) {
   return (
     <span class={`logo ${small ? 'logo-small' : ''}`} aria-label="D3Dr0p">
-      <svg viewBox="0 0 48 48" aria-hidden="true">
-        <circle cx="24" cy="24" r="19" fill="none" stroke="currentColor" stroke-width="2.5" stroke-dasharray="5 4" />
-        <path d="M24 9c6 8 9.5 12.5 9.5 17.5a9.5 9.5 0 0 1-19 0C14.5 21.5 18 17 24 9z" fill="currentColor" />
-        <path d="M24 2v7M24 39v7M2 24h7M39 24h7" stroke="currentColor" stroke-width="2.5" />
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M12 2c4.6 6 7.2 9.6 7.2 13.2a7.2 7.2 0 0 1-14.4 0C4.8 11.6 7.4 8 12 2z" fill="currentColor" />
       </svg>
-      <span class="logo-word">D3DR<span class="logo-zero">0</span>P</span>
+      <span class="logo-word" aria-hidden="true">D3Dr0p</span>
     </span>
-  );
-}
-
-/** A line from CONTROL, typed out teletype-style. */
-export function Wire({ text, from = 'CONTROL' }) {
-  const [shown, setShown] = useState(reducedMotion() ? text.length : 0);
-  useEffect(() => {
-    if (reducedMotion()) { setShown(text.length); return undefined; }
-    let n = 0;
-    setShown(0);
-    const timer = setInterval(() => {
-      n += 2;
-      setShown(n);
-      if (n >= text.length) clearInterval(timer);
-    }, 16);
-    return () => clearInterval(timer);
-  }, [text]);
-  return (
-    <p class="wire" aria-label={`${from}: ${text}`}>
-      <span class="wire-tag" aria-hidden="true">{from}</span>
-      <span aria-hidden="true">
-        {text.slice(0, shown)}
-        <span class="wire-cursor" />
-        <span class="wire-rest">{text.slice(shown)}</span>
-      </span>
-    </p>
   );
 }
 
@@ -86,7 +56,7 @@ export function Field({
         <label for={name}>{label}</label>
         <span class="field-actions">
           {masked && (
-            <button type="button" class="link" onClick={() => setReveal(!reveal)}>{reveal ? 'HIDE' : 'SHOW'}</button>
+            <button type="button" class="link" onClick={() => setReveal(!reveal)}>{reveal ? 'Hide' : 'Show'}</button>
           )}
           {action}
         </span>
@@ -111,7 +81,7 @@ export function PasteButton({ onPaste }) {
         try { onPaste(await navigator.clipboard.readText()); setFailed(false); } catch { setFailed(true); }
       }}
     >
-      {failed ? 'PASTE BY HAND' : 'PASTE'}
+      {failed ? 'Paste by hand' : 'Paste'}
     </button>
   );
 }
@@ -125,7 +95,7 @@ export function Btn({ children, kind = 'primary', busy = false, disabled = false
       aria-busy={busy}
       onClick={onClick}
     >
-      {busy ? <span class="redacting">WORKING</span> : children}
+      {busy ? 'Working…' : children}
     </button>
   );
 }
@@ -134,7 +104,7 @@ export function Btn({ children, kind = 'primary', busy = false, disabled = false
  * Opens the phone's Messages app with `text` already typed in, ready to send.
  * A plain link (not script), so it works under the strict content policy.
  */
-export function TextButton({ text, children = 'SEND BY TEXT', kind = 'primary' }) {
+export function TextButton({ text, children = 'Send by text', kind = 'primary' }) {
   // iOS wants "sms:&body=", everything else "sms:?body=".
   const apple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
   return (
@@ -144,7 +114,7 @@ export function TextButton({ text, children = 'SEND BY TEXT', kind = 'primary' }
   );
 }
 
-export function CopyButton({ text, children = 'COPY', kind = 'primary' }) {
+export function CopyButton({ text, children = 'Copy', kind = 'primary' }) {
   const [done, setDone] = useState(false);
   const timer = useRef();
   useEffect(() => () => clearTimeout(timer.current), []);
@@ -159,13 +129,9 @@ export function CopyButton({ text, children = 'COPY', kind = 'primary' }) {
         } catch { setDone(false); }
       }}
     >
-      {done ? 'COPIED ✓' : children}
+      {done ? 'Copied' : children}
     </Btn>
   );
-}
-
-export function Stamp({ children, tone = 'red' }) {
-  return <span class={`stamp stamp-${tone}`}>{children}</span>;
 }
 
 export function Notice({ children }) {

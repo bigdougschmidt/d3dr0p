@@ -73,8 +73,8 @@ export function normalizePassphrase(raw) {
 /** Human-readable problem with a passphrase, or null if it is acceptable. */
 export function passphraseProblem(raw) {
   const p = normalizePassphrase(raw);
-  if (p.length < MIN_PASSPHRASE) return `Cover key must be at least ${MIN_PASSPHRASE} characters (yours is ${p.length}).`;
-  if (new Set(p).size < 10) return 'Cover key is too repetitive.';
+  if (p.length < MIN_PASSPHRASE) return `A passphrase must be at least ${MIN_PASSPHRASE} characters (yours is ${p.length}).`;
+  if (new Set(p).size < 10) return 'That passphrase is too repetitive.';
   return null;
 }
 
@@ -85,7 +85,7 @@ export function passphraseProblem(raw) {
  */
 export async function deriveIdentity(codenameRaw, passphraseRaw) {
   const codename = normalizeCodename(codenameRaw);
-  if (!CODENAME_RE.test(codename)) throw new Error('Codename must be 3-24 characters: letters, digits, - or _.');
+  if (!CODENAME_RE.test(codename)) throw new Error('A username is 3 to 24 characters: letters, digits, - or _.');
   const problem = passphraseProblem(passphraseRaw);
   if (problem) throw new Error(problem);
   const seed = await scryptAsync(utf8(normalizePassphrase(passphraseRaw)), utf8(`${PROTOCOL}/identity/${codename}`), {
@@ -123,8 +123,8 @@ export function normalizePin(raw) {
 export function pinProblem(raw) {
   const pin = normalizePin(raw);
   if (!/^\d*$/.test(pin)) return 'A PIN is digits only.';
-  if (pin.length < MIN_PIN) return `PIN must be at least ${MIN_PIN} digits.`;
-  if (pin.length > MAX_PIN) return `PIN must be at most ${MAX_PIN} digits.`;
+  if (pin.length < MIN_PIN) return `A PIN must be at least ${MIN_PIN} digits.`;
+  if (pin.length > MAX_PIN) return `A PIN must be at most ${MAX_PIN} digits.`;
   const steps = new Set();
   for (let i = 1; i < pin.length; i++) steps.add((Number(pin[i]) - Number(pin[i - 1]) + 10) % 10);
   // one repeated digit, or a straight run up or down (123456, 987654, 890123)
@@ -143,7 +143,7 @@ export function pinProblem(raw) {
  */
 export async function deriveIdentityFromPasskey(codenameRaw, passkeySecret, pinRaw) {
   const codename = normalizeCodename(codenameRaw);
-  if (!CODENAME_RE.test(codename)) throw new Error('Codename must be 3-24 characters: letters, digits, - or _.');
+  if (!CODENAME_RE.test(codename)) throw new Error('A username is 3 to 24 characters: letters, digits, - or _.');
   if (!(passkeySecret instanceof Uint8Array) || passkeySecret.length !== 32) throw new Error('The passkey did not release a usable secret.');
   const problem = pinProblem(pinRaw);
   if (problem) throw new Error(problem);
@@ -293,7 +293,7 @@ function unpad(padded) {
 export function sealDrop({ plaintext, dropId, fragmentB64, sender, recipient }) {
   const msg = utf8(plaintext);
   if (msg.length === 0) throw new Error('Nothing to encrypt.');
-  if (msg.length > MAX_MESSAGE_BYTES) throw new Error('Message is too long for a single drop.');
+  if (msg.length > MAX_MESSAGE_BYTES) throw new Error('That message is too long.');
   if (!DROP_ID_RE.test(dropId)) throw new Error('Bad drop id.');
   const recipientPub = unb64u(recipient.enc_pub);
   const fragment = unb64u(fragmentB64);
@@ -318,9 +318,9 @@ export function parseEnvelope(raw) {
     .replace(/—/g, '--')
     .replace(/\s+/g, '');
   const m = text.match(/D3D1\.([0-9A-HJKMNP-TV-Z]{10})\.([A-Za-z0-9_-]{64,})/);
-  if (!m) throw new Error('That does not look like a D3Dr0p package. Copy the whole text, starting with D3D1.');
+  if (!m) throw new Error('That does not look like a D3Dr0p message link. Copy the whole link from the text you were sent.');
   const body = unb64u(m[2]);
-  if (body.length < 32 + 16 + PAD_BLOCK) throw new Error('The package is incomplete. Copy the whole text.');
+  if (body.length < 32 + 16 + PAD_BLOCK) throw new Error('That link is incomplete. Copy the whole link from the text you were sent.');
   return { dropId: m[1], ephPub: body.slice(0, 32), ct: body.slice(32) };
 }
 
@@ -340,7 +340,7 @@ export function openDrop({ envelope, fragmentB64, recipient, sender }) {
     plain = unpad(padded);
     padded.fill(0);
   } catch {
-    throw new Error('The package would not open. It may be damaged, cut short, or not meant for you.');
+    throw new Error('The message would not open. The link may be damaged or cut short, or it was not sent to this account.');
   } finally {
     key.fill(0); fragment.fill(0);
   }

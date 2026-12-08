@@ -24,10 +24,10 @@ function problem(e) {
     return Object.assign(new Error(`${UNLOCK === 'Face ID' ? 'Face ID' : 'The passkey prompt'} was cancelled or timed out. Try again.`), { cancelled: true });
   }
   if (e?.name === 'SecurityError') return new Error('Passkeys cannot be used on this address.');
-  if (e?.name === 'InvalidStateError') return new Error('This device already holds a passkey for that codename.');
+  if (e?.name === 'InvalidStateError') return new Error('This device already has a passkey for that username.');
   return e instanceof Error ? e : new Error('The passkey could not be used.');
 }
-const unsupported = () => new Error('This device cannot keep a D3Dr0p key in a passkey. Use a cover key instead.');
+const unsupported = () => new Error('This device cannot sign in with a passkey. Use a passphrase instead.');
 
 function secretOf(credential) {
   const first = credential.getClientExtensionResults?.().prf?.results?.first;

@@ -33,7 +33,7 @@ export async function connect({
     for (const c of info.contacts) {
       const want = pinned.get(c.codename);
       if (want && want !== sealKey(c.fingerprint)) {
-        throw new Error(`Seal mismatch for "${c.codename}": the station now reports ${c.fingerprint}. Refusing to continue.`);
+        throw new Error(`Seal mismatch for "${c.codename}": the server now reports ${c.fingerprint}. Refusing to continue.`);
       }
     }
     return info;
@@ -136,7 +136,7 @@ async function main(argv) {
       case 'reveal': {
         const pkg = rest.length ? rest.join(' ') : await readStdin();
         const got = await op.reveal(pkg);
-        out = { plaintext: got.plaintext, from: got.from, drop_id: got.dropId, opened_at: got.openedAt, burn_deadline: got.burnDeadline };
+        out = { plaintext: got.plaintext, from: got.from, drop_id: got.dropId, sent_at: got.sentAt, opened_at: got.openedAt, burn_deadline: got.burnDeadline };
         if (flags.burn) out.burn = await op.burn(got.dropId);
         break;
       }

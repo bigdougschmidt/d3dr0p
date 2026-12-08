@@ -3564,7 +3564,7 @@ function createHandler({
         return { ...next, rev: row.rev + 1 };
       }
     }
-    throw new HttpError(503, "busy", "The station is busy. Try again.");
+    throw new HttpError(503, "busy", "The service is busy. Try again.");
   }
   async function settleRows(rows) {
     const out = [];
@@ -3621,7 +3621,7 @@ function createHandler({
       throw new HttpError(401, "clock_skew", "Request timestamp is outside the accepted window.");
     }
     if (!CODENAME_RE.test(codename) || !/^[A-Za-z0-9_-]{16,32}$/.test(nonce) || !/^[A-Za-z0-9_-]{86}$/.test(sig)) {
-      throw new HttpError(401, "unauthorized", "Unknown operative or wrong cover key.");
+      throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     }
     return { codename, sig, fields: { station: stationId, route, ts, nonce, body: bodyText } };
   }
@@ -3658,7 +3658,7 @@ function createHandler({
     const refund = ok || strike.locked ? strike.id : crypto.randomUUID();
     await backend.removeStrike(refund).catch(() => backend.removeStrike(refund)).catch(() => {
     });
-    if (!ok) throw new HttpError(401, "unauthorized", "Unknown operative or wrong cover key.");
+    if (!ok) throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     useOnce(sig);
     return me;
   }
@@ -3677,7 +3677,7 @@ function createHandler({
         throw new HttpError(401, "unauthorized", "Enrolment signature did not verify.");
       }
       const badInvite = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
-      const taken = new HttpError(409, "codename_taken", "That codename is already in use.");
+      const taken = new HttpError(409, "codename_taken", "That username is already in use.");
       if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index("codename", codename);
       const record = (kind, role) => ({
@@ -3770,16 +3770,16 @@ function createHandler({
     },
     async "/invites/create"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (!recruits(me)) throw new HttpError(403, "forbidden", "Only a station chief or a handler can recruit.");
+      if (!recruits(me)) throw new HttpError(403, "forbidden", "This account cannot invite people.");
       const grant = body.grant === "handler" ? "handler" : "contact";
-      if (grant === "handler" && me.role !== "admin") throw new HttpError(403, "forbidden", "Only the station chief can commission a handler.");
+      if (grant === "handler" && me.role !== "admin") throw new HttpError(403, "forbidden", "Only the admin can invite an organizer.");
       const kind = grant === "contact" && body.kind === "agent" ? "agent" : "human";
       const label = typeof body.label === "string" ? body.label.trim().slice(0, 40) || null : null;
       const full = async (extra) => {
         const open = (await pendingInvites(me)).length + extra;
-        if (open > MAX_PENDING_INVITES) return new HttpError(429, "too_many", "Too many open invitations. Revoke one first.");
+        if (open > MAX_PENDING_INVITES) return new HttpError(429, "too_many", "Too many open invitations. Cancel one first.");
         if (me.role === "handler" && open + (await contactsOf(me)).length > MAX_HANDLER_CIRCLE) {
-          return new HttpError(429, "circle_full", `A handler's circle holds ${MAX_HANDLER_CIRCLE}, open invitations included.`);
+          return new HttpError(429, "circle_full", `This account can have ${MAX_HANDLER_CIRCLE} contacts, open invitations included.`);
         }
         return null;
       };
@@ -3811,20 +3811,20 @@ function createHandler({
     // Their identity, links, pending drops and receipts are all deleted.
     async "/operatives/retire"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (!recruits(me)) throw new HttpError(403, "forbidden", "Only a station chief or a handler can retire an operative.");
+      if (!recruits(me)) throw new HttpError(403, "forbidden", "This account cannot remove people.");
       const name = String(body.codename ?? "").toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
       const tie = target && target.id !== me.id ? channelInfo(await backend.getChannel(me.id, target.id)) : null;
       const contact = tie?.linked === true && target.role === "operative";
       const member = me.role === "admin" && tie?.linked !== true && tie?.sponsor === me.id && (target.role === "handler" || target.role === "retired");
-      if (!contact && !member) throw new HttpError(404, "no_such_contact", "You have no contact by that codename.");
+      if (!contact && !member) throw new HttpError(404, "no_such_contact", "You have no contact with that username.");
       let also = 0;
       if (member) {
         if (target.role !== "retired") {
           const [row] = await backend.operativesByIds([target.id]);
           const { id, ...record } = openOperative(row) ?? {};
           if (!id || !await backend.updateOperative(id, vault.seal("operative", id, { ...record, role: "retired" }), row.sealed)) {
-            throw new HttpError(409, "conflict", "That handler changed while this was on its way. Try again.");
+            throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
           }
         }
         for (const inv of await backend.invitesByOwner(target.id)) await backend.removeInvite(inv.id, target.id);
@@ -3853,7 +3853,7 @@ function createHandler({
       if (!fresh || typeof proof !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(proof) || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, ts }, proof)) {
         throw new HttpError(400, "bad_proof", "The new key did not prove itself.");
       }
-      const busy = new HttpError(409, "conflict", "Your keys changed while this request was on its way. Sign in again.");
+      const busy = new HttpError(409, "conflict", "Your keys changed while this request was in progress. Sign in again.");
       const [row] = await backend.operativesByIds([me.id]);
       const current = openOperative(row);
       if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
@@ -3880,7 +3880,7 @@ function createHandler({
       const toName = String(body.to ?? "").toLowerCase();
       const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
       if (!to || to.id === me.id || !await linked(me.id, to.id)) {
-        throw new HttpError(404, "no_such_contact", "You have no contact by that codename.");
+        throw new HttpError(404, "no_such_contact", "You have no contact with that username.");
       }
       if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
         throw new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
@@ -3891,10 +3891,10 @@ function createHandler({
       }
       const overCap = (mine, extra) => {
         if (mine.filter((d) => !d.burned_at).length + extra > MAX_LIVE_DROPS) {
-          return new HttpError(429, "too_many", "Too many live drops. Wait for pickups or recall some.");
+          return new HttpError(429, "too_many", "Too many unread messages on their way. Wait for them to be read, or delete some under Sent messages.");
         }
         if (mine.length + extra > MAX_TRACKED_DROPS) {
-          return new HttpError(429, "too_many", "Your burn ledger is full. Shred some receipts or wait for them to expire.");
+          return new HttpError(429, "too_many", "Your sent list is full. Remove some entries or wait a day for them to clear.");
         }
         return null;
       };
@@ -3925,7 +3925,7 @@ function createHandler({
       if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub) {
         await backend.removeDrop(row.id_ix, 0).catch(() => {
         });
-        throw mineChanged ? new HttpError(401, "unauthorized", "Unknown operative or wrong cover key.") : new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
+        throw mineChanged ? new HttpError(401, "unauthorized", "Unknown account or wrong credentials.") : new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
       }
       return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
     },
@@ -3933,13 +3933,13 @@ function createHandler({
       const me = await requireOperative(req, route, bodyText);
       const id = requireDropId(body);
       const ix = dropIx(id);
-      const missing = new HttpError(404, "not_found", "There is no package with that id addressed to you. It may already be ash.");
+      const missing = new HttpError(404, "not_found", "No message with that id was sent to this account. It may already be deleted.");
       const peek = await backend.getDrop(ix);
       if (!peek || peek.recipient !== me.id) throw missing;
       const drop = await mutateDrop(ix, (d) => d.burned_at || d.opened_at ? d : { ...d, opened_at: iso(now()), burn_deadline: iso(now() + BURN_AFTER_OPEN_MS) });
       if (!drop || drop.recipient !== me.id) throw missing;
       if (drop.burned_at || !drop.fragment) {
-        throw new HttpError(410, "burned", "That package has been destroyed and can never be opened again.", {
+        throw new HttpError(410, "burned", "That message has been deleted and can never be opened again.", {
           burned_at: drop.burned_at,
           burn_method: drop.burn_method
         });
@@ -3949,6 +3949,7 @@ function createHandler({
         drop_id: id,
         fragment: drop.fragment,
         from: from.codename,
+        sent_at: drop.created_at,
         opened_at: drop.opened_at,
         burn_deadline: drop.burn_deadline
       });
@@ -3990,10 +3991,10 @@ function createHandler({
       const me = await requireOperative(req, route, bodyText);
       const ix = dropIx(requireDropId(body));
       const row = await backend.getDrop(ix);
-      if (!row || row.sender !== me.id) throw new HttpError(404, "not_found", "No such receipt.");
+      if (!row || row.sender !== me.id) throw new HttpError(404, "not_found", "No such sent message.");
       const drop = await mutateDrop(ix);
       if (drop && !drop.burned_at) {
-        throw new HttpError(409, "not_burned", "Only receipts for destroyed drops can be shredded. Recall it first.");
+        throw new HttpError(409, "not_burned", "Only a deleted message can be removed from the list. Delete it first.");
       }
       if (drop) await backend.removeDrop(ix, drop.rev);
       return json(200, { shredded: true });
@@ -4003,13 +4004,13 @@ function createHandler({
     async "/transport/send"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (!carrier.relay) {
-        throw new HttpError(501, "manual_transport", "This station runs manual transport: copy the package and text it yourself.");
+        throw new HttpError(501, "manual_transport", "Sending is manual here: copy the link and text it yourself.");
       }
       const ix = dropIx(requireDropId(body));
       const row = await backend.getDrop(ix);
-      if (!row || row.sender !== me.id) throw new HttpError(404, "not_found", "No such live drop.");
+      if (!row || row.sender !== me.id) throw new HttpError(404, "not_found", "No such unread message.");
       const drop = await mutateDrop(ix);
-      if (!drop || drop.burned_at) throw new HttpError(404, "not_found", "No such live drop.");
+      if (!drop || drop.burned_at) throw new HttpError(404, "not_found", "No such unread message.");
       const to = await operativeById(drop.recipient);
       if (!to?.phone_e164) throw new HttpError(409, "no_number", "The recipient has no delivery number on file.");
       if (typeof body.envelope !== "string" || body.envelope.length > 4e3 || !body.envelope.startsWith(`D3D1.${drop.id}.`)) {
@@ -4023,9 +4024,9 @@ function createHandler({
     const id = requireDropId(body);
     const ix = dropIx(id);
     const row = await backend.getDrop(ix);
-    if (!row || row[role] !== me.id) throw new HttpError(404, "not_found", "No such drop.");
+    if (!row || row[role] !== me.id) throw new HttpError(404, "not_found", "No such message.");
     const drop = await mutateDrop(ix, (d) => d.burned_at ? d : { ...d, fragment: null, burned_at: iso(now()), burn_method: method });
-    if (!drop) throw new HttpError(404, "not_found", "No such drop.");
+    if (!drop) throw new HttpError(404, "not_found", "No such message.");
     return json(200, {
       drop_id: id,
       burned_at: drop.burned_at,
@@ -4049,7 +4050,7 @@ function createHandler({
           time: iso(now())
         });
       }
-      if (!vault) throw new HttpError(503, "not_configured", "This station has no master key yet.");
+      if (!vault) throw new HttpError(503, "not_configured", "This service has no master key yet.");
       if (req.method !== "POST") throw new HttpError(405, "method_not_allowed", "Use POST.");
       if (route === "/sweep") {
         if (now() - lastSweep >= SWEEP_MIN_INTERVAL_MS) {

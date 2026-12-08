@@ -71,7 +71,7 @@ test('identity is deterministic and passphrase rules are enforced', async () => 
   const again = await deriveIdentity(names.chief.toUpperCase(), `  ${phrase('chief')} `);
   assert.deepEqual(again.sigPub, chief.sigPub);
   assert.deepEqual(again.encPub, chief.encPub);
-  await assert.rejects(deriveIdentity('x', phrase('a')), /Codename/);
+  await assert.rejects(deriveIdentity('x', phrase('a')), /username/);
   await assert.rejects(deriveIdentity('okname', 'short'), /at least 40/);
 });
 
@@ -153,6 +153,7 @@ test('full drop: seal, carry by hand, reveal, burn, receipt, shred', async () =>
   r = (await client.receipts(chief)).sent.find((d) => d.drop_id === made.dropId);
   assert.equal(r.status, 'retrieved');
   assert.ok(r.opened_at);
+  assert.equal(got.sentAt, r.created_at, 'the reader is told when it was sent');
 
   const burn = await client.burnDrop(asset, made.dropId);
   assert.equal(burn.burn_method, 'burned_by_recipient');

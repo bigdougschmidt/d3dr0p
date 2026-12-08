@@ -7,25 +7,25 @@ import {
   normalizePin, normalizeCodename, parseEnvelope, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
 import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
-import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, Stamp, TextButton, Wire } from './kit.jsx';
-import { BURN_METHODS, countersign, explain, suggestCodename, until, when } from './lingo.js';
+import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, TextButton } from './kit.jsx';
+import { explain, goneReason, suggestCodename, until, when } from './words.js';
 
 const api = createClient();
 const IDLE_LOCK_MS = 5 * 60 * 1000;
 const AWAY_LOCK_MS = 2 * 60 * 1000;
-const FORGET_IDLE_MS = 2 * 60 * 1000; // typed-but-unused cover keys are cleared after this
+const FORGET_IDLE_MS = 2 * 60 * 1000; // a typed but unused PIN or passphrase is cleared after this
 const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
 const MAX_CHARS = 1000;
 const PUBLIC_VIEWS = ['gate', 'enlist'];
-const UNLOCK_CAPS = UNLOCK.toUpperCase();
+/** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
+const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
 /** A private copy of an identity's keys, for one operation that must outlive a lock. */
 const copyIdentity = (id) => ({ ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice() });
-const RANK = { admin: 'station chief', handler: 'handler', operative: 'operative' };
-/** Chiefs and handlers bring people in; operatives do not. */
+/** The admin and organizers (role "handler") can invite people; everyone else cannot. */
 const recruits = (me) => me.role === 'admin' || me.role === 'handler';
 const SafariNote = () => (OTHER_IOS_BROWSER
-  ? <p class="banner">On iPhone, {UNLOCK} sign-in is only proven in Safari. If it misbehaves in this browser, open this page in Safari.</p>
+  ? <p class="info">{UNLOCK} sign-in works best in Safari. If it fails here, open this page in Safari.</p>
   : null);
 const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
 const TTLS = [
@@ -47,8 +47,8 @@ function useAction() {
 }
 
 /**
- * Before sign-in there is no session to lock, but a cover key may already be
- * sitting in a field. Clear it if the phone is left alone or the tab is put away.
+ * Before sign-in there is no session to lock, but a PIN or passphrase may
+ * already be sitting in a field. Clear it if the phone is left alone or the tab is put away.
  */
 function useForgetful(clear) {
   useEffect(() => {
@@ -74,7 +74,7 @@ function useForgetful(clear) {
 
 /**
  * What the link that opened the app carried, if anything: an invitation code
- * or a whole package. Both ride after the "#", which browsers never send to a
+ * or a whole encrypted message. Both ride after the "#", which browsers never send to a
  * server. The address bar is cleaned straight away.
  */
 function readLink() {
@@ -84,7 +84,7 @@ function readLink() {
   return { invite: join ? join[1] : null, pkg: pkg ? pkg[1] : null };
 }
 
-/** The text that carries a package: a link back to this app with the package after the "#". */
+/** The text that carries a message: a link back to this app with the encrypted message after the "#". */
 const packageLink = (envelope) => `${location.origin}/#${envelope}`;
 
 export function App() {
@@ -122,10 +122,10 @@ export function App() {
     let last = Date.now();
     let hiddenAt = 0;
     const poke = () => { last = Date.now(); };
-    const check = () => { if (Date.now() - last > IDLE_LOCK_MS) lock('Safehouse locked after 5 quiet minutes.'); };
+    const check = () => { if (Date.now() - last > IDLE_LOCK_MS) lock('Signed out after 5 minutes without activity.'); };
     const onVisibility = () => {
       if (document.hidden) hiddenAt = Date.now();
-      else if (hiddenAt && Date.now() - hiddenAt > AWAY_LOCK_MS) lock('Safehouse locked while you were away.');
+      else if (hiddenAt && Date.now() - hiddenAt > AWAY_LOCK_MS) lock('Signed out because the app was in the background.');
       else check();
     };
     // Leaving the page (closing the tab, following a link) burns an open message.
@@ -135,7 +135,7 @@ export function App() {
     };
     // A page restored from the browser's back/forward cache comes back with
     // its old screen intact: lock it instead of showing it again.
-    const onShow = (e) => { if (e.persisted) lock('Safehouse locked.'); else check(); };
+    const onShow = (e) => { if (e.persisted) lock('Signed out.'); else check(); };
     const timer = setInterval(check, 5000);
     const events = ['pointerdown', 'keydown', 'input'];
     events.forEach((ev) => addEventListener(ev, poke, { passive: true }));
@@ -178,7 +178,7 @@ export function App() {
   const misses = useRef(0);
   const proofFailed = (message) => {
     misses.current += 1;
-    if (misses.current >= 3) { misses.current = 0; lock('Safehouse locked after three wrong tries.'); return null; }
+    if (misses.current >= 3) { misses.current = 0; lock('Signed out after three wrong tries. Sign in again.'); return null; }
     return new Error(message);
   };
   const proofPassed = () => { misses.current = 0; };
@@ -222,8 +222,7 @@ export function App() {
 
   let screen;
   switch (shown) {
-    case 'enlist': screen = <Enlist invite={view.invite} onDone={enter} onBack={() => go('gate')} />; break;
-    case 'briefing': screen = <Briefing {...ctx} />; break;
+    case 'enlist': screen = <Enlist key={view.invite ?? ''} invite={view.invite} onDone={enter} onBack={() => go('gate')} />; break;
     case 'home': screen = <Home {...ctx} />; break;
     case 'compose': screen = <Compose {...ctx} to={view.to} banner={view.banner} />; break;
     case 'sealed': screen = <Sealed {...ctx} drop={view.drop} />; break;
@@ -240,19 +239,16 @@ export function App() {
     <div class="shell">
       {session && (
         <header class="bar">
-          <button type="button" class="bar-home" onClick={() => view.name !== 'revealed' && go('home')} aria-label="Safehouse">
+          <button type="button" class="bar-home" onClick={() => view.name !== 'revealed' && go('home')} aria-label="Home">
             <Logo small />
           </button>
-          <span class="bar-who">
-            <span class="bar-name">{session.me.codename}</span>
-            <span class="bar-role">{RANK[session.me.role] ?? 'operative'}</span>
-          </span>
-          <button type="button" class="btn btn-ghost btn-lock" onClick={() => lock('Safehouse locked.')}>LOCK</button>
+          <span class="bar-name">{session.me.codename}</span>
+          <button type="button" class="btn btn-secondary btn-small" onClick={() => lock('Signed out.')}>Sign out</button>
         </header>
       )}
       <main class="stage" key={view.name}>{screen}</main>
       <footer class="foot">
-        <span>Novelty item. Not for actual espionage.</span>
+        <span>A novelty app. Not for real secrets.</span>
         <a href="/agents">For AI agents</a>
       </footer>
     </div>
@@ -261,23 +257,27 @@ export function App() {
 
 // ---------------------------------------------------------------------------
 
+/** The quiet way back to the home screen at the foot of a screen. */
+const Back = ({ go, children = 'Back' }) => (
+  <div class="links">
+    <button type="button" class="link link-row" onClick={() => go('home')}>{children}</button>
+  </div>
+);
+
 function Gate({ flash, waiting, onEnter, onEnlist }) {
-  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'coverkey');
+  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'passphrase');
   const [codename, setCodename] = useState('');
   const [key, setKey] = useState('');
   const [pin, setPin] = useState('');
-  const [sign] = useState(countersign);
   const { busy, error, run, setError } = useAction();
   useForgetful(() => { setKey(''); setPin(''); });
-  const go = waiting ? 'ENTER & OPEN THE PACKAGE' : 'ENTER THE SAFEHOUSE';
-  const signIn = waiting ? 'SIGN IN & OPEN THE PACKAGE' : `SIGN IN WITH ${UNLOCK_CAPS}`;
 
-  // Passkey: the device hands over the codename and a secret after Face ID;
+  // Passkey: the device hands over the username and a secret after Face ID;
   // the PIN turns that secret into the keys. Nothing else is typed.
   const unlock = () => run(async () => {
     const digits = normalizePin(pin);
     if (!/^\d+$/.test(digits) || digits.length < MIN_PIN || digits.length > MAX_PIN) {
-      throw new Error(`Enter your PIN first (${MIN_PIN} to ${MAX_PIN} digits).`);
+      throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} digits).`);
     }
     let found;
     try {
@@ -286,14 +286,14 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
       // The phone's own sheet (QR code, security key...) is what appears when
       // it holds no D3Dr0p passkey: say so, and point at the way in.
       if (e.cancelled) {
-        throw new Error(`No D3Dr0p passkey answered on this phone. If this phone has never been set up, use SET UP THIS PHONE below: the QR code and security key choices your phone offers cannot help. If you only cancelled, try again.`);
+        throw new Error('Sign-in did not finish. If this device has not been set up yet, tap “New here?” below. The QR code and security key options your device may offer will not work. Otherwise, try again.');
       }
       throw e;
     }
     const { codename: name, credentialId, secret } = found;
     let identity;
     try {
-      if (!name) throw new Error('That passkey does not belong to a D3Dr0p operative.');
+      if (!name) throw new Error('That passkey does not belong to a D3Dr0p account.');
       identity = await deriveIdentityFromPasskey(name, secret, digits);
       const me = await api.whoami(identity);
       setPin('');
@@ -301,7 +301,7 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
     } catch (e) {
       wipeIdentity(identity);
       if (e instanceof ApiError && e.code === 'unauthorized') {
-        throw new Error(`Control does not recognise that PIN for ${name}. After ten wrong tries a codename is refused for 15 minutes, right PIN or not.`);
+        throw new Error(`Wrong PIN for ${name}. Try again. After 10 wrong tries, sign-in is blocked for 15 minutes.`);
       }
       throw e;
     } finally { secret.fill(0); }
@@ -316,58 +316,38 @@ function Gate({ flash, waiting, onEnter, onEnlist }) {
     } catch (e) { wipeIdentity(identity); throw e; }
   });
 
+  const setUp = <button type="button" class="link link-row" onClick={onEnlist}>New here? Set up with your invitation</button>;
   return (
-    <section class="card card-dark">
-      <div class="masthead">
-        <Logo />
-        <p class="tagline">Dead drops for the digitally discreet.</p>
-      </div>
-      <Wire text={flash || (waiting ? 'A package is waiting. Identify yourself to open it.' : 'Identify yourself.')} />
+    <section class="screen">
+      <div class="brand"><Logo /></div>
+      <h1 class="title">{waiting ? 'You have a message' : 'Sign in'}</h1>
+      {waiting && <p class="lede">Sign in to read it.</p>}
+      {flash && <p class="info" role="status">{flash}</p>}
       <SafariNote />
       {mode === 'passkey' ? (
         <>
-          <h2 class="subhead">Already set up on this phone</h2>
-          <Field
-            label="PIN"
-            value={pin}
-            onInput={setPin}
-            masked
-            numeric
-            maxLength={MAX_PIN + 4}
-            onEnter={unlock}
-            hint={`Your PIN, then ${UNLOCK}. The PIN is never stored and never sent.`}
-          />
+          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} onEnter={unlock} />
           <Notice>{error}</Notice>
-          <Btn busy={busy} disabled={!pin} onClick={unlock}>{signIn}</Btn>
-          <div class="door-new">
-            <h2 class="subhead">First time on this phone</h2>
-            <p class="hint">You need an invitation. It arrives as a link in a text message: tap it, or paste its code on the next screen, and this phone is ready in a minute.</p>
-            <Btn kind="ghost" onClick={onEnlist}>SET UP THIS PHONE</Btn>
+          <Btn busy={busy} disabled={!pin} onClick={unlock}>{`Sign in with ${UNLOCK}`}</Btn>
+          <div class="links">
+            {setUp}
+            <button type="button" class="link link-row" onClick={() => { setMode('passphrase'); setError(''); }}>Sign in with a passphrase instead</button>
           </div>
-          <button type="button" class="link link-block" onClick={() => { setMode('coverkey'); setError(''); }}>Signed up with a cover key? Use it instead →</button>
         </>
       ) : (
         <>
-          <Field label="Codename" value={codename} onInput={setCodename} maxLength={24} onEnter={submit} />
-          <Field
-            label="Cover key"
-            value={key}
-            onInput={setKey}
-            masked
-            maxLength={2000}
-            onEnter={submit}
-            action={<PasteButton onPaste={setKey} />}
-            hint="Never stored, never sent. You enter it every time."
-          />
+          <Field label="Username" value={codename} onInput={setCodename} maxLength={24} onEnter={submit} />
+          <Field label="Passphrase" value={key} onInput={setKey} masked maxLength={2000} onEnter={submit} action={<PasteButton onPaste={setKey} />} />
           <Notice>{error}</Notice>
-          <Btn busy={busy} disabled={!codename || !key} onClick={submit}>{go}</Btn>
-          {passkeysAvailable() && (
-            <button type="button" class="link link-block" onClick={() => { setMode('passkey'); setError(''); }}>← Use {UNLOCK} and a PIN</button>
-          )}
-          <button type="button" class="link link-block" onClick={onEnlist}>Holding an invitation? Report for enlistment →</button>
+          <Btn busy={busy} disabled={!codename || !key} onClick={submit}>Sign in</Btn>
+          <div class="links">
+            {setUp}
+            {passkeysAvailable() && (
+              <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setError(''); }}>{`Sign in with ${UNLOCK} instead`}</button>
+            )}
+          </div>
         </>
       )}
-      <p class="countersign">Today's countersign: “{sign}”</p>
     </section>
   );
 }
@@ -398,8 +378,10 @@ async function freshSecret(made) {
 }
 
 function Enlist({ invite: initial, onDone, onBack }) {
-  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'coverkey');
+  const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'passphrase');
   const [invite, setInvite] = useState(initial ?? '');
+  // An invitation that arrived in the link needs no field, unless it is refused.
+  const [askInvite, setAskInvite] = useState(!initial);
   const [codename, setCodename] = useState(suggestCodename);
   const [key, setKey] = useState('');
   const [again, setAgain] = useState('');
@@ -413,16 +395,17 @@ function Enlist({ invite: initial, onDone, onBack }) {
 
   const checkedName = () => {
     const name = normalizeCodename(codename);
-    if (!CODENAME_RE.test(name)) throw new Error('Codename: 3 to 24 letters, digits, - or _ (must start with a letter or digit).');
+    if (!CODENAME_RE.test(name)) throw new Error('A username is 3 to 24 letters, digits, - or _, and starts with a letter or digit.');
     return name;
   };
+  const refusedInvite = (e) => { if (e instanceof ApiError && e.code === 'invalid_invite') setAskInvite(true); };
 
   const withPasskey = () => run(async () => {
     const name = checkedName();
     const digits = checkedPin(pin, pinAgain);
     if (made.current && made.current.codename !== name) {
-      // A passkey made for a codename that was then changed is of no use,
-      // unless the station may already have enlisted it (an answer was lost).
+      // A passkey made for a username that was then changed is of no use,
+      // unless the server may already have enrolled it (an answer was lost).
       if (!made.current.unsure) forgetPasskey(made.current.credentialId);
       made.current = null;
     }
@@ -431,22 +414,23 @@ function Enlist({ invite: initial, onDone, onBack }) {
     const secret = await freshSecret(made.current);
     if (!secret) {
       setConfirm(true);
-      throw new Error(`Passkey created. One more glance to finish: tap CONFIRM WITH ${UNLOCK_CAPS}.`);
+      throw new Error(`Almost done. Tap “Confirm with ${UNLOCK}” to finish.`);
     }
     let identity;
     let entered = false;
     try {
       identity = await deriveIdentityFromPasskey(name, secret, digits);
-      // Until the station says a clear no, this passkey may belong to an
-      // enlisted operative (an answer can be lost on the way back).
+      // Until the server says a clear no, this passkey may belong to an
+      // enrolled account (an answer can be lost on the way back).
       made.current.unsure = true;
       try {
         await api.enroll(identity, { invite: invite.trim() });
       } catch (e) {
         const refused = e instanceof ApiError && (e.code === 'invalid_invite' || e.code === 'codename_taken');
         if (!refused) throw e;
+        refusedInvite(e);
         // Refused, but perhaps only because an earlier try did go through and
-        // its answer was lost: if the station knows these keys, we are in.
+        // its answer was lost: if the server knows these keys, we are in.
         try {
           await api.whoami(identity);
         } catch (probe) {
@@ -458,166 +442,168 @@ function Enlist({ invite: initial, onDone, onBack }) {
       setPin(''); setPinAgain('');
       made.current = null;
       entered = true;
-      onDone(identity, me, { name: 'briefing' }, { credentialId });
+      onDone(identity, me, { name: 'home' }, { credentialId });
     } finally {
       secret.fill(0);
       if (!entered) wipeIdentity(identity);
     }
   });
 
-  const withCoverKey = () => run(async () => {
+  const withPassphrase = () => run(async () => {
     const name = checkedName();
     const problem = passphraseProblem(key);
     if (problem) throw new Error(problem);
-    if (normalizePassphrase(key) !== normalizePassphrase(again)) throw new Error('The two cover keys do not match.');
+    if (normalizePassphrase(key) !== normalizePassphrase(again)) throw new Error('The two passphrases do not match.');
     const identity = await deriveIdentity(name, key);
     try {
       await api.enroll(identity, { invite: invite.trim() });
       const me = await api.whoami(identity);
       setKey(''); setAgain('');
-      onDone(identity, me, { name: 'briefing' });
-    } catch (e) { wipeIdentity(identity); throw e; }
+      onDone(identity, me, { name: 'home' });
+    } catch (e) { wipeIdentity(identity); refusedInvite(e); throw e; }
   });
 
   const passkey = mode === 'passkey';
   return (
-    <section class="card card-dark">
-      <div class="masthead masthead-tight"><Logo small /><Stamp tone="amber">ENLISTMENT</Stamp></div>
-      <Wire text={passkey
-        ? `A new recruit. Keep the codename or change it, choose a PIN, and ${UNLOCK} does the rest. We never learn your PIN, so we can never remind you of it.`
-        : 'A new recruit. Choose a codename and a cover key. We never learn your cover key, so we can never remind you of it.'} />
+    <section class="screen">
+      <div class="brand"><Logo /></div>
+      <h1 class="title">Set up your account</h1>
+      <p class="lede">{askInvite ? 'Paste the invitation link you were sent, then choose a username.' : 'Your invitation is ready. Choose a username.'}</p>
       <SafariNote />
+      {askInvite && (
+        <Field
+          label="Invitation"
+          value={invite}
+          onInput={(v) => setInvite(inviteFrom(v))}
+          maxLength={300}
+          mono
+          action={<PasteButton onPaste={(t) => setInvite(inviteFrom(t))} />}
+          hint={invite ? undefined : 'It arrives as a link in a text message. Tap that link, or paste it here.'}
+        />
+      )}
       <Field
-        label="Invitation code"
-        value={invite}
-        onInput={(v) => setInvite(inviteFrom(v))}
-        maxLength={300}
-        mono
-        action={<PasteButton onPaste={(t) => setInvite(inviteFrom(t))} />}
-        hint={invite ? undefined : 'No invitation? It comes as a link by text from whoever is bringing you in. Tap that link, or paste it here.'}
-      />
-      <Field
-        label="Codename"
+        label="Username"
         value={codename}
         onInput={(v) => { setCodename(v); setError(''); setConfirm(false); }}
         maxLength={24}
-        action={<button type="button" class="link" onClick={() => { setCodename(suggestCodename()); setConfirm(false); }}>ANOTHER</button>}
-        hint="What your contact will know you as. Not your real name."
+        action={<button type="button" class="link" onClick={() => { setCodename(suggestCodename()); setConfirm(false); }}>Suggest another</button>}
+        hint="The name your contact will see. Don't use your real name."
       />
       {passkey ? (
         <>
-          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Not your phone's passcode.`} />
-          <Field label="PIN, once more" value={pinAgain} onInput={setPinAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={withPasskey} />
-          <p class="tradecraft">
-            <strong>Tradecraft.</strong> Your keys are made from two things together: a passkey this device keeps
-            behind {UNLOCK}, and your PIN. Someone holding your unlocked phone still needs the PIN; someone who
-            knows the PIN still needs the phone. Forget the PIN, or lose every device that holds the passkey, and
-            this identity is gone for good.
+          <Field label="PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Don't reuse your phone's passcode.`} />
+          <Field label="Repeat PIN" value={pinAgain} onInput={setPinAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={withPasskey} />
+          <p class="hint">
+            You will sign in with this PIN and {UNLOCK}. Nobody can reset it for you: if you forget the PIN or
+            lose this device, you will need a new invitation.
           </p>
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!invite || !codename || !pin || !pinAgain} onClick={withPasskey}>
-            {confirm ? `CONFIRM WITH ${UNLOCK_CAPS}` : 'ENLIST'}
+            {confirm ? `Confirm with ${UNLOCK}` : 'Create account'}
           </Btn>
-          <button type="button" class="link link-block" onClick={() => { setMode('coverkey'); setError(''); }}>Use a long cover key instead →</button>
         </>
       ) : (
         <>
           <Field
-            label="Cover key"
+            label="Passphrase"
             value={key}
             onInput={setKey}
             masked
             maxLength={2000}
             action={<PasteButton onPaste={setKey} />}
-            hint={`${len} / ${MIN_PASSPHRASE} characters minimum`}
+            hint={`${len} of at least ${MIN_PASSPHRASE} characters`}
           />
           <div class={`meter ${len >= MIN_PASSPHRASE ? 'meter-ok' : ''}`} aria-hidden="true">
             <span style={{ width: `${Math.min(100, (len / MIN_PASSPHRASE) * 100)}%` }} />
           </div>
-          <p class="tradecraft">
-            <strong>Tradecraft.</strong> Pick something long that hides in plain sight: the full web address of an
-            obscure page you can always find again, plus a twist only you know (an extra word, a changed number). A
-            famous page on its own can be guessed. Lose the key and this identity is gone for good.
+          <Field label="Repeat passphrase" value={again} onInput={setAgain} masked maxLength={2000} action={<PasteButton onPaste={setAgain} />} />
+          <p class="hint">
+            Use a long sentence only you would think of. Nobody can reset it for you: if you forget it, you will
+            need a new invitation.
           </p>
-          <Field label="Cover key, once more" value={again} onInput={setAgain} masked maxLength={2000} action={<PasteButton onPaste={setAgain} />} />
           <Notice>{error}</Notice>
-          <Btn busy={busy} disabled={!invite || !codename || !key || !again} onClick={withCoverKey}>ENLIST</Btn>
-          {passkeysAvailable() && (
-            <button type="button" class="link link-block" onClick={() => { setMode('passkey'); setError(''); }}>← Use {UNLOCK} and a PIN</button>
-          )}
+          <Btn busy={busy} disabled={!invite || !codename || !key || !again} onClick={withPassphrase}>Create account</Btn>
         </>
       )}
-      <button type="button" class="link link-block" onClick={onBack}>← Back to the door</button>
-    </section>
-  );
-}
-
-function Briefing({ session, go }) {
-  const chief = recruits(session.me);
-  return (
-    <section class="card card-paper">
-      <Stamp>BRIEFING</Stamp>
-      <h1 class="paper-title">Welcome, {session.me.codename}.</h1>
-      <ol class="rules">
-        <li><strong>One message at a time.</strong> You write it, it is encrypted on this device, and one tap sends it to your contact by text.</li>
-        <li><strong>Read, then burn.</strong> Once a message is read, its key is destroyed. The text left on the phone can never be opened again.</li>
-        <li><strong>Nothing is kept.</strong> No inbox, no history, no saved logins. {session.passkey ? `Your PIN and ${UNLOCK} are asked for every time.` : 'Your cover key is asked for every time.'}</li>
-        <li><strong>Leave no trace.</strong> Delete the scrambled texts from your Messages app when you are done.</li>
-      </ol>
-      <Btn onClick={() => go(chief ? 'recruit' : 'home')}>{chief ? 'RECRUIT YOUR FIRST CONTACT' : 'TO THE SAFEHOUSE'}</Btn>
+      <div class="links">
+        {passkey
+          ? <button type="button" class="link link-row" onClick={() => { setMode('passphrase'); setError(''); }}>Use a passphrase instead</button>
+          : passkeysAvailable() && <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setError(''); }}>{`Use ${UNLOCK} and a PIN instead`}</button>}
+        <button type="button" class="link link-row" onClick={onBack}>Back to sign in</button>
+      </div>
     </section>
   );
 }
 
 function Home({ session, go, refreshMe, pending }) {
   const { me } = session;
-  const [picked, setTarget] = useState('');
-  // contacts can change after a refresh (a recruit just enlisted), so resolve the selection on every render
-  const target = me.contacts.some((c) => c.codename === picked) ? picked : (me.contacts[0]?.codename ?? '');
   const { error, run } = useAction();
   useEffect(() => { run(refreshMe); }, []);
-  const chief = recruits(me);
+  const inviter = recruits(me);
+  const has = me.contacts.length > 0;
   const waiting = me.inbound_live;
-  const status = me.contacts.length === 0
-    ? (chief ? 'The safehouse is yours. You have no contacts yet: recruit one.' : 'Your handler has gone quiet. Stand by.')
-    : waiting > 0
-      ? `${waiting === 1 ? 'A package is' : `${waiting} packages are`} waiting for you. Check your texts.`
-      : 'All quiet. No packages waiting for you.';
 
   return (
-    <section class="card card-dark">
-      <Wire text={status} />
+    <section class="screen">
+      <h1 class="title">{has ? 'Messages' : 'Welcome'}</h1>
+      {!has && (
+        <p class="lede">
+          {inviter
+            ? 'Invite the person you want to message. They get a link by text and are ready in about a minute.'
+            : 'You have no contacts right now. Ask the person who invited you for a new invitation.'}
+        </p>
+      )}
       <Notice>{error}</Notice>
-      {me.contacts.length > 0 && (
-        <div class="contacts" role="radiogroup" aria-label="Contact">
+      {pending
+        ? <Btn onClick={() => go('retrieve')}>Open the message from your link</Btn>
+        : waiting > 0 && (
+          <p class="info">
+            {waiting === 1 ? 'You have an unread message.' : `You have ${waiting} unread messages.`} Tap the link in your texts to open it.
+          </p>
+        )}
+      {me.contacts.length === 1 && (
+        <Btn kind={pending ? 'secondary' : 'primary'} onClick={() => go('compose', { to: me.contacts[0].codename })}>
+          {`New message to ${me.contacts[0].codename}`}
+        </Btn>
+      )}
+      {me.contacts.length > 1 && (
+        <div class="picks">
           {me.contacts.map((c) => (
-            <button
-              type="button"
-              role="radio"
-              aria-checked={target === c.codename}
-              class={`contact ${target === c.codename ? 'contact-on' : ''}`}
-              key={c.codename}
-              onClick={() => setTarget(c.codename)}
-            >
-              <span class="contact-name">{c.codename}</span>
-              <span class="contact-kind">{c.kind === 'agent' ? 'AI agent' : 'operative'}</span>
-              <span class="contact-seal">seal {c.fingerprint}</span>
+            <button type="button" class="pick" key={c.codename} onClick={() => go('compose', { to: c.codename })}>
+              <span class="pick-name">{c.codename}{c.kind === 'agent' && <small>AI agent</small>}</span>
+              <span class="pick-go">New message</span>
             </button>
           ))}
         </div>
       )}
-      {pending && <Btn onClick={() => go('retrieve')}>OPEN THE PACKAGE FROM YOUR LINK</Btn>}
-      <Btn kind={pending ? 'ghost' : 'primary'} disabled={!target} onClick={() => go('compose', { to: target })}>MAKE A DROP</Btn>
-      <Btn kind="paper" onClick={() => go('retrieve')}>RETRIEVE A DROP</Btn>
-      <div class="split">
-        <Btn kind="ghost" onClick={() => go('ledger')}>BURN LEDGER</Btn>
-        {chief && <Btn kind="ghost" onClick={() => go('recruit')}>RECRUIT</Btn>}
+      {has ? (
+        <div class="split">
+          <Btn kind="secondary" onClick={() => go('ledger')}>Sent messages</Btn>
+          {inviter && <Btn kind="secondary" onClick={() => go('recruit')}>Invite</Btn>}
+        </div>
+      ) : inviter && <Btn onClick={() => go('recruit')}>Invite someone</Btn>}
+      <div class="links">
+        {has && <button type="button" class="link link-row" onClick={() => go('retrieve')}>Open a message by pasting its link</button>}
+        {(session.passkey || passkeysAvailable()) && (
+          <button type="button" class="link link-row" onClick={() => go('keys')}>
+            {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
+          </button>
+        )}
       </div>
-      <p class="seal-note">Your seal: {me.fingerprint}. Compare seals with your contact in person once, to be sure nobody is in the middle.</p>
-      {(session.passkey || passkeysAvailable()) && (
-        <button type="button" class="link link-block" onClick={() => go('keys')}>
-          {session.passkey ? 'Change your PIN' : `Switch to ${UNLOCK} and a PIN →`}
-        </button>
+      {has && (
+        <details class="codes">
+          <summary>Security codes</summary>
+          <p class="hint">
+            To be sure nobody is in the middle, compare these with your contact in person or on a call. Both of
+            you should see the same code next to each name.
+          </p>
+          <dl class="rows">
+            <div class="row"><dt>You</dt><dd class="code code-mine">{me.fingerprint}</dd></div>
+            {me.contacts.map((c) => (
+              <div class="row" key={c.codename}><dt>{c.codename}</dt><dd class="code code-theirs">{c.fingerprint}</dd></div>
+            ))}
+          </dl>
+        </details>
       )}
     </section>
   );
@@ -628,14 +614,11 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
   const [text, setText] = useState('');
   const [ttl, setTtl] = useState(86400);
   const { busy, error, run } = useAction();
-  const bytes = utf8(text).length;
-  const packageChars = 16 + Math.ceil(((48 + bytes) * 4) / 3);
-  const texts = packageChars <= 160 ? 1 : Math.ceil(packageChars / 153);
+  const tooLong = utf8(text).length > MAX_MESSAGE_BYTES; // accents, emoji and non-Latin scripts take several bytes each
 
-  const tooLong = bytes > MAX_MESSAGE_BYTES; // accents, emoji and non-Latin scripts take several bytes each
   const seal = () => run(async () => {
-    if (!text.trim()) throw new Error('There is nothing to encrypt.');
-    if (tooLong) throw new Error('That message is too long for one drop. Trim it and try again.');
+    if (!text.trim()) throw new Error('Write a message first.');
+    if (tooLong) throw new Error('That message is too long. Shorten it and try again.');
     const identity = session.identity;
     let drop;
     try {
@@ -643,36 +626,35 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
         to: contact.codename, plaintext: text, ttlSeconds: ttl, contacts: session.me.contacts,
       });
     } catch (e) {
-      // The contact re-keyed since this list was fetched: fetch their new key
-      // (and seal) so the operative can check it and send again.
+      // The contact changed keys since this list was fetched: fetch their new
+      // key (and security code) so it can be checked before sending again.
       if (e instanceof ApiError && e.code === 'stale_contact') { try { await refreshMe(); } catch { /* keep the first error */ } }
       throw e;
     }
-    if (!alive(identity)) return; // locked (or someone else signed in) while sealing
+    if (!alive(identity)) return; // signed out (or someone else signed in) while encrypting
     setText('');
     go('sealed', { drop });
   });
 
-  if (!contact) return <section class="card card-dark"><Notice>No such contact.</Notice><Btn onClick={() => go('home')}>BACK</Btn></section>;
+  if (!contact) return <section class="screen"><Notice>That person is no longer one of your contacts.</Notice><Btn onClick={() => go('home')}>Back</Btn></section>;
   return (
-    <section class="card card-dark">
-      {banner && <p class="banner">{banner}</p>}
-      <Wire text={`Write it once, for ${contact.codename} only. It will not be kept.`} />
+    <section class="screen">
+      <h1 class="title">New message</h1>
+      <p class="lede">To {contact.codename}. It is deleted once they have read it.</p>
+      {banner && <p class="info" role="status">{banner}</p>}
       <Field
-        label={`Message for ${contact.codename}`}
+        label="Your message"
         value={text}
         onInput={setText}
         multiline
         rows={7}
         prose
         maxLength={MAX_CHARS}
-        hint={tooLong
-          ? 'Too long for one drop. Trim it a little.'
-          : `${text.length} / ${MAX_CHARS} characters · about ${texts} text${texts > 1 ? 's' : ''} long once encrypted`}
+        hint={tooLong ? 'Too long. Shorten it a little.' : `${text.length} of ${MAX_CHARS} characters`}
       />
       <div class="field">
-        <div class="field-head"><span class="label">Self-destruct if unread after</span></div>
-        <div class="chips" role="radiogroup" aria-label="Self-destruct timer">
+        <div class="field-head"><span class="label">Delete if unread after</span></div>
+        <div class="chips" role="radiogroup" aria-label="Delete if unread after">
           {TTLS.map((t) => (
             <button type="button" role="radio" aria-checked={ttl === t.seconds} class={`chip ${ttl === t.seconds ? 'chip-on' : ''}`} key={t.seconds} onClick={() => setTtl(t.seconds)}>
               {t.label}
@@ -681,8 +663,8 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
         </div>
       </div>
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={!text.trim() || tooLong} onClick={seal}>ENCRYPT &amp; SEAL</Btn>
-      <button type="button" class="link link-block" onClick={() => go('home')}>← Abort</button>
+      <Btn busy={busy} disabled={!text.trim() || tooLong} onClick={seal}>Encrypt message</Btn>
+      <Back go={go}>Cancel</Back>
     </section>
   );
 }
@@ -691,23 +673,22 @@ function Sealed({ go, drop }) {
   const canShare = typeof navigator.share === 'function';
   const link = packageLink(drop.envelope);
   return (
-    <section class="card card-dark">
-      <div class="masthead masthead-tight"><Stamp tone="green">SEALED</Stamp><span class="dropid">DROP {drop.dropId}</span></div>
-      <Wire text={`Package sealed. Text it to ${drop.to}: one tap opens it on their side. To everyone else it is line noise.`} />
-      <TextButton text={link}>SEND BY TEXT</TextButton>
+    <section class="screen">
+      <h1 class="title">Ready to send</h1>
+      <p class="lede">Text this link to {drop.to}. Only they can open it, and it is deleted once they have read it.</p>
+      <TextButton text={link}>Send by text</TextButton>
       <div class="split">
-        <CopyButton text={link} kind="ghost">COPY LINK</CopyButton>
+        <CopyButton text={link} kind="secondary">Copy link</CopyButton>
         {canShare && (
-          <Btn kind="ghost" onClick={() => navigator.share({ text: link }).catch(() => {})}>SHARE…</Btn>
+          <Btn kind="secondary" onClick={() => navigator.share({ text: link }).catch(() => {})}>Share…</Btn>
         )}
       </div>
-      <pre class="package package-small" aria-label="Encrypted package link">{link}</pre>
-      <Rows items={[
-        ['Burns unread in', until(drop.expiresAt)],
-        ['Fragment seal', drop.fingerprint],
-      ]} />
-      <p class="hint">Your words are already gone from this device. You will see when it is read, and when it burns, in the burn ledger.</p>
-      <Btn kind="ghost" onClick={() => go('home')}>DONE · WIPE THIS SCREEN</Btn>
+      <pre class="linkbox" aria-label="Encrypted message link">{link}</pre>
+      <p class="hint">
+        What you wrote is no longer on this device. If the message is not read within {until(drop.expiresAt)}, it
+        deletes itself. You can see when it is read under Sent messages.
+      </p>
+      <Btn kind="secondary" onClick={() => go('home')}>Done</Btn>
     </section>
   );
 }
@@ -717,19 +698,21 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
   const [key, setKey] = useState('');
   const { busy, error, run } = useAction();
 
-  /** Fetch the fragment (the burn clock starts here), decrypt, show. `signer` holds the keys to use. */
+  /** Fetch the key fragment (the delete timer starts here), decrypt, show. `signer` holds the keys to use. */
   const open = async (signer, text) => {
     const identity = session.identity;
     let drop;
     try {
       drop = await api.revealDrop(signer, text, { contacts: session.me.contacts });
     } catch (e) {
-      // a package that is gone for good should not keep being offered
-      if (e instanceof ApiError && (e.code === 'burned' || e.code === 'not_found')) clearPending();
+      // A message that is gone for good should not keep being offered, and a
+      // link that is damaged or cut short must be replaceable: either way the
+      // link field comes back. Only a network failure keeps the link waiting.
+      if (e instanceof ApiError ? (e.code === 'burned' || e.code === 'not_found') : !(e instanceof TypeError)) clearPending();
       throw e;
     }
     if (!alive(identity)) {
-      // The safehouse locked while the package was being opened: destroy it rather than show it.
+      // Signed out while the message was being opened: delete it rather than show it.
       await api.burnDrop(signer, drop.dropId).catch(() => {});
       return;
     }
@@ -739,38 +722,38 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
     go('revealed', { drop });
   };
 
-  // Inside the safehouse every reveal asks for proof again: the cover key, or
-  // the PIN and a glance. An open safehouse on its own reads nothing.
+  // Once signed in, every message still asks for proof again: the passphrase,
+  // or the PIN and a glance. An open session on its own reads nothing.
   const reveal = () => run(async () => {
-    parseEnvelope(pkg); // fail early, before the burn clock can start
+    try { parseEnvelope(pkg); } catch (e) { clearPending(); throw e; } // fail early, before the delete timer can start
     let proof = null;
     if (session.passkey) {
-      // PIN and a glance, exactly as at the door: the keys are made again
+      // PIN and a glance, exactly as at sign-in: the keys are made again
       // from scratch and must come out the same.
       const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
       try { proof = await deriveIdentityFromPasskey(session.identity.codename, secret, key); } catch { /* not a possible PIN */ } finally { secret.fill(0); }
     } else {
-      try { proof = await deriveIdentity(session.identity.codename, key); } catch { /* not a possible cover key */ }
+      try { proof = await deriveIdentity(session.identity.codename, key); } catch { /* not a possible passphrase */ }
     }
     try {
-      if (!alive(session.identity)) return; // locked while proving: the package stays unopened
+      if (!alive(session.identity)) return; // signed out while proving: the message stays unopened
       if (!proof || !sameKeys(proof, session.identity)) {
-        const refusal = proofFailed(session.passkey ? 'That is not your PIN.' : 'That is not your cover key.');
+        const refusal = proofFailed(session.passkey ? 'That is not your PIN.' : 'That is not your passphrase.');
         if (refusal) throw refusal;
-        return; // third miss: the safehouse has locked
+        return; // third miss: signed out
       }
       proofPassed();
       await open(proof, pkg);
     } finally { wipeIdentity(proof); }
   });
 
-  // Arrived by tapping a package link and just signed in for it: that
-  // sign-in was the proof, so the package opens without asking again.
+  // Arrived by tapping a message link and just signed in for it: that
+  // sign-in was the proof, so the message opens without asking again.
   useEffect(() => {
     if (!auto || !pending) return;
     run(async () => {
-      parseEnvelope(pending);
-      // Its own copy of the keys, so a lock that lands mid-open can still burn the package.
+      try { parseEnvelope(pending); } catch (e) { clearPending(); throw e; }
+      // Its own copy of the keys, so a sign-out that lands mid-open can still delete the message.
       const proof = copyIdentity(session.identity);
       try { await open(proof, pending); } finally { wipeIdentity(proof); }
     });
@@ -779,26 +762,37 @@ function Retrieve({ session, go, openDropRef, alive, pending, clearPending, auto
   useEffect(() => { if (pending) setPkg(pending); }, [pending]);
 
   if (auto && pending && !error) {
-    return <section class="card card-dark"><Wire text="Opening the package…" /></section>;
+    return <section class="screen"><h1 class="title">Opening your message…</h1></section>;
   }
+  const secretName = session.passkey ? 'PIN' : 'passphrase';
   return (
-    <section class="card card-dark">
-      <Wire text={pending ? 'The package from your link is loaded. Prove it is really you.' : 'Paste the package or its link exactly as it arrived. Then prove it is really you.'} />
-      <Field label="Package" value={pkg} onInput={setPkg} multiline rows={5} mono maxLength={8000} placeholder="D3D1.…" action={<PasteButton onPaste={setPkg} />} />
+    <section class="screen">
+      <h1 class="title">Open a message</h1>
+      <p class="lede">
+        {pending
+          ? `Enter your ${secretName} to open the message from your link.`
+          : `Paste the link you were sent, then enter your ${secretName}.`}
+      </p>
+      {!pending && (
+        <Field label="Message link" value={pkg} onInput={setPkg} multiline rows={4} mono maxLength={8000} action={<PasteButton onPaste={setPkg} />} />
+      )}
       {session.passkey
         ? <Field label="PIN" value={key} onInput={setKey} masked numeric maxLength={MAX_PIN + 4} onEnter={reveal} />
-        : <Field label="Cover key" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />}
+        : <Field label="Passphrase" value={key} onInput={setKey} masked maxLength={2000} onEnter={reveal} action={<PasteButton onPaste={setKey} />} />}
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={!pkg.trim() || !key} onClick={reveal}>
-        {session.passkey ? `DECRYPT WITH ${UNLOCK_CAPS}` : 'DECRYPT'}
+        {session.passkey ? `Open with ${UNLOCK}` : 'Open message'}
       </Btn>
-      <button type="button" class="link link-block" onClick={() => go('home')}>← Back</button>
+      <div class="links">
+        {pending && <button type="button" class="link link-row" onClick={() => { clearPending(); setPkg(''); }}>Paste a different link</button>}
+        <button type="button" class="link link-row" onClick={() => go('home')}>Back</button>
+      </div>
     </section>
   );
 }
 
 function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
-  // The countdown follows the station's deadline, not a local guess.
+  // The countdown follows the server's deadline, not a local guess.
   const deadline = Date.parse(drop.burnDeadline);
   const [left, setLeft] = useState(() => deadline - api.serverNow());
   const [burning, setBurning] = useState(false);
@@ -814,12 +808,12 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
     run(async () => {
       const [receipt] = await Promise.all([
         api.burnDrop(session.identity, drop.dropId),
-        new Promise((r) => setTimeout(r, 1700)), // let the paper finish burning
+        new Promise((r) => setTimeout(r, 450)), // let the words fade out
       ]);
-      if (!alive(session.identity)) return; // locked meanwhile; the lock already cleared the screen
+      if (!alive(session.identity)) return; // signed out meanwhile; that already cleared the screen
       openDropRef.current = null;
       if (thenReply) {
-        go('compose', { to: drop.from, banner: `Previous package destroyed at ${when(receipt.burned_at)}. Nothing remains.` });
+        go('compose', { to: drop.from, banner: 'The message you just read has been deleted.' });
       } else {
         go('burned', { receipt, from: drop.from });
       }
@@ -832,7 +826,7 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
       setLeft(ms);
       if (ms <= 0) {
         scrubReveal(); // the words leave the screen at zero, whatever the network is doing
-        if (Date.now() - lastTry.current > 5000) burn(false); // and keep trying until the station confirms
+        if (Date.now() - lastTry.current > 5000) burn(false); // and keep trying until the server confirms
       }
     }, 500);
     return () => clearInterval(timer);
@@ -841,22 +835,24 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
   const secs = Math.max(0, Math.ceil(left / 1000));
   const canReply = session.me.contacts.some((c) => c.codename === drop.from);
   return (
-    <section class="card card-bare">
-      <div class={`paper ${burning ? 'paper-burning' : ''}`}>
-        <div class="paper-head">
-          <Stamp>EYES ONLY</Stamp>
-          <span class="paper-meta">FROM {drop.from}<br />READ {when(drop.openedAt)}</span>
-        </div>
+    <section class="screen">
+      <h1 class="from">
+        From <strong>{drop.from}</strong>
+        {drop.sentAt && <small>Sent {when(drop.sentAt)}</small>}
+      </h1>
+      <div class={`letter ${burning ? 'letter-going' : ''}`}>
         <p class="message">{drop.plaintext}</p>
-        <span class="ember" aria-hidden="true" />
       </div>
-      <div class="fuse" role="timer" aria-label="Time until self-destruct">
-        <span class="fuse-bar"><span style={{ width: `${Math.max(0, Math.min(100, (left / BURN_WINDOW_MS) * 100))}%` }} /></span>
-        <span class="fuse-text">Self-destructs in {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, '0')}</span>
+      <div class="timer" role="timer" aria-label="Time until this message deletes itself">
+        <span class="timer-bar"><span style={{ width: `${Math.max(0, Math.min(100, (left / BURN_WINDOW_MS) * 100))}%` }} /></span>
+        <span class="timer-text">Deletes itself in {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, '0')}</span>
       </div>
       <Notice>{error}</Notice>
-      {canReply && <Btn busy={burning} onClick={() => burn(true)}>BURN &amp; REPLY</Btn>}
-      <Btn kind="danger" busy={burning} onClick={() => burn(false)}>BURN AFTER READING</Btn>
+      <div class="split">
+        {canReply && <Btn busy={burning} onClick={() => burn(true)}>Reply</Btn>}
+        <Btn kind="secondary" busy={burning} onClick={() => burn(false)}>Delete</Btn>
+      </div>
+      <p class="hint">{canReply ? 'Either button deletes this message for good.' : 'This deletes the message for good.'}</p>
     </section>
   );
 }
@@ -864,24 +860,23 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal }) {
 function Burned({ session, go, receipt, from }) {
   const canReply = session.me.contacts.some((c) => c.codename === from);
   return (
-    <section class="card card-dark">
-      <div class="masthead masthead-tight"><Stamp>DESTROYED</Stamp><span class="dropid">DROP {receipt.drop_id}</span></div>
-      <Wire text="It never existed." />
+    <section class="screen">
+      <h1 class="title">Message deleted</h1>
+      <p class="lede">
+        Nobody can open it again. The link in your texts no longer works, so you can delete that text too.
+      </p>
       <Rows items={[
         ['Read', when(receipt.opened_at)],
-        ['Destroyed', when(receipt.burned_at)],
-        ['Method', BURN_METHODS[receipt.burn_method] ?? receipt.burn_method],
-        ['Fragment seal', receipt.fingerprint],
+        ['Deleted', when(receipt.burned_at)],
       ]} />
-      <p class="hint">
-        The key fragment for this package has been erased. The scrambled text still sitting in your Messages app can
-        never be opened again, by anyone. Delete it anyway: tidy agents leave nothing. {from} can see this receipt.
-      </p>
-      {canReply && <Btn onClick={() => go('compose', { to: from })}>REPLY TO {from.toUpperCase()}</Btn>}
-      <Btn kind="ghost" onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+      <p class="hint">{from} can see that you read it.</p>
+      {canReply && <Btn onClick={() => go('compose', { to: from })}>{`Reply to ${from}`}</Btn>}
+      <Btn kind="secondary" onClick={() => go('home')}>Done</Btn>
     </section>
   );
 }
+
+const SENT_STATE = { live: 'Not read yet', retrieved: 'Read', burned: 'Deleted' };
 
 function Ledger({ session, go }) {
   const [data, setData] = useState(null);
@@ -889,43 +884,54 @@ function Ledger({ session, go }) {
   const load = () => run(async () => setData(await api.receipts(session.identity)));
   useEffect(() => { load(); }, []);
   const act = (fn) => run(async () => { await fn(); setData(await api.receipts(session.identity)); });
+  const none = data && data.sent.length === 0;
 
   return (
-    <section class="card card-dark">
-      <div class="masthead masthead-tight"><Stamp tone="amber">BURN LEDGER</Stamp>
-        <button type="button" class="link" onClick={load}>REFRESH</button>
+    <section class="screen">
+      <div class="sent-head">
+        <h1 class="title">Sent messages</h1>
+        <button type="button" class="link" onClick={load}>Refresh</button>
       </div>
-      <Wire text={data && data.sent.length === 0 ? 'No trail. As it should be.' : 'Every drop you made that still leaves a trace.'} />
+      <p class="lede">
+        {none
+          ? 'Nothing here. A message you send is listed until a day after it is deleted.'
+          : 'See when a message is read, or delete it before it is.'}
+      </p>
       <Notice>{error}</Notice>
-      {!data && busy && <p class="redacting">RETRIEVING</p>}
-      {data?.sent.map((d) => (
-        <article class={`receipt receipt-${d.status}`} key={d.drop_id}>
-          <header>
-            <span class="dropid">DROP {d.drop_id}</span>
-            <Stamp tone={d.status === 'burned' ? 'red' : d.status === 'retrieved' ? 'amber' : 'green'}>
-              {d.status === 'burned' ? 'ASH' : d.status === 'retrieved' ? 'READ' : 'IN PLAY'}
-            </Stamp>
-          </header>
-          <Rows items={[
-            ['To', d.to],
-            ['Dropped', when(d.created_at)],
-            ['Read', d.opened_at ? when(d.opened_at) : 'Not yet'],
-            d.status === 'live' && ['Burns unread in', until(d.expires_at)],
-            d.status === 'retrieved' && ['Burns in', until(d.burn_deadline)],
-            d.burned_at && ['Destroyed', when(d.burned_at)],
-            d.burned_at && ['Method', BURN_METHODS[d.burn_method] ?? d.burn_method],
-            ['Fragment seal', d.fingerprint],
-          ]} />
-          {d.status === 'burned'
-            ? <Btn kind="ghost" onClick={() => act(() => api.shredReceipt(session.identity, d.drop_id))}>SHRED THIS RECEIPT</Btn>
-            : <Btn kind="danger" onClick={() => act(() => api.recallDrop(session.identity, d.drop_id))}>RECALL &amp; DESTROY</Btn>}
-        </article>
-      ))}
-      {data && <p class="hint">Receipts shred themselves 24 hours after the burn. After that there is no record a drop was ever made.</p>}
-      <Btn kind="ghost" onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+      {!data && busy && <p class="hint">Loading…</p>}
+      {data && !none && (
+        <div class="sent">
+          {data.sent.map((d) => (
+            <article class="sent-item" key={d.drop_id}>
+              <div class="sent-head">
+                <span class="sent-to">To {d.to}</span>
+                <span class={`state state-${d.status}`}>{SENT_STATE[d.status] ?? d.status}</span>
+              </div>
+              <Rows items={[
+                ['Sent', when(d.created_at)],
+                d.opened_at && ['Read', when(d.opened_at)],
+                d.status === 'live' && ['Deletes itself if unread in', until(d.expires_at)],
+                d.status === 'retrieved' && ['Deletes itself in', until(d.burn_deadline)],
+                d.burned_at && ['Deleted', when(d.burned_at)],
+                d.burned_at && ['Why', goneReason(d.burn_method, true)],
+              ]} />
+              {d.status === 'burned'
+                ? <Btn kind="secondary" onClick={() => act(() => api.shredReceipt(session.identity, d.drop_id))}>Remove from this list</Btn>
+                : <Btn kind="danger" onClick={() => act(() => api.recallDrop(session.identity, d.drop_id))}>Delete this message</Btn>}
+            </article>
+          ))}
+        </div>
+      )}
+      <Back go={go} />
     </section>
   );
 }
+
+const INVITE_KINDS = {
+  person: ['A contact', 'The two of you can message each other.'],
+  agent: ['An AI agent', 'A program you can message. Whoever runs it sets it up.'],
+  handler: ['An organizer', 'Gets an account of their own and can invite up to three contacts. You cannot message them or see who they invite.'],
+};
 
 function Recruit({ session, go, refreshMe }) {
   const { me } = session;
@@ -938,7 +944,7 @@ function Recruit({ session, go, refreshMe }) {
   const { busy, error, run } = useAction();
   const reload = async () => {
     setPending((await api.listInvites(session.identity)).invites);
-    await refreshMe(); // a recruit may have enlisted, or a place in the circle changed
+    await refreshMe(); // someone may have joined, or a place may have opened up
   };
   useEffect(() => { run(reload); }, []);
 
@@ -954,97 +960,109 @@ function Recruit({ session, go, refreshMe }) {
   const agentSetup = fresh && [
     `curl -fsSO ${location.origin}/agent/d3dr0p.mjs`,
     `export D3DR0P_URL=${location.origin}`,
-    'export D3DR0P_CODENAME=<pick-a-codename>',
+    'export D3DR0P_CODENAME=<choose-a-username>',
     "export D3DR0P_PASSPHRASE='<40+ characters, kept secret>'",
     `node d3dr0p.mjs enroll --invite ${fresh.code}`,
   ].join('\n');
-  const choices = [['person', 'My contact'], ['agent', 'An AI agent'], ...(admin ? [['handler', 'A new handler']] : [])];
+  const kinds = ['person', 'agent', ...(admin ? ['handler'] : [])];
   const left = me.circle ? me.circle.max - me.circle.used : null;
-  const wire = what === 'handler'
-    ? 'Commission a handler. They get a safehouse of their own and may recruit up to three contacts. You will not exchange drops with them or see who they bring in; you can only retire them.'
-    : 'Forge a one-time invitation. It works once, for seven days, and links the recruit to you alone.';
 
   return (
-    <section class="card card-dark">
-      <div class="masthead masthead-tight"><Stamp tone="amber">RECRUITMENT</Stamp></div>
-      <Wire text={wire} />
-      <div class="chips" role="radiogroup" aria-label="Recruit type">
-        {choices.map(([k, name]) => (
-          <button type="button" role="radio" aria-checked={what === k} class={`chip ${what === k ? 'chip-on' : ''}`} key={k} onClick={() => { setWhat(k); setFresh(null); }}>{name}</button>
+    <section class="screen">
+      <h1 class="title">Invite</h1>
+      <p class="lede">An invitation is a link that works once and expires after 7 days.</p>
+      <div class="choices" role="radiogroup" aria-label="Who the invitation is for">
+        {kinds.map((k) => (
+          <button type="button" role="radio" aria-checked={what === k} class={`choice ${what === k ? 'choice-on' : ''}`} key={k} onClick={() => { setWhat(k); setFresh(null); }}>
+            <strong>{INVITE_KINDS[k][0]}</strong>
+            <span>{INVITE_KINDS[k][1]}</span>
+          </button>
         ))}
       </div>
-      {left !== null && <p class="hint">{left > 0 ? `${left} of ${me.circle.max} places left in your circle (open invitations count).` : 'Your circle is full. Retire a contact or revoke an invitation to free a place.'}</p>}
-      <Field label="Note to self (optional)" value={label} onInput={setLabel} maxLength={40} hint="Only you see this. Avoid real names." />
+      {left !== null && (
+        <p class="hint">
+          {left > 0
+            ? `You can add ${left} more ${left === 1 ? 'contact' : 'contacts'} (${me.circle.max} in total, counting open invitations).`
+            : 'You have no places left. Remove a contact or cancel an invitation first.'}
+        </p>
+      )}
+      <Field label="Note for yourself (optional)" value={label} onInput={setLabel} maxLength={40} hint="Only you see this. Don't use real names." />
       <Notice>{error}</Notice>
-      <Btn busy={busy} disabled={left === 0} onClick={forge}>FORGE INVITATION</Btn>
+      <Btn busy={busy} disabled={left === 0} onClick={forge}>Create invitation</Btn>
       {fresh && fresh.kind === 'human' && (
-        <div class="forged">
-          <p class="hint">{fresh.grant === 'handler' ? 'Text this link to your new handler.' : 'Text this link to your recruit.'} It is shown only once.</p>
-          <TextButton text={link}>SEND INVITATION BY TEXT</TextButton>
-          <CopyButton text={link} kind="ghost">COPY INVITATION LINK</CopyButton>
-          <pre class="package package-small">{link}</pre>
+        <div class="group fresh">
+          <p class="info" role="status">Invitation created. Text this link to them now: it is shown only once.</p>
+          <TextButton text={link}>Send by text</TextButton>
+          <CopyButton text={link} kind="secondary">Copy link</CopyButton>
+          <pre class="linkbox">{link}</pre>
         </div>
       )}
       {fresh && fresh.kind === 'agent' && (
-        <div class="forged">
-          <p class="hint">Give these commands to the agent's operator. The invitation is shown only once. Full instructions are on the “For AI agents” page.</p>
-          <pre class="package">{agentSetup}</pre>
-          <CopyButton text={agentSetup}>COPY SETUP COMMANDS</CopyButton>
+        <div class="group fresh">
+          <p class="info" role="status">Invitation created. Give these commands to whoever runs the agent: they are shown only once. The “For AI agents” page explains the rest.</p>
+          <pre class="linkbox linkbox-tall">{agentSetup}</pre>
+          <CopyButton text={agentSetup}>Copy commands</CopyButton>
         </div>
       )}
       {pending.length > 0 && (
-        <div class="pending">
-          <h2 class="subhead">Open invitations</h2>
-          {pending.map((i) => (
-            <div class="pending-row" key={i.id}>
-              <span>{i.grant === 'handler' ? 'Handler' : i.kind === 'agent' ? 'AI agent' : 'Contact'}{i.label ? ` · ${i.label}` : ''}<br /><small>expires in {until(i.expires_at)}</small></span>
-              <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>REVOKE</button>
-            </div>
-          ))}
+        <div class="group">
+          <h2 class="section">Open invitations</h2>
+          <div class="people">
+            {pending.map((i) => (
+              <div class="person" key={i.id}>
+                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : 'Contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
+                <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>Cancel</button>
+              </div>
+            ))}
+          </div>
         </div>
       )}
       {me.contacts.length > 0 && (
-        <div class="pending">
-          <h2 class="subhead">Your contacts</h2>
-          {me.contacts.map((c) => (
-            <div class="pending-row" key={c.codename}>
-              <span>{c.codename}<br /><small>{c.kind === 'agent' ? 'AI agent' : 'operative'}</small></span>
-              <button type="button" class="link link-danger" onClick={() => retire(c.codename)}>
-                {retiring === c.codename ? 'CONFIRM: ERASE THEM' : 'RETIRE'}
-              </button>
-            </div>
-          ))}
-          <p class="hint">Retiring erases an operative's identity, links and pending drops. Use it if their phone is lost or their PIN or cover key is compromised; then send them a new invitation.</p>
+        <div class="group">
+          <h2 class="section">Your contacts</h2>
+          <div class="people">
+            {me.contacts.map((c) => (
+              <div class="person" key={c.codename}>
+                <span>{c.codename}{c.kind === 'agent' && <small>AI agent</small>}</span>
+                <button type="button" class="link link-danger" onClick={() => retire(c.codename)}>
+                  {retiring === c.codename ? 'Tap again to remove' : 'Remove'}
+                </button>
+              </div>
+            ))}
+          </div>
+          <p class="hint">Removing someone deletes their account and any unread messages between you. Do this if their phone is lost, then send them a new invitation.</p>
         </div>
       )}
       {admin && (me.members ?? []).length > 0 && (
-        <div class="pending">
-          <h2 class="subhead">Handlers you commissioned</h2>
-          {me.members.map((m) => (
-            <div class="pending-row" key={m.codename}>
-              <span>{m.codename}<br /><small>handler</small></span>
-              <button type="button" class="link link-danger" onClick={() => retire(m.codename)}>
-                {retiring === m.codename ? 'CONFIRM: ERASE THEM AND THEIR CIRCLE' : 'RETIRE'}
-              </button>
-            </div>
-          ))}
-          <p class="hint">Retiring a handler also erases everyone they recruited.</p>
+        <div class="group">
+          <h2 class="section">Organizers</h2>
+          <div class="people">
+            {me.members.map((m) => (
+              <div class="person" key={m.codename}>
+                <span>{m.codename}</span>
+                <button type="button" class="link link-danger" onClick={() => retire(m.codename)}>
+                  {retiring === m.codename ? 'Tap again to remove' : 'Remove'}
+                </button>
+              </div>
+            ))}
+          </div>
+          <p class="hint">Removing an organizer also removes everyone they invited.</p>
         </div>
       )}
-      <Btn kind="ghost" onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+      <Back go={go} />
     </section>
   );
 }
 
 /**
- * Change what this operative's keys are made from: move a cover-key identity
- * onto a passkey and PIN, or give a passkey identity a new PIN. Either way the
- * keys themselves change, so the station destroys every package in flight.
+ * Change what this account's keys are made from: move a passphrase account
+ * onto a passkey and PIN, or give a passkey account a new PIN. Either way the
+ * keys themselves change, so the server deletes every unread message.
  */
 function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   // fixed when the screen opens: after a switch-over the session has a passkey too
   const [changing] = useState(() => Boolean(session.passkey));
-  const [current, setCurrent] = useState(''); // the cover key or PIN in force now
+  const [current, setCurrent] = useState(''); // the passphrase or PIN in force now
   const [pin, setPin] = useState('');
   const [again, setAgain] = useState('');
   const [confirm, setConfirm] = useState(false);
@@ -1070,23 +1088,23 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
       secret = await freshSecret(made.current);
       if (!secret) {
         setConfirm(true);
-        throw new Error(`Passkey created. One more glance to finish: tap CONFIRM WITH ${UNLOCK_CAPS}.`);
+        throw new Error(`Almost done. Tap “Confirm with ${UNLOCK}” to finish.`);
       }
     }
     let prover = null;
     let next;
     let adopted = false;
     try {
-      // An open safehouse is not enough to change the locks: the keys in force
-      // are made again from what the operative knows, and must come out the same.
+      // Being signed in is not enough to change the keys: the keys in force
+      // are made again from what the person knows, and must come out the same.
       try {
         prover = changing ? await deriveIdentityFromPasskey(name, secret, current) : await deriveIdentity(name, current);
-      } catch { /* not a possible PIN or cover key */ }
-      if (!alive(identity)) return; // locked meanwhile: nothing was changed
+      } catch { /* not a possible PIN or passphrase */ }
+      if (!alive(identity)) return; // signed out meanwhile: nothing was changed
       if (!prover || !sameKeys(prover, identity)) {
-        const refusal = proofFailed(changing ? 'That is not your current PIN.' : 'That is not your cover key.');
+        const refusal = proofFailed(changing ? 'That is not your current PIN.' : 'That is not your passphrase.');
         if (refusal) throw refusal;
-        return; // third miss: the safehouse has locked
+        return; // third miss: signed out
       }
       proofPassed();
       next = await deriveIdentityFromPasskey(name, secret, digits);
@@ -1095,7 +1113,7 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
       try {
         res = await api.rotateKeys(prover, next);
       } catch (e) {
-        // If the answer was lost on the way back, the station may already have
+        // If the answer was lost on the way back, the server may already have
         // the new keys (the old ones then stop working). Ask with the new ones.
         if (e instanceof ApiError && e.code !== 'unauthorized') throw e;
         try { await api.whoami(next); } catch { throw e; }
@@ -1115,33 +1133,33 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
 
   if (done) {
     return (
-      <section class="card card-paper">
-        <div><Stamp>RE-KEYED</Stamp></div>
-        <h1 class="paper-title">{changing ? 'New PIN in force.' : `${UNLOCK} and PIN in force.`}</h1>
-        <p class="paper-text">
-          {changing ? 'Your old PIN no longer opens anything.' : 'Your cover key no longer opens anything. From now on: your PIN, then a glance.'}
-          {' '}Your seal has changed, so tell your contact to expect a new one.
-          {done.destroyed > 0 && ` ${done.destroyed === 1 ? 'One package in flight was' : `${done.destroyed} packages in flight were`} destroyed; send again if it mattered.`}
+      <section class="screen">
+        <h1 class="title">{changing ? 'PIN changed' : 'Sign-in changed'}</h1>
+        <p class="lede">
+          {changing ? 'Your old PIN no longer works.' : `Your passphrase no longer works. From now on you sign in with your PIN and ${UNLOCK}.`}
+          {' '}Your security code has changed too: tell your contact, so they can compare it again.
+          {done.destroyed > 0 && ` ${done.destroyed === 1 ? 'One unread message was' : `${done.destroyed} unread messages were`} deleted. Send again if it mattered.`}
         </p>
-        <Btn onClick={() => go('home')}>BACK TO THE SAFEHOUSE</Btn>
+        <Btn onClick={() => go('home')}>Done</Btn>
       </section>
     );
   }
   return (
-    <section class="card card-dark">
-      <Wire text={changing
-        ? 'A new PIN means new keys. Anything still in flight to or from you will be destroyed.'
-        : `Trade the long cover key for a PIN and ${UNLOCK}. Same codename, same contacts, new keys: anything still in flight to or from you will be destroyed.`} />
+    <section class="screen">
+      <h1 class="title">{changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
+      <p class="lede">
+        {changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
+      </p>
       {changing
         ? <Field label="Current PIN" value={current} onInput={setCurrent} masked numeric maxLength={MAX_PIN + 4} />
-        : <Field label="Current cover key" value={current} onInput={setCurrent} masked maxLength={2000} action={<PasteButton onPaste={setCurrent} />} hint="One last time." />}
-      <Field label="New PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Not your phone's passcode.`} />
-      <Field label="New PIN, once more" value={again} onInput={setAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={submit} />
+        : <Field label="Current passphrase" value={current} onInput={setCurrent} masked maxLength={2000} action={<PasteButton onPaste={setCurrent} />} />}
+      <Field label="New PIN" value={pin} onInput={setPin} masked numeric maxLength={MAX_PIN + 4} hint={`${MIN_PIN} to ${MAX_PIN} digits. Don't reuse your phone's passcode.`} />
+      <Field label="Repeat new PIN" value={again} onInput={setAgain} masked numeric maxLength={MAX_PIN + 4} onEnter={submit} />
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={!current || !pin || !again} onClick={submit}>
-        {confirm ? `CONFIRM WITH ${UNLOCK_CAPS}` : changing ? 'CHANGE PIN' : `SWITCH TO ${UNLOCK_CAPS} + PIN`}
+        {confirm ? `Confirm with ${UNLOCK}` : changing ? 'Change PIN' : 'Switch'}
       </Btn>
-      <button type="button" class="link link-block" onClick={() => go('home')}>← Back</button>
+      <Back go={go} />
     </section>
   );
 }

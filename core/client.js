@@ -99,7 +99,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     const name = normalizeCodename(codename);
     const list = contacts ?? (await whoami(identity)).contacts;
     const contact = list.find((c) => c.codename === name);
-    if (!contact) throw new ApiError(404, 'no_such_contact', 'You have no contact by that codename.');
+    if (!contact) throw new ApiError(404, 'no_such_contact', 'You have no contact with that username.');
     return contact;
   }
 
@@ -139,7 +139,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       // Checked before a drop is reserved, so a refused message leaves nothing behind.
       const size = utf8(String(plaintext ?? '')).length;
       if (size === 0) throw new Error('Nothing to encrypt.');
-      if (size > MAX_MESSAGE_BYTES) throw new Error('Message is too long for a single drop.');
+      if (size > MAX_MESSAGE_BYTES) throw new Error('That message is too long.');
       const recipient = await contactFor(identity, to, contacts);
       const drop = await call(identity, '/drops/create', {
         to: recipient.codename, ttl_seconds: ttlSeconds, to_enc_pub: recipient.enc_pub,
@@ -170,6 +170,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         plaintext,
         dropId: envelope.dropId,
         from: sender.codename,
+        sentAt: opened.sent_at,
         openedAt: opened.opened_at,
         burnDeadline: opened.burn_deadline,
         fingerprint: fragmentFingerprint(opened.fragment),

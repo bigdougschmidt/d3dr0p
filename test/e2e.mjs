@@ -44,7 +44,7 @@ const click = (page, name) => page.getByRole('button', { name, exact: true }).cl
 /** Tap a button that needs the passkey; some devices ask for a second glance before they hand over the secret. */
 async function withFaceId(page, button, done) {
   await click(page, button);
-  const again = page.getByRole('button', { name: 'CONFIRM WITH FACE ID', exact: true });
+  const again = page.getByRole('button', { name: 'Confirm with Face ID', exact: true });
   await done.or(again).first().waitFor();
   if (await again.isVisible()) { await again.click(); await done.waitFor(); }
 }
@@ -58,8 +58,14 @@ const putAway = (page) => page.evaluate(() => {
   document.dispatchEvent(new Event('visibilitychange'));
   Date.now = realNow;
 });
-const sealOf = async (page) => (await page.locator('.seal-note').innerText()).match(/([0-9A-F]{4} ){3}[0-9A-F]{4}/)[0];
-const home = (page) => page.getByRole('button', { name: 'RETRIEVE A DROP' });
+const CODE = /^([0-9A-F]{4} ){3}[0-9A-F]{4}$/;
+/** Security codes sit in a closed "Security codes" section on the home screen; read them without opening it. */
+const codeOf = async (page) => { const code = (await page.locator('.code-mine').textContent()).trim(); assert.match(code, CODE); return code; };
+const home = (page) => page.getByRole('button', { name: 'Sent messages', exact: true });
+const pasteLink = 'Open a message by pasting its link';
+/** Home screen: tap a contact to start a message to them. */
+const writeTo = (page, name) => page.getByRole('button', { name: new RegExp(`New message.*${name}|${name}.*New message`) }).click();
+const linkShown = async (page) => (await page.locator('.linkbox').innerText()).trim();
 
 try {
   const chief = await phone('chief');
@@ -67,325 +73,329 @@ try {
 
   // --- the gate, before anything else: a PIN and Face ID by default
   await chief.page.goto(url);
-  await chief.page.getByText('Identify yourself.').waitFor();
-  await chief.page.waitForTimeout(600);
+  await chief.page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
   await snap(chief.page, '01-gate');
   await field(chief.page, 'PIN').fill('12');
-  await click(chief.page, 'SIGN IN WITH FACE ID');
-  await chief.page.getByText('Enter your PIN first').waitFor();
+  await click(chief.page, 'Sign in with Face ID');
+  await chief.page.getByText('Enter your PIN (6 to 12 digits).').waitFor();
   // a PIN left in the field is forgotten when the phone is put away
   await field(chief.page, 'PIN').fill('482915');
   await putAway(chief.page);
   await chief.page.waitForFunction(() => [...document.querySelectorAll('input')].every((el) => el.value === ''));
   // a phone with no D3Dr0p passkey gets nowhere, and the station is not even asked
   await field(chief.page, 'PIN').fill('482915');
-  await click(chief.page, 'SIGN IN WITH FACE ID');
-  await chief.page.getByText('No D3Dr0p passkey answered on this phone').waitFor();
+  await click(chief.page, 'Sign in with Face ID');
+  await chief.page.getByText('Sign-in did not finish.').waitFor();
+  await snap(chief.page, '01b-gate-not-set-up');
 
-  // --- the long cover key still works for those who enlisted with one
-  await click(chief.page, 'Signed up with a cover key? Use it instead →');
-  await field(chief.page, 'Codename').fill('nobody');
-  await field(chief.page, 'Cover key').fill('x'.repeat(41) + 'abcdefghij');
-  await click(chief.page, 'ENTER THE SAFEHOUSE');
-  await chief.page.getByText('does not recognise').waitFor();
+  // --- a passphrase still works for those who signed up with one
+  await click(chief.page, 'Sign in with a passphrase instead');
+  await field(chief.page, 'Username').fill('nobody');
+  await field(chief.page, 'Passphrase').fill('x'.repeat(41) + 'abcdefghij');
+  await click(chief.page, 'Sign in');
+  await chief.page.getByText('do not match an account').waitFor();
   await snap(chief.page, '02-gate-denied');
-  await field(chief.page, 'Cover key').fill('left-behind-key-that-should-not-linger-0123456789');
+  await field(chief.page, 'Passphrase').fill('left-behind-key-that-should-not-linger-0123456789');
   await putAway(chief.page);
   await chief.page.waitForFunction(() => [...document.querySelectorAll('input')].every((el) => el.value !== 'left-behind-key-that-should-not-linger-0123456789'));
 
   // --- founder enlists with the one-time founder invitation
   await chief.page.goto(`${url}/#join=${founderInvite}`); // same page, new hash: picked up without a reload
-  await chief.page.getByText('Invitation code').first().waitFor();
+  await chief.page.getByText('Your invitation is ready.').waitFor();
   assert.equal(new URL(chief.page.url()).hash, '', 'invitation code is removed from the address bar');
-  assert.equal(await field(chief.page, 'Invitation code').inputValue(), founderInvite);
-  await click(chief.page, 'Use a long cover key instead →'); // the chief enlists the old way, and switches later
-  await field(chief.page, 'Codename').fill('Night-Heron');
-  await field(chief.page, 'Cover key').fill(KEY.chief);
-  await field(chief.page, 'Cover key, once more').fill(KEY.chief);
+  assert.equal(await field(chief.page, 'Invitation').count(), 0, 'an invitation that came in the link is not asked for again');
+  await click(chief.page, 'Use a passphrase instead'); // the chief signs up the old way, and switches later
+  await field(chief.page, 'Username').fill('Night-Heron');
+  await field(chief.page, 'Passphrase').fill(KEY.chief);
+  await field(chief.page, 'Repeat passphrase').fill(KEY.chief);
   await snap(chief.page, '03-enlist');
-  await click(chief.page, 'ENLIST');
-  await chief.page.getByText('Welcome, night-heron.').waitFor();
-  await snap(chief.page, '04-briefing');
+  await click(chief.page, 'Create account');
+  await chief.page.getByRole('heading', { name: 'Welcome' }).waitFor();
+  assert.equal(await chief.page.locator('.bar-name').innerText(), 'night-heron');
+  await snap(chief.page, '04-welcome');
 
-  // --- chief recruits a contact
-  await click(chief.page, 'RECRUIT YOUR FIRST CONTACT');
-  await click(chief.page, 'FORGE INVITATION');
-  const link = (await chief.page.locator('.forged .package').innerText()).trim();
+  // --- chief invites a contact
+  await click(chief.page, 'Invite someone');
+  await click(chief.page, 'Create invitation');
+  const link = await linkShown(chief.page);
   assert.match(link, /#join=[A-Za-z0-9_-]{24}$/);
   await snap(chief.page, '05-recruit');
 
   // --- the recruit enlists with Face ID and a PIN: nothing long to remember
   await asset.page.goto(link);
-  assert.match(await field(asset.page, 'Codename').inputValue(), /^[a-z]+-[a-z]+-\d{4}$/, 'a codename is suggested');
-  await field(asset.page, 'Codename').fill('velvet-otter');
+  assert.match(await field(asset.page, 'Username').inputValue(), /^[a-z]+-[a-z]+-\d{4}$/, 'a username is suggested');
+  await field(asset.page, 'Username').fill('velvet-otter');
   await field(asset.page, 'PIN').fill('123456');
-  await field(asset.page, 'PIN, once more').fill('123456');
-  await click(asset.page, 'ENLIST');
+  await field(asset.page, 'Repeat PIN').fill('123456');
+  await click(asset.page, 'Create account');
   await asset.page.locator('.notice').waitFor(); // too easy to guess
   assert.equal((await asset.passkeys()).length, 0, 'no passkey is made for a refused PIN');
   await field(asset.page, 'PIN').fill(PIN.asset);
-  await field(asset.page, 'PIN, once more').fill('482916');
-  await click(asset.page, 'ENLIST');
+  await field(asset.page, 'Repeat PIN').fill('482916');
+  await click(asset.page, 'Create account');
   await asset.page.getByText('The two PINs do not match.').waitFor();
-  await field(asset.page, 'PIN, once more').fill(PIN.asset);
+  await field(asset.page, 'Repeat PIN').fill(PIN.asset);
   await snap(asset.page, '05b-enlist-faceid');
-  await withFaceId(asset.page, 'ENLIST', asset.page.locator('.stamp', { hasText: 'BRIEFING' }));
-  assert.equal((await asset.passkeys()).length, 1, 'one passkey on the recruit phone');
-  await click(asset.page, 'TO THE SAFEHOUSE');
-  await asset.page.getByText('All quiet').waitFor();
-  // each side computes the other's seal itself; they must agree
-  const assetSeal = await sealOf(asset.page);
+  await withFaceId(asset.page, 'Create account', home(asset.page));
+  assert.equal((await asset.passkeys()).length, 1, 'one passkey on the new phone');
+  await asset.page.getByRole('heading', { name: 'Messages' }).waitFor();
+  // each side computes the other's security code itself; they must agree
+  const assetCode = await codeOf(asset.page);
+  await asset.page.getByText('Security codes').click(); // the section opens and shows them
+  await asset.page.locator('.code-mine').waitFor();
+  await snap(asset.page, '05c-security-codes');
 
-  // --- chief makes a drop
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  await chief.page.getByText('velvet-otter').first().waitFor();
-  assert.equal((await chief.page.locator('.contact-seal').innerText()).replace('seal ', ''), assetSeal, 'seals match across devices');
-  await chief.page.waitForTimeout(500);
+  // --- chief writes a message
+  await click(chief.page, 'Back');
+  await chief.page.getByRole('button', { name: 'New message to velvet-otter' }).waitFor();
+  assert.equal((await chief.page.locator('.code-theirs').textContent()).trim(), assetCode, 'security codes match across devices');
   await snap(chief.page, '06-home');
-  await click(chief.page, 'MAKE A DROP');
+  await writeTo(chief.page, 'velvet-otter');
   const secret = 'Meet at the old boathouse, 9pm.\nBring the blue folder — and tell no one.';
-  await field(chief.page, 'Message for velvet-otter').fill(secret);
+  await field(chief.page, 'Your message').fill(secret);
   await snap(chief.page, '07-compose');
-  await click(chief.page, 'ENCRYPT & SEAL');
-  await chief.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  const pkgLink = (await chief.page.locator('.package').innerText()).trim();
+  await click(chief.page, 'Encrypt message');
+  await chief.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  const pkgLink = await linkShown(chief.page);
   assert.ok(pkgLink.startsWith(`${url}/#D3D1.`), 'the package is a link back to the app');
   const pkg = pkgLink.split('#')[1];
   assert.match(pkg, /^D3D1\.[0-9A-Z]{10}\.[A-Za-z0-9_-]+$/);
   assert.ok(!pkgLink.includes('boathouse'));
   // one tap opens Messages with the link already typed in
-  const sms = await chief.page.getByRole('link', { name: 'SEND BY TEXT' }).getAttribute('href');
+  const sms = await chief.page.getByRole('link', { name: 'Send by text' }).getAttribute('href');
   assert.equal(sms, `sms:&body=${encodeURIComponent(pkgLink)}`);
-  await chief.page.waitForTimeout(700);
   await snap(chief.page, '08-sealed');
-  await click(chief.page, 'COPY LINK');
+  await click(chief.page, 'Copy link');
   assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), pkgLink, 'copy button copies the link');
-  await click(chief.page, 'DONE · WIPE THIS SCREEN');
+  await click(chief.page, 'Done');
 
   // --- asset taps the link in the text: the app opens with the package
   // loaded, the address bar is cleaned, and signing in opens it. No pasting.
   await asset.page.goto('about:blank'); // as if the phone had put the tab away
   await asset.page.goto(pkgLink);
-  await asset.page.getByText('A package is waiting. Identify yourself to open it.').waitFor();
-  assert.equal(new URL(asset.page.url()).hash, '', 'the package is removed from the address bar');
-  // a wrong PIN gives keys the station has never heard of
+  await asset.page.getByRole('heading', { name: 'You have a message' }).waitFor();
+  assert.equal(new URL(asset.page.url()).hash, '', 'the message is removed from the address bar');
+  // a wrong PIN gives keys the server has never heard of
   await field(asset.page, 'PIN').fill('482916');
-  await click(asset.page, 'SIGN IN & OPEN THE PACKAGE');
-  await asset.page.getByText('does not recognise that PIN for velvet-otter').waitFor();
+  await click(asset.page, 'Sign in with Face ID');
+  await asset.page.getByText('Wrong PIN for velvet-otter.').waitFor();
+  await snap(asset.page, '09-link-gate-wrong-pin');
   await field(asset.page, 'PIN').fill(PIN.asset);
-  await snap(asset.page, '09-link-gate');
-  await click(asset.page, 'SIGN IN & OPEN THE PACKAGE');
-  await asset.page.locator('.stamp', { hasText: 'EYES ONLY' }).waitFor();
+  await click(asset.page, 'Sign in with Face ID');
+  await asset.page.locator('.from', { hasText: 'night-heron' }).waitFor();
   assert.equal(await asset.page.locator('.message').innerText(), secret);
-  await asset.page.waitForTimeout(500);
+  await asset.page.getByText(/^Sent today, \d/).waitFor(); // when it was sent, not when it was read
   await snap(asset.page, '10-revealed');
 
   // --- chief sees it was read
-  await click(chief.page, 'BURN LEDGER');
-  await chief.page.locator('.receipt').getByText('READ', { exact: true }).waitFor();
-  await snap(chief.page, '11-ledger-read');
+  await click(chief.page, 'Sent messages');
+  await chief.page.locator('.sent-item .state').getByText('Read', { exact: true }).waitFor();
+  await snap(chief.page, '11-sent-read');
 
-  // --- asset burns and replies
-  await click(asset.page, 'BURN & REPLY');
-  await asset.page.waitForTimeout(700);
-  await snap(asset.page, '12-burning');
-  await asset.page.getByText('Previous package destroyed').waitFor();
+  // --- asset replies, which deletes what was just read
+  await click(asset.page, 'Reply');
+  await asset.page.getByText('The message you just read has been deleted.').waitFor();
   assert.equal(await asset.page.getByText('boathouse').count(), 0, 'plaintext is gone from the page');
-  await field(asset.page, 'Message for night-heron').fill('Understood. Blue folder, 9pm.');
-  await click(asset.page, 'ENCRYPT & SEAL');
-  await asset.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  const replyLink = (await asset.page.locator('.package').innerText()).trim();
+  await field(asset.page, 'Your message').fill('Understood. Blue folder, 9pm.');
+  await click(asset.page, 'Encrypt message');
+  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  const replyLink = await linkShown(asset.page);
   const reply = replyLink.split('#')[1];
-  await click(asset.page, 'DONE · WIPE THIS SCREEN');
+  await click(asset.page, 'Done');
 
-  // --- chief: receipt shows the burn; then reads and burns the reply
-  await click(chief.page, 'REFRESH');
-  await chief.page.locator('.receipt').getByText('ASH', { exact: true }).waitFor();
-  await chief.page.getByText('Burned by the recipient').waitFor();
-  await snap(chief.page, '13-ledger-ash');
-  await click(chief.page, 'SHRED THIS RECEIPT');
-  await chief.page.getByText('No trail. As it should be.').waitFor();
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  // a link tapped while the safehouse is already open loads the package, but
-  // inside the safehouse the cover key is still asked for (wrong one first)
+  // --- chief: the list shows the deletion; then reads and deletes the reply
+  await click(chief.page, 'Refresh');
+  await chief.page.locator('.sent-item .state').getByText('Deleted', { exact: true }).waitFor();
+  await chief.page.getByText('Deleted by the reader').waitFor();
+  await snap(chief.page, '13-sent-deleted');
+  await click(chief.page, 'Remove from this list');
+  await chief.page.getByText('Nothing here.').waitFor();
+  await click(chief.page, 'Back');
+  // a link that was cut short in the text thread: the app says so and gives the link field back
+  await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply.slice(0, 16 + 64)}`);
+  await chief.page.getByText('to open the message from your link').waitFor();
+  await field(chief.page, 'Passphrase').fill(KEY.chief);
+  await click(chief.page, 'Open message');
+  await chief.page.getByText('That link is incomplete.').waitFor();
+  await field(chief.page, 'Message link').waitFor();
+  // a link tapped while already signed in loads the message, but the
+  // passphrase is still asked for (wrong one first)
   await chief.page.evaluate((hash) => { location.hash = hash; }, `#${reply}`);
-  await chief.page.getByText('The package from your link is loaded.').waitFor();
+  await chief.page.getByText('to open the message from your link').waitFor();
   assert.equal(new URL(chief.page.url()).hash, '');
-  assert.equal(await field(chief.page, 'Package').inputValue(), reply);
-  await field(chief.page, 'Cover key').fill(KEY.other);
-  await click(chief.page, 'DECRYPT');
-  await chief.page.getByText('That is not your cover key.').waitFor();
-  await field(chief.page, 'Cover key').fill(KEY.chief);
+  assert.equal(await field(chief.page, 'Message link').count(), 0, 'a message that came by link needs no pasting');
+  await chief.page.getByRole('button', { name: 'Paste a different link' }).waitFor(); // and there is always a way out
+  await field(chief.page, 'Passphrase').fill(KEY.other);
+  await click(chief.page, 'Open message');
+  await chief.page.getByText('That is not your passphrase.').waitFor();
+  await field(chief.page, 'Passphrase').fill(KEY.chief);
   await snap(chief.page, '13b-retrieve');
-  await click(chief.page, 'DECRYPT');
+  await click(chief.page, 'Open message');
   await chief.page.getByText('Understood. Blue folder, 9pm.').waitFor();
-  await click(chief.page, 'BURN AFTER READING');
-  await chief.page.getByText('It never existed.').waitFor();
-  await chief.page.waitForTimeout(500);
-  await snap(chief.page, '14-burned');
+  await click(chief.page, 'Delete');
+  await chief.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
+  await snap(chief.page, '14-deleted');
 
   // --- the first package is ash: right phone, right face, still unreadable
   // (pasting still works, and tolerates the whole link broken across lines).
   // Inside the safehouse a reveal asks for Face ID again, not the PIN.
-  await click(asset.page, 'RETRIEVE A DROP');
-  await field(asset.page, 'Package').fill(`${pkgLink.slice(0, 50)}\n${pkgLink.slice(50)}`);
-  assert.equal(await field(asset.page, 'Cover key').count(), 0, 'no cover key is asked of a Face ID operative');
-  await field(asset.page, 'PIN').fill('482916'); // an open safehouse and the right face are not enough
-  await click(asset.page, 'DECRYPT WITH FACE ID');
+  await click(asset.page, pasteLink);
+  await field(asset.page, 'Message link').fill(`${pkgLink.slice(0, 50)}\n${pkgLink.slice(50)}`);
+  assert.equal(await field(asset.page, 'Passphrase').count(), 0, 'no passphrase is asked of a Face ID account');
+  await field(asset.page, 'PIN').fill('482916'); // being signed in with the right face is not enough
+  await click(asset.page, 'Open with Face ID');
   await asset.page.getByText('That is not your PIN.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'DECRYPT WITH FACE ID');
-  await asset.page.getByText('It may already be ash').waitFor();
-  await snap(asset.page, '15-already-ash');
+  await click(asset.page, 'Open with Face ID');
+  await asset.page.getByText('or it has already been deleted').waitFor();
+  await snap(asset.page, '15-already-deleted');
 
   // --- the asset leaves a package in flight; then the chief trades the long
   // cover key for Face ID and a PIN. Same codename, new keys.
-  await click(asset.page, '← Back');
-  await click(asset.page, 'MAKE A DROP');
-  await field(asset.page, 'Message for night-heron').fill('This one will never arrive.');
-  await click(asset.page, 'ENCRYPT & SEAL');
-  await asset.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  await click(asset.page, 'DONE · WIPE THIS SCREEN');
+  await click(asset.page, 'Back');
+  await writeTo(asset.page, 'night-heron');
+  await field(asset.page, 'Your message').fill('This one will never arrive.');
+  await click(asset.page, 'Encrypt message');
+  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  await click(asset.page, 'Done');
   await home(asset.page).waitFor();
-  await click(asset.page, 'MAKE A DROP'); // and starts writing another, with the chief's old key in hand
+  await writeTo(asset.page, 'night-heron'); // and starts writing another, with the chief's old key in hand
 
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  const oldSeal = await sealOf(chief.page);
-  await click(chief.page, 'Switch to Face ID and a PIN →');
+  await click(chief.page, 'Done');
+  const oldCode = await codeOf(chief.page);
+  await click(chief.page, 'Switch to Face ID and a PIN');
   await field(chief.page, 'New PIN').fill(PIN.chief);
-  await field(chief.page, 'New PIN, once more').fill(PIN.chief);
-  // an open safehouse is not enough to change the locks: the cover key is asked for one last time
-  await field(chief.page, 'Current cover key').fill(KEY.other);
-  await withFaceId(chief.page, 'SWITCH TO FACE ID + PIN', chief.page.getByText('That is not your cover key.'));
-  await field(chief.page, 'Current cover key').fill(KEY.chief);
+  await field(chief.page, 'Repeat new PIN').fill(PIN.chief);
+  // being signed in is not enough to change the keys: the passphrase is asked for one last time
+  await field(chief.page, 'Current passphrase').fill(KEY.other);
+  await withFaceId(chief.page, 'Switch', chief.page.getByText('That is not your passphrase.'));
+  await field(chief.page, 'Current passphrase').fill(KEY.chief);
   await snap(chief.page, '15b-switch');
-  await withFaceId(chief.page, 'SWITCH TO FACE ID + PIN', chief.page.locator('.stamp', { hasText: 'RE-KEYED' }));
+  await withFaceId(chief.page, 'Switch', chief.page.getByRole('heading', { name: 'Sign-in changed' }));
   assert.equal((await chief.passkeys()).length, 1, 'the retry reused the passkey it had just made');
-  await chief.page.getByText('One package in flight was destroyed').waitFor();
-  await chief.page.getByRole('heading', { name: 'Face ID and PIN in force.' }).waitFor();
-  await snap(chief.page, '15c-rekeyed');
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  await chief.page.getByText('Change your PIN').waitFor();
-  const newSeal = await sealOf(chief.page);
-  assert.notEqual(newSeal, oldSeal, 'new keys, new seal');
-  // lock; the cover key is dead, the PIN and Face ID open the door
-  await click(chief.page, 'LOCK');
-  await chief.page.getByText('Safehouse locked.').waitFor();
-  await click(chief.page, 'Signed up with a cover key? Use it instead →');
-  await field(chief.page, 'Codename').fill('night-heron');
-  await field(chief.page, 'Cover key').fill(KEY.chief);
-  await click(chief.page, 'ENTER THE SAFEHOUSE');
-  await chief.page.getByText('does not recognise').waitFor();
-  await click(chief.page, '← Use Face ID and a PIN');
+  await chief.page.getByText('One unread message was deleted').waitFor();
+  await snap(chief.page, '15c-switched');
+  await click(chief.page, 'Done');
+  await chief.page.getByText('Change PIN').waitFor();
+  const newCode = await codeOf(chief.page);
+  assert.notEqual(newCode, oldCode, 'new keys, new security code');
+  // sign out; the passphrase is dead, the PIN and Face ID sign in
+  await click(chief.page, 'Sign out');
+  await chief.page.getByText('Signed out.').waitFor();
+  await click(chief.page, 'Sign in with a passphrase instead');
+  await field(chief.page, 'Username').fill('night-heron');
+  await field(chief.page, 'Passphrase').fill(KEY.chief);
+  await click(chief.page, 'Sign in');
+  await chief.page.getByText('do not match an account').waitFor();
+  await click(chief.page, 'Sign in with Face ID instead');
   await field(chief.page, 'PIN').fill(PIN.chief);
-  await click(chief.page, 'SIGN IN WITH FACE ID');
+  await click(chief.page, 'Sign in with Face ID');
   await home(chief.page).waitFor();
-  assert.equal(await sealOf(chief.page), newSeal);
+  assert.equal(await codeOf(chief.page), newCode);
 
   // --- the asset's receipt says why; their next drop is refused once (the
   // contact's key changed under them), then goes through with the new seal
-  await field(asset.page, 'Message for night-heron').fill('New keys, same boathouse.');
-  await click(asset.page, 'ENCRYPT & SEAL');
-  await asset.page.getByText('Your contact has changed their keys').waitFor();
+  await field(asset.page, 'Your message').fill('New keys, same boathouse.');
+  await click(asset.page, 'Encrypt message');
+  await asset.page.getByText('Your contact has a new PIN or a new phone').waitFor();
   await snap(asset.page, '15d-stale-contact');
-  await click(asset.page, 'ENCRYPT & SEAL');
-  await asset.page.locator('.stamp', { hasText: 'SEALED' }).waitFor();
-  const thirdLink = (await asset.page.locator('.package').innerText()).trim();
-  await click(asset.page, 'DONE · WIPE THIS SCREEN');
-  await asset.page.locator('.contact-seal', { hasText: newSeal }).waitFor();
-  await click(asset.page, 'BURN LEDGER');
-  await asset.page.getByText('Destroyed when one side changed their keys').waitFor();
-  await click(asset.page, 'BACK TO THE SAFEHOUSE');
+  await click(asset.page, 'Encrypt message');
+  await asset.page.getByRole('heading', { name: 'Ready to send' }).waitFor();
+  const thirdLink = await linkShown(asset.page);
+  await click(asset.page, 'Done');
+  await asset.page.locator('.code-theirs', { hasText: newCode }).waitFor({ state: 'attached' });
+  await click(asset.page, 'Sent messages');
+  await asset.page.getByText('Deleted because one of you changed PIN or phone').waitFor();
+  await click(asset.page, 'Back');
   await chief.page.evaluate((hash) => { location.hash = hash; }, `#${thirdLink.split('#')[1]}`);
-  await chief.page.getByText('The package from your link is loaded.').waitFor();
+  await chief.page.getByText('to open the message from your link').waitFor();
   await field(chief.page, 'PIN').fill(PIN.chief);
-  await click(chief.page, 'DECRYPT WITH FACE ID');
+  await click(chief.page, 'Open with Face ID');
   await chief.page.getByText('New keys, same boathouse.').waitFor();
-  await click(chief.page, 'BURN AFTER READING');
-  await chief.page.getByText('It never existed.').waitFor();
+  await click(chief.page, 'Delete');
+  await chief.page.getByRole('heading', { name: 'Message deleted' }).waitFor();
 
-  // --- the chief commissions a handler: someone with a safehouse and contacts of their own
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  await click(chief.page, 'RECRUIT');
-  await chief.page.getByRole('radio', { name: 'A new handler' }).click();
-  await click(chief.page, 'FORGE INVITATION');
-  const handlerLink = (await chief.page.locator('.forged .package').innerText()).trim();
-  await snap(chief.page, '15e-commission');
-  // the handler starts from the front door on a new phone and pastes the whole link
+  // --- the chief invites an organizer: someone with an account and contacts of their own
+  await click(chief.page, 'Done');
+  await click(chief.page, 'Invite');
+  await chief.page.getByRole('radio', { name: /^An organizer/ }).click();
+  await click(chief.page, 'Create invitation');
+  const handlerLink = await linkShown(chief.page);
+  await snap(chief.page, '15e-invite-organizer');
+  // the organizer starts from the sign-in screen on a new phone and pastes the whole link
   const third = await phone('handler');
   await third.page.goto(url);
-  await click(third.page, 'SET UP THIS PHONE');
-  await third.page.getByText('No invitation?').waitFor();
-  await field(third.page, 'Invitation code').fill(handlerLink);
-  assert.equal(await field(third.page, 'Invitation code').inputValue(), handlerLink.split('#join=')[1]);
-  await field(third.page, 'Codename').fill('grey-heron');
+  await click(third.page, 'New here? Set up with your invitation');
+  await third.page.getByText('Paste the invitation link you were sent').waitFor();
+  await field(third.page, 'Invitation').fill(handlerLink);
+  assert.equal(await field(third.page, 'Invitation').inputValue(), handlerLink.split('#join=')[1]);
+  await field(third.page, 'Username').fill('grey-heron');
   await field(third.page, 'PIN').fill('571306');
-  await field(third.page, 'PIN, once more').fill('571306');
-  await withFaceId(third.page, 'ENLIST', third.page.locator('.stamp', { hasText: 'BRIEFING' }));
-  assert.equal((await third.page.locator('.bar-role').innerText()).toLowerCase(), 'handler');
-  await click(third.page, 'RECRUIT YOUR FIRST CONTACT');
-  await third.page.getByText('3 of 3 places left').waitFor();
-  assert.equal(await third.page.getByRole('radio', { name: 'A new handler' }).count(), 0, 'handlers recruit contacts, not handlers');
-  await click(third.page, 'FORGE INVITATION');
-  await third.page.getByText('2 of 3 places left').waitFor();
-  assert.match((await third.page.locator('.forged .package').innerText()).trim(), /#join=[A-Za-z0-9_-]{24}$/);
-  await snap(third.page, '15f-handler-recruits');
-  // the chief sees the handler on the roster, not among their contacts
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
-  assert.equal(await chief.page.locator('.contact-name', { hasText: 'grey-heron' }).count(), 0);
-  await click(chief.page, 'RECRUIT');
-  await chief.page.getByText('Handlers you commissioned').waitFor();
-  await chief.page.locator('.pending-row', { hasText: 'grey-heron' }).waitFor();
-  await click(chief.page, 'BACK TO THE SAFEHOUSE');
+  await field(third.page, 'Repeat PIN').fill('571306');
+  await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
+  await click(third.page, 'Invite someone');
+  await third.page.getByText('You can add 3 more contacts').waitFor();
+  assert.equal(await third.page.getByRole('radio', { name: /^An organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
+  await click(third.page, 'Create invitation');
+  await third.page.getByText('You can add 2 more contacts').waitFor();
+  assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{24}$/);
+  await snap(third.page, '15f-organizer-invites');
+  // the chief sees the organizer on the invite screen, not among their contacts
+  await click(chief.page, 'Back');
+  assert.equal(await chief.page.getByRole('button', { name: /grey-heron/ }).count(), 0);
+  await click(chief.page, 'Invite');
+  await chief.page.getByRole('heading', { name: 'Organizers' }).waitFor();
+  await chief.page.locator('.person', { hasText: 'grey-heron' }).waitFor();
+  await click(chief.page, 'Back');
 
   // --- the asset changes PIN: old PIN dead, new PIN works, same passkey
   await home(asset.page).waitFor();
-  await click(asset.page, 'Change your PIN');
+  await click(asset.page, 'Change PIN');
   await field(asset.page, 'New PIN').fill(PIN.assetNew);
-  await field(asset.page, 'New PIN, once more').fill(PIN.assetNew);
+  await field(asset.page, 'Repeat new PIN').fill(PIN.assetNew);
   await field(asset.page, 'Current PIN').fill('482916');
-  await click(asset.page, 'CHANGE PIN');
+  await click(asset.page, 'Change PIN');
   await asset.page.getByText('That is not your current PIN.').waitFor();
   await field(asset.page, 'Current PIN').fill(PIN.asset);
-  await click(asset.page, 'CHANGE PIN');
-  await asset.page.getByText('New PIN in force.').waitFor();
+  await click(asset.page, 'Change PIN');
+  await asset.page.getByRole('heading', { name: 'PIN changed' }).waitFor();
   assert.equal((await asset.passkeys()).length, 1, 'a PIN change makes no new passkey');
-  await click(asset.page, 'BACK TO THE SAFEHOUSE');
+  await click(asset.page, 'Done');
   await home(asset.page).waitFor();
-  await click(asset.page, 'LOCK');
-  await asset.page.getByText('Safehouse locked.').waitFor();
+  await click(asset.page, 'Sign out');
+  await asset.page.getByText('Signed out.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.asset);
-  await click(asset.page, 'SIGN IN WITH FACE ID');
-  await asset.page.getByText('does not recognise that PIN for velvet-otter').waitFor();
+  await click(asset.page, 'Sign in with Face ID');
+  await asset.page.getByText('Wrong PIN for velvet-otter.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
-  await click(asset.page, 'SIGN IN WITH FACE ID');
+  await click(asset.page, 'Sign in with Face ID');
   await home(asset.page).waitFor();
 
-  // --- an open safehouse allows three wrong PINs, then locks; the next guess is the station's to count
-  await click(asset.page, 'RETRIEVE A DROP');
-  await field(asset.page, 'Package').fill(thirdLink);
+  // --- once signed in, three wrong PINs sign you out; the next guess is the server's to count
+  await click(asset.page, pasteLink);
+  await field(asset.page, 'Message link').fill(thirdLink);
   for (const guess of ['482916', '482917']) {
     await field(asset.page, 'PIN').fill(guess);
-    await click(asset.page, 'DECRYPT WITH FACE ID');
+    await click(asset.page, 'Open with Face ID');
     await asset.page.getByText('That is not your PIN.').waitFor();
     await field(asset.page, 'PIN').fill('');
   }
   await field(asset.page, 'PIN').fill('482918');
-  await click(asset.page, 'DECRYPT WITH FACE ID');
-  await asset.page.getByText('Safehouse locked after three wrong tries.').waitFor();
+  await click(asset.page, 'Open with Face ID');
+  await asset.page.getByText('Signed out after three wrong tries.').waitFor();
   await field(asset.page, 'PIN').fill(PIN.assetNew);
-  await click(asset.page, 'SIGN IN WITH FACE ID');
+  await click(asset.page, 'Sign in with Face ID');
   await home(asset.page).waitFor();
 
-  // --- someone else's face opens nothing, and the station is never asked
+  // --- someone else's face opens nothing, and the server is never asked
   // (last passkey step of the test: the emulated sensor stays refused afterwards)
-  await click(asset.page, 'RETRIEVE A DROP');
-  await field(asset.page, 'Package').fill(thirdLink);
+  await click(asset.page, pasteLink);
+  await field(asset.page, 'Message link').fill(thirdLink);
   await field(asset.page, 'PIN').fill(PIN.assetNew);
   await asset.faceId(false);
-  await click(asset.page, 'DECRYPT WITH FACE ID');
+  await click(asset.page, 'Open with Face ID');
   await asset.page.getByText('Face ID was cancelled or timed out').waitFor();
-  await click(asset.page, '← Back');
+  await click(asset.page, 'Back');
   await home(asset.page).waitFor();
 
   // --- nothing is remembered by the browser
@@ -404,9 +414,9 @@ try {
     assert.deepEqual(stored, { local: 0, session: 0, cookies: '', idb: 0, caches: 0, sw: 0, forms: 0, passwordInputs: 0, lax: 0 });
     assert.equal((await ctx.cookies()).length, 0);
   }
-  // lock wipes the session
-  await click(asset.page, 'LOCK');
-  await asset.page.getByText('Safehouse locked.').waitFor();
+  // signing out wipes the session
+  await click(asset.page, 'Sign out');
+  await asset.page.getByText('Signed out.').waitFor();
   assert.equal(await field(asset.page, 'PIN').inputValue(), '');
 
   // --- agent docs page and SDK are served
