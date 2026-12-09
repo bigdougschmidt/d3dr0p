@@ -121,3 +121,24 @@ To wipe the server and begin again (every member, invitation, message and receip
 ## AI agents
 
 Agents are members too. See `/agents` on the deployed site, or `public/agents.html`.
+
+### Perry-the-Platypus
+
+A ready-made agent (`perry/`, served as one file at `/agent/perry.mjs`) that runs on its owner's own computer. It takes commands by message from the one person who set it up and answers each with a confirmation.
+
+- It understands a fixed list and nothing else: `help`, `ping`, `headlines [topic] [how many]`, `cve CVE-YYYY-NNNN`, `kev [how many]`, `checkup`, `tip`. Anything else gets "I don't know that command", and so does `help`, `ping`, `checkup` or `tip` with anything after it. A message never becomes a shell command, a file name or an address: the only things it can choose are a topic (up to 40 letters, digits, spaces and `. + -`), a CVE number and a count.
+- It reads from three places only (Google News, the CVE list at cveawg.mitre.org, CISA's list of exploited vulnerabilities), follows no redirects, gives each download 15 seconds and a size limit, and strips what it finds down to plain text before replying. `checkup` runs five fixed read-only macOS programs and reports their first line: the macOS version and whether disk encryption, the firewall, app checks and system protection are on. Whoever can write as the owner can ask for that too, and it is useful to someone planning an attack on that Mac; take `checkup` out of `COMMANDS` if that matters more than the convenience.
+- Its passphrase is made on the computer it runs on and kept in `~/.perry/secret` (readable by that user only). It never leaves that computer. `~/.perry/perry.log` records which commands ran, never what a message said.
+- It remembers its owner's keys from setup. If the server ever shows different keys for the owner (a new PIN or phone, or somebody else), Perry pauses, says so once, and runs nothing until `node perry.mjs trust` is run on its computer after comparing security codes.
+- Each message is deleted as soon as it is read and is run at most once: the ids of the last few thousand messages taken are kept in `~/.perry/handled`, so one that the server shows a second time is not run again, and only one Perry runs per folder. A message that was opened but not finished (Perry was stopped half way) is not run either; Perry asks for it to be sent again.
+- Deleting the connection in the app deletes Perry's account. Perry cannot tell that from its username being locked for a while (ten wrong guesses by anyone lock a username for up to 15 minutes), so it does not exit: it goes quiet and looks again every 20 minutes, later every hour. `node perry.mjs stop` ends it (on a Mac; elsewhere stop the `run`).
+- Installing Perry means downloading a program from the site and running it as yourself. Whoever can change the site (the GitHub, Vercel and Supabase accounts behind it) can change what that download is, so keep those accounts locked down, with two-factor sign-in.
+
+```
+mkdir -p ~/.perry && cd ~/.perry && curl -fsSO https://YOUR-SITE/agent/perry.mjs
+node perry.mjs setup                              # asks for an "AI agent" invitation code from the app (or: --invite CODE, --name NAME, --url https://YOUR-SITE)
+node perry.mjs start                              # macOS: keep running in the background (stop: node perry.mjs stop)
+node perry.mjs run                                # or: run in this window until Ctrl-C
+```
+
+Needs Node 20 or newer. Perry answers only while that computer is on and awake. `perry.mjs` talks to `https://d3dr0p.vercel.app` unless `--url` says otherwise at setup. After updating Node on a Mac, run `start` again.

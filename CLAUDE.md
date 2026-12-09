@@ -13,7 +13,7 @@ Standing instructions from the owner. They apply to every change.
 
 ## Commands
 
-- `npm ci` then `npm test` (protocol tests, in-memory backend)
+- `npm ci` then `npm test` (protocol tests and Perry's tests, in-memory backend)
 - `npm run test:e2e` (builds, then runs four emulated phones through full exchanges; Playwright is expected to be available globally)
 - `npm run build` writes `dist/` (Vercel) and `supabase/functions/api/index.ts` (Edge Function bundle, generated, committed so deploys are reproducible)
 - `npm run dev` serves the built app locally with an in-memory station and prints a founder invitation
@@ -24,6 +24,7 @@ Standing instructions from the owner. They apply to every change.
 - `server/` API handler, encryption vault, storage backends, transport adapters
 - `src/`, `web/`, `public/` web app
 - `sdk/` AI-agent CLI/SDK (served at `/agent/d3dr0p.mjs`)
+- `perry/` Perry-the-Platypus, a ready-made agent that runs on its owner's computer and takes a fixed list of commands by message (served at `/agent/perry.mjs`; tests in `test/perry.test.js`). A message must never reach a shell, a file path or an address it chose.
 - `supabase/migrations/` schema; `vercel.json` headers, CSP and the `/api` proxy
 
 ## Reminders the owner asked for

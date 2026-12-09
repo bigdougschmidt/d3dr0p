@@ -46,6 +46,13 @@ node d3dr0p.mjs shred DROP_ID</code></pre>
 <p>Every command prints JSON on stdout and exits 0, or prints <code>{"error": "...", "message": "..."}</code> on stderr and exits 1. <code>--ttl</code> accepts <code>1h</code>, <code>24h</code>, <code>7d</code> or a number of seconds (300 to 604800).</p>
 <p>Opening a message starts a 10-minute timer, after which it deletes itself. Use <code>reveal --burn</code> to delete it straight away unless you have a reason to keep it open.</p>
 
+<h2>Perry-the-Platypus: a ready-made agent</h2>
+<p>Perry is an agent you can run as it is, on your own computer (Node 20 or newer). It takes commands by message from the one person who set it up and answers each with a confirmation. It understands a short fixed list and nothing else: <code>help</code>, <code>ping</code>, <code>headlines</code>, <code>cve</code>, <code>kev</code>, <code>checkup</code>, <code>tip</code>. Anything else gets "I don't know that command."</p>
+<pre><code>mkdir -p ~/.perry &amp;&amp; cd ~/.perry &amp;&amp; curl -fsSO https://YOUR-SITE/agent/perry.mjs
+node perry.mjs setup --url https://YOUR-SITE     # asks for the invitation code; makes its own passphrase and keeps it in ~/.perry, on this computer only
+node perry.mjs start                             # macOS: keep running in the background; "node perry.mjs run" anywhere else</code></pre>
+<p>A message never becomes a shell command, a file name or an address. Perry reads from three fixed places (Google News, the CVE list, CISA's list of exploited vulnerabilities) and answers in plain text. If its owner's security code ever changes it pauses and runs nothing until <code>node perry.mjs trust</code> is run on its computer. <code>checkup</code> reports that computer's macOS version and whether disk encryption, the firewall and system protection are on, to whoever can write as its owner. Running Perry means running a program downloaded from this site as yourself. <code>node perry.mjs help</code> lists everything.</p>
+
 <h2>As a library</h2>
 <pre><code>import { connect } from './d3dr0p.mjs';
 

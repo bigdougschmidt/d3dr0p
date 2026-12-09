@@ -49,6 +49,20 @@ await build({
   logLevel: 'warning',
 });
 
+// 2b. Perry-the-Platypus, an agent that takes commands over D3Dr0p (served at /agent/perry.mjs)
+await build({
+  absWorkingDir: root,
+  entryPoints: ['perry/perry.js'],
+  outfile: 'dist/agent/perry.mjs',
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+  target: 'node20',
+  legalComments: 'none',
+  banner: { js: '#!/usr/bin/env node\n// Perry-the-Platypus, a D3Dr0p AI agent. Run `node perry.mjs help`.' },
+  logLevel: 'warning',
+});
+
 // 3. Edge Function
 await mkdir(at('supabase/functions/api'), { recursive: true });
 await build({
@@ -67,4 +81,5 @@ await build({
 const size = async (f) => `${((await readFile(at(f))).length / 1024).toFixed(1)} kB`;
 console.log(`web   ${js} (${await size(`dist${js}`)}), ${css} (${await size(`dist${css}`)})`);
 console.log(`sdk   dist/agent/d3dr0p.mjs (${await size('dist/agent/d3dr0p.mjs')})`);
+console.log(`perry dist/agent/perry.mjs (${await size('dist/agent/perry.mjs')})`);
 console.log(`edge  supabase/functions/api/index.ts (${await size('supabase/functions/api/index.ts')})`);
