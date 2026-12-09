@@ -16,7 +16,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ApiError, createClient } from '../core/client.js';
-import { CODENAME_RE, DROP_ID_RE, b64u, deriveIdentity, keyFingerprint, normalizeCodename, passphraseProblem, randomBytes, wipeIdentity } from '../core/crypto.js';
+import { CODENAME_RE, DROP_ID_RE, isSoundKemPub, b64u, deriveIdentity, keyFingerprint, normalizeCodename, passphraseProblem, randomBytes, wipeIdentity } from '../core/crypto.js';
 import { COMMANDS, handle, plain, runLocal } from './commands.js';
 
 const DEFAULT_URL = 'https://d3dr0p.vercel.app';
@@ -43,9 +43,16 @@ const LABEL = 'app.d3dr0p.perry';
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 const isId = (id) => typeof id === 'string' && DROP_ID_RE.test(id);
 const KEY_RE = /^[A-Za-z0-9_-]{43}$/;
-/** A contact as the server describes it, if it has the shape of one: a username and two public keys. */
-const soundContact = (c) => Boolean(c) && typeof c.codename === 'string' && CODENAME_RE.test(c.codename)
+const twoKeys = (c) => Boolean(c) && typeof c.codename === 'string' && CODENAME_RE.test(c.codename)
   && typeof c.enc_pub === 'string' && KEY_RE.test(c.enc_pub) && typeof c.sig_pub === 'string' && KEY_RE.test(c.sig_pub);
+/** A contact as the server describes it, if it has the shape of one: a username and three public keys (the third is the post-quantum one). */
+const soundContact = (c) => twoKeys(c) && isSoundKemPub(c.kem_pub);
+/**
+ * The owner as Perry remembers them. A Perry set up before 2026-12-09
+ * remembers two keys; the owner now has three, which reads as a changed
+ * security code and is accepted the same way: by a person, with "trust".
+ */
+const soundRemembered = (c) => twoKeys(c) && (c.kem_pub == null || isSoundKemPub(c.kem_pub));
 /** Why the server said no, if it is one of its plain codes; never its own free text. */
 const why = (e) => (e instanceof ApiError ? (/^[a-z_]{1,40}$/.test(String(e.code)) ? e.code : 'refused') : 'no connection');
 const soundUrl = (url) => /^https:\/\/[a-z0-9.-]+(:\d+)?\/?$/i.test(url) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/.test(url);
@@ -215,8 +222,8 @@ export function createPerry({
     }
     const [owner] = info.contacts;
     if (info.contacts.length !== 1) throw new Error('The account was made, but it has no contact to answer to. Ask for a new AI-agent invitation.');
-    if (!soundContact(owner)) throw new Error('The server described the contact in a way Perry cannot read. Nothing was saved about them; try setup again later.');
-    config.owner = { codename: owner.codename, enc_pub: owner.enc_pub, sig_pub: owner.sig_pub };
+    if (!soundContact(owner)) throw new Error('The account was made, but the person who invited Perry has not opened D3Dr0p since its encryption was strengthened, or the server described them in a way Perry cannot read. Nothing was saved about them. Ask them to sign in to D3Dr0p once, then run setup again with a new AI-agent invitation.');
+    config.owner = { codename: owner.codename, enc_pub: owner.enc_pub, sig_pub: owner.sig_pub, kem_pub: owner.kem_pub };
     saveConfig();
     log(`set up as ${codename}, answering to ${owner.codename}`);
     return { codename, owner: owner.codename, ownerCode: owner.fingerprint, code: info.fingerprint, home };
@@ -227,7 +234,7 @@ export function createPerry({
     config = readConfig();
     const secret = read('secret');
     if (!config?.owner || !secret) throw new Error(`Perry is not set up yet in ${home}. Run: node perry.mjs setup --invite CODE`);
-    if (!soundUrl(config.url) || !CODENAME_RE.test(String(config.codename)) || !soundContact(config.owner)) throw new Error(`The settings in ${file('config.json')} are damaged.`);
+    if (!soundUrl(config.url) || !CODENAME_RE.test(String(config.codename)) || !soundRemembered(config.owner)) throw new Error(`The settings in ${file('config.json')} are damaged.`);
     loadHandled();
     api = createClient({ baseUrl: config.url, fetchImpl: stationFetch });
     me = await deriveIdentity(config.codename, secret.trim());
@@ -238,7 +245,7 @@ export function createPerry({
     me = null;
   }
 
-  const pinned = () => ({ ...config.owner, fingerprint: keyFingerprint(config.owner.enc_pub, config.owner.sig_pub) });
+  const pinned = () => ({ ...config.owner, fingerprint: keyFingerprint(config.owner.enc_pub, config.owner.sig_pub, config.owner.kem_pub) });
   const reply = (text, to = pinned()) => api.sendDrop(me, { to: to.codename, plaintext: text, ttlSeconds: REPLY_TTL_S, contacts: [to] });
 
   // ---- one look at the inbox ---------------------------------------------------
@@ -266,15 +273,19 @@ export function createPerry({
       note(`paused: ${config.owner.codename} is not my contact any more`);
       return 'paused';
     }
+    if (twoKeys(owner) && owner.kem_pub == null) {
+      note(`paused: ${config.owner.codename} has not opened D3Dr0p since its encryption was strengthened. They need to sign in once`);
+      return 'paused';
+    }
     if (!soundContact(owner)) {
       note(`paused: the server described ${config.owner.codename} in a way I cannot read`);
       return 'paused';
     }
-    const differs = () => owner.enc_pub !== config.owner.enc_pub || owner.sig_pub !== config.owner.sig_pub;
+    const differs = () => owner.enc_pub !== config.owner.enc_pub || owner.sig_pub !== config.owner.sig_pub || owner.kem_pub !== (config.owner.kem_pub ?? null);
     if (differs()) {
       // ("node perry.mjs trust" may have been run since this Perry started: look at what is on file now)
       const onFile = readConfig();
-      if (onFile?.owner?.codename === config.owner.codename && soundContact(onFile.owner)) config = { ...config, owner: onFile.owner, told: onFile.told };
+      if (onFile?.owner?.codename === config.owner.codename && soundRemembered(onFile.owner)) config = { ...config, owner: onFile.owner, told: onFile.told };
     }
     if (differs()) {
       // New keys: the owner changed their PIN, or somebody is standing in for
@@ -283,7 +294,7 @@ export function createPerry({
       if (config.told !== owner.fingerprint) {
         note(`paused: the security code of ${owner.codename} changed to ${owner.fingerprint}. If that was them, run: node perry.mjs trust`);
         try {
-          await reply(`Perry is paused. Your security code changed (it is now ${owner.fingerprint}), so I am not reading commands. If you changed your PIN, run this on the computer I live on: node perry.mjs trust`, owner);
+          await reply(`Perry is paused. Your security code changed (it is now ${owner.fingerprint}), so I am not reading commands. If you changed your PIN, or this is the first time since D3Dr0p strengthened its encryption (2026-12-09, when every code changed once), run this on the computer I live on: node perry.mjs trust`, owner);
         } catch { /* said in the log as well */ }
         config.told = owner.fingerprint;
         saveConfig();
@@ -418,7 +429,7 @@ export function createPerry({
     const was = pinned().fingerprint;
     if (owner.fingerprint === was) return { changed: false, code: was };
     if (!(await confirm({ owner: owner.codename, was, now: owner.fingerprint }))) return { changed: false, refused: true, code: was };
-    config.owner = { codename: owner.codename, enc_pub: owner.enc_pub, sig_pub: owner.sig_pub };
+    config.owner = { codename: owner.codename, enc_pub: owner.enc_pub, sig_pub: owner.sig_pub, kem_pub: owner.kem_pub };
     delete config.told;
     saveConfig();
     log(`trusted the new security code of ${owner.codename}`);
@@ -551,8 +562,8 @@ async function main(argv) {
     case 'status': {
       const config = perry.readConfig();
       if (!config?.owner) { console.log(`Perry is not set up yet in ${perry.home}. Run: node perry.mjs setup --invite CODE`); break; }
-      if (!soundContact(config.owner) || !CODENAME_RE.test(String(config.codename)) || !soundUrl(config.url)) throw new Error(`The settings in ${path.join(perry.home, 'config.json')} are damaged.`);
-      console.log(`Perry is ${config.codename} on ${config.url}, answering only to ${config.owner.codename} (security code ${keyFingerprint(config.owner.enc_pub, config.owner.sig_pub)}).`);
+      if (!soundRemembered(config.owner) || !CODENAME_RE.test(String(config.codename)) || !soundUrl(config.url)) throw new Error(`The settings in ${path.join(perry.home, 'config.json')} are damaged.`);
+      console.log(`Perry is ${config.codename} on ${config.url}, answering only to ${config.owner.codename} (security code ${keyFingerprint(config.owner.enc_pub, config.owner.sig_pub, config.owner.kem_pub)}).`);
       if (process.platform === 'darwin') {
         const job = await sh('/bin/launchctl', ['print', `gui/${process.getuid()}/${LABEL}`]);
         const pid = perry.runningPid();
@@ -566,7 +577,7 @@ async function main(argv) {
     case 'trust': {
       const answer = await perry.trust({
         confirm: async ({ owner, was, now }) => {
-          console.log(`The security code of ${owner} changed.\n  Before: ${was}\n  Now:    ${now}\nOnly accept if ${owner} changed their PIN and D3Dr0p shows them this same new code.`);
+          console.log(`The security code of ${owner} changed.\n  Before: ${was}\n  Now:    ${now}\nOnly accept if D3Dr0p shows ${owner} this same new code as their own. (A code changes when its owner changes their PIN, and every code changed once on 2026-12-09, when D3Dr0p strengthened its encryption.)`);
           if (rest.includes('--yes')) return true;
           const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
           const said = await rl.question('Type yes to accept: ');

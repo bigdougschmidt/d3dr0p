@@ -7,8 +7,9 @@
 // private key or a plaintext, so it cannot read what it holds. Everything it
 // does keep is encrypted (again) by vault.js before it reaches the database.
 import {
-  CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, b64u, randomBytes,
-  MAX_MESSAGE_BYTES, randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate,
+  CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, isSoundKemPub, b64u, randomBytes,
+  ENVELOPE_PREFIX, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY,
+  randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
 import { getTransport } from './transports.js';
@@ -28,14 +29,16 @@ const MAX_LIVE_DROPS = 20; // per sender, not yet burned
 // this was abandoned (its answer never reached the sender, say) and is removed.
 const HAND_IN_WINDOW_MS = 5 * 60 * 1000;
 // A message waits here, encrypted for its reader, until it is read or
-// expires. The largest one: 32 bytes of one-time public key, the padded text
-// and its 16-byte seal, in base64url.
-const MAX_ENVELOPE_BODY = Math.ceil(((32 + Math.ceil((MAX_MESSAGE_BYTES + 2) / 32) * 32 + 16) * 4) / 3);
-const MIN_ENVELOPE_BODY = Math.ceil(((32 + 32 + 16) * 4) / 3);
+// expires (how long one can be: MIN_ENVELOPE_BODY and MAX_ENVELOPE_BODY).
 // Every row of the messages table is sealed at this length, with a message
 // in it or not: the database cannot tell a waiting message from a read one,
 // or a long one from a short one.
-const DROP_RECORD_BYTES = 4096;
+const DROP_RECORD_BYTES = 6400;
+/** Said to a page or agent file from before the encryption was strengthened (2026-12-09). */
+const OUT_OF_DATE = 'This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs or perry.mjs again), then retry.';
+// Likewise every account: with its post-quantum key on file or not yet,
+// active, deactivated or being removed.
+const OPERATIVE_RECORD_BYTES = 3072;
 const MAX_TRACKED_DROPS = 60; // per sender, including burn receipts awaiting their 24h purge
 const MAX_PENDING_INVITES = 10;
 const MAX_HANDLER_CIRCLE = 3; // people one account (other than the admin) may invite, open invitations included
@@ -145,6 +148,7 @@ export function createHandler({
   // ---- encrypted records ---------------------------------------------------
 
   const openOperative = (row) => (row ? { id: row.id, ...vault.open('operative', row.id, row.sealed) } : null);
+  const sealOperative = (id, record) => vault.seal('operative', id, record, '', OPERATIVE_RECORD_BYTES);
   async function operativeByCodename(codename) {
     const op = openOperative(await backend.operativeByIndex(vault.index('codename', codename)));
     return op && op.codename === codename ? op : null; // an index pointing at another record is ignored
@@ -344,9 +348,9 @@ export function createHandler({
       if (current.role === 'retired') { op = current; break; }
       // A retired record keeps only what deletion and contact lists need, so
       // it seals to the same length as any other account.
-      const { id, codename, kind, role, depth, enc_pub, sig_pub } = current;
-      const retired = { codename, kind, role: 'retired', retired_from: role, depth, enc_pub, sig_pub };
-      if (await backend.updateOperative(id, vault.seal('operative', id, retired), row.sealed)) { op = { id, ...retired }; break; }
+      const { id, codename, kind, role, depth, enc_pub, sig_pub, kem_pub } = current;
+      const retired = { codename, kind, role: 'retired', retired_from: role, depth, enc_pub, sig_pub, kem_pub };
+      if (await backend.updateOperative(id, sealOperative(id, retired), row.sealed)) { op = { id, ...retired }; break; }
       // the account changed under us (a key change, most likely): look again
       if (attempt >= 4) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
     }
@@ -377,6 +381,11 @@ export function createHandler({
     if (!CODENAME_RE.test(codename) || !/^[A-Za-z0-9_-]{16,32}$/.test(nonce) || !/^[A-Za-z0-9_-]{86}$/.test(sig)) {
       throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     }
+    // One spelling per signature: used signatures are remembered as text
+    // (useOnce), and the same bytes can be written 16 ways.
+    let canonical = false;
+    try { canonical = b64u(unb64u(sig)) === sig; } catch { /* not base64url at all */ }
+    if (!canonical) throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     return { codename, sig, fields: { station: stationId, route, ts, nonce, body: bodyText } };
   }
 
@@ -449,6 +458,30 @@ export function createHandler({
    * is now, and written only if nothing else changed it meanwhile (a key
    * change, say), so neither change can undo the other.
    */
+  /**
+   * Destroy every message on its way to or from an account whose keys just
+   * changed: each was encrypted for keys that are no longer the account's.
+   * Never throws (the key change itself is done); leftovers expire on their
+   * own timers. Resolves to how many were destroyed.
+   */
+  async function destroyInFlight(id) {
+    let destroyed = 0;
+    try {
+      const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];
+      for (const row of rows) {
+        let was = null;
+        const drop = await mutateDrop(row.id_ix, (d) => {
+          was = d.burned_at;
+          return d.burned_at ? d : ash(d, iso(now()), 'keys_changed');
+        }).catch(() => null);
+        if (drop && !was && drop.burn_method === 'keys_changed') destroyed++;
+      }
+    } catch (e) {
+      console.error('d3dr0p key change cleanup:', e?.message ?? e);
+    }
+    return destroyed;
+  }
+
   async function setDormant(id, on) {
     for (let attempt = 0; ; attempt++) {
       const [row] = await backend.operativesByIds([id]);
@@ -457,7 +490,7 @@ export function createHandler({
       if (dormant(current) === on) return;
       // (fields from older records that nothing reads are dropped, as a key change does: every record keeps one sealed length)
       const { id: _id, off, phone_e164, created_at, ...record } = current;
-      if (await backend.updateOperative(id, vault.seal('operative', id, on ? { ...record, off: true } : record), row.sealed)) return;
+      if (await backend.updateOperative(id, sealOperative(id, on ? { ...record, off: true } : record), row.sealed)) return;
       if (attempt >= 4) throw new HttpError(409, 'conflict', 'Your account changed while this was in progress. Try again.');
     }
   }
@@ -594,12 +627,14 @@ export function createHandler({
   const routes = {
     async '/enroll'(req, route, bodyText, body) {
       const { codename, sig, fields } = readAuth(req, route, bodyText);
-      const { invite, enc_pub, sig_pub } = body;
+      const { invite, enc_pub, sig_pub, kem_pub } = body;
       if (body.codename !== codename) throw new HttpError(400, 'bad_request', 'Codename mismatch.');
       // A passkey account says which passkey its server-checked PIN belongs to, and which epoch its keys were made with.
       const pin = pinMark(body);
       // Reject malformed and degenerate keys (small-order points would let anyone sign as this codename).
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
+      // Every account has a post-quantum key from the start. An app from before they existed sends none: it is told to reload.
+      if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
       // Proof of possession: the enrolment itself must be signed by the new key.
       if (!verifyRequest(sig_pub, fields, sig)) {
         throw new HttpError(401, 'unauthorized', 'Enrolment signature did not verify.');
@@ -610,14 +645,14 @@ export function createHandler({
       const taken = new HttpError(409, 'codename_taken', 'That username is already in use.');
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index('codename', codename);
-      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, pin });
+      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin });
 
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
         if (await backend.operativeByIndex(codenameIx)) throw badInvite; // only possible once a chief exists
         const rec = record('human', 'admin', 0);
         try {
-          await backend.insertOperative({ id: founderId, codename_ix: codenameIx, sealed: vault.seal('operative', founderId, rec) });
+          await backend.insertOperative({ id: founderId, codename_ix: codenameIx, sealed: sealOperative(founderId, rec) });
         } catch (e) {
           if (e.code === 'conflict') throw badInvite; // the station already has its chief
           throw e;
@@ -655,7 +690,7 @@ export function createHandler({
       const depth = depthOf(owner) + 1;
       const rec = commission ? record('human', 'handler', depth) : record(inv.kind === 'agent' ? 'agent' : 'human', 'operative', depth);
       try {
-        await backend.insertOperative({ id, codename_ix: codenameIx, sealed: vault.seal('operative', id, rec) });
+        await backend.insertOperative({ id, codename_ix: codenameIx, sealed: sealOperative(id, rec) });
       } catch (e) {
         // Lost a race for the codename. The invitation stays spent on purpose:
         // re-issuing it here would let a revoked invitation come back to life.
@@ -758,9 +793,11 @@ export function createHandler({
         codename: me.codename,
         role: me.role,
         kind: me.kind,
+        // the post-quantum key on file for this account (null: none yet, see /identity/kem); the app checks it against its own
+        kem_pub: me.kem_pub ?? null,
         can_invite: inviter,
         contacts: contacts.map((c) => ({
-          codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}),
+          codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, kem_pub: c.kem_pub ?? null, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}),
         })),
         // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
         ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })) } : {}),
@@ -965,16 +1002,17 @@ export function createHandler({
     // operative was sealed for the old keys, so all of them are destroyed.
     async '/identity/rotate'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      const { enc_pub, sig_pub, proof } = body;
+      const { enc_pub, sig_pub, kem_pub, proof } = body;
       const ts = String(body.ts ?? '');
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
+      if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
       // New keys from a passkey and a server-checked PIN come with that passkey's tag and their epoch; any others come without.
       const pin = pinMark(body);
-      if (enc_pub === me.enc_pub || sig_pub === me.sig_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
+      if (enc_pub === me.enc_pub || sig_pub === me.sig_pub || kem_pub === me.kem_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
       if (!fresh || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(proof)
-        || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, ts }, proof)) {
+        || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, kem_pub, ts }, proof)) {
         throw new HttpError(400, 'bad_proof', 'The new key did not prove itself.');
       }
       // Swap the record only if it is still the one this request was checked
@@ -989,23 +1027,35 @@ export function createHandler({
       if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
       // (fields from older records that nothing reads are dropped here, which keeps every record the same sealed length)
       const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
-      if (!(await backend.updateOperative(id, vault.seal('operative', id, { ...record, enc_pub, sig_pub, pin }), row.sealed))) throw busy;
+      if (!(await backend.updateOperative(id, sealOperative(id, { ...record, enc_pub, sig_pub, kem_pub, pin }), row.sealed))) throw busy;
       // The keys are changed; nothing below may make this request look failed.
-      let destroyed = 0;
-      try {
-        const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];
-        for (const row of rows) {
-          let was = null;
-          const drop = await mutateDrop(row.id_ix, (d) => {
-            was = d.burned_at;
-            return d.burned_at ? d : ash(d, iso(now()), 'keys_changed');
-          }).catch(() => null);
-          if (drop && !was && drop.burn_method === 'keys_changed') destroyed++;
-        }
-      } catch (e) {
-        console.error('d3dr0p rotate cleanup:', e?.message ?? e); // leftovers expire on their own timers
-      }
+      const destroyed = await destroyInFlight(id);
       return json(200, { codename: me.codename, rotated: true, destroyed });
+    },
+
+    // An account from before post-quantum keys puts its own on file, once.
+    // The key comes from the same PIN or passphrase as the account's other
+    // two, which stay as they are; from then on it changes only together
+    // with them (/identity/rotate). Messages waiting at this moment were
+    // encrypted the old way, without it, so they are destroyed like at a key
+    // change: nothing encrypted the old way is ever opened again.
+    async '/identity/kem'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { kem_pub } = body;
+      if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'bad_request', 'Malformed public key.');
+      if (me.kem_pub != null) {
+        if (me.kem_pub === kem_pub) return json(200, { codename: me.codename, stored: true, destroyed: 0 }); // (asked twice: the same answer)
+        throw new HttpError(409, 'conflict', 'This account already has a post-quantum key. It changes only with the other keys.');
+      }
+      const busy = new HttpError(409, 'conflict', 'Your keys changed while this request was in progress. Sign in again.');
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub || current.kem_pub != null) throw busy;
+      if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      const { id, phone_e164, created_at, ...record } = current;
+      if (!(await backend.updateOperative(id, sealOperative(id, { ...record, kem_pub }), row.sealed))) throw busy;
+      const destroyed = await destroyInFlight(id);
+      return json(200, { codename: me.codename, stored: true, destroyed });
     },
 
     async '/drops/create'(req, route, bodyText, body) {
@@ -1022,6 +1072,9 @@ export function createHandler({
       if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
         throw new HttpError(409, 'stale_contact', 'Your contact has changed keys since you last checked in.');
       }
+      // Every message is also encrypted to the reader's post-quantum key, so both ends need one on file.
+      if (me.kem_pub == null) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
+      if (to.kem_pub == null) throw new HttpError(409, 'contact_needs_update', 'That contact has not opened D3Dr0p since its encryption was strengthened. They need to sign in once; after that you can write to them.');
       const ttl = body.ttl_seconds == null ? DEFAULT_TTL_S : body.ttl_seconds;
       if (!Number.isInteger(ttl) || ttl < MIN_TTL_S || ttl > MAX_TTL_S) {
         throw new HttpError(400, 'bad_request', `ttl_seconds must be a whole number between ${MIN_TTL_S} and ${MAX_TTL_S}.`);
@@ -1055,8 +1108,8 @@ export function createHandler({
       // Look at both operatives again with the drop on file: a key change
       // either sees this drop and destroys it, or is seen here.
       const [meNow, toNow] = await Promise.all([operativeById(me.id), operativeById(to.id)]);
-      const mineChanged = !meNow || meNow.sig_pub !== me.sig_pub || meNow.enc_pub !== me.enc_pub;
-      if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub) {
+      const mineChanged = !meNow || meNow.sig_pub !== me.sig_pub || meNow.enc_pub !== me.enc_pub || meNow.kem_pub !== me.kem_pub;
+      if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub || toNow.kem_pub !== to.kem_pub) {
         await backend.removeDrop(row.id_ix, 0).catch(() => {}); // if the key change got to it first it is already ash
         throw mineChanged
           ? new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.')
@@ -1084,7 +1137,9 @@ export function createHandler({
       const row = await backend.getDrop(ix);
       if (!row || row.sender !== me.id) throw missing;
       const { envelope } = body;
-      const prefix = `D3D1.${id}.`;
+      // (a page or agent file from before 2026-12-09 still hands in the older kind)
+      if (typeof envelope === 'string' && envelope.startsWith('D3D1.')) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
+      const prefix = `${ENVELOPE_PREFIX}.${id}.`;
       if (typeof envelope !== 'string' || !envelope.startsWith(prefix)
         || envelope.length < prefix.length + MIN_ENVELOPE_BODY || envelope.length > prefix.length + MAX_ENVELOPE_BODY
         || !/^[A-Za-z0-9_-]+$/.test(envelope.slice(prefix.length))) {
@@ -1104,6 +1159,10 @@ export function createHandler({
       const missing = new HttpError(404, 'not_found', 'No message with that id was sent to this account. It may already be deleted.');
       const peek = await backend.getDrop(ix);
       if (!peek || peek.recipient !== me.id) throw missing;
+      // Opening starts the delete timer and tells the sender it was read, so
+      // nothing is opened for a page or agent file that says nothing about
+      // being able to read it (one from before 2026-12-09, still open somewhere).
+      if (body.format !== ENVELOPE_PREFIX) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
       // A message is readable only across a tie that still stands, from an
       // account that is still active. One left behind by a deletion or a
       // deactivation that failed half way is cleared here and never opens.

@@ -3,7 +3,7 @@
 // sessions, cookies or tokens to store.
 import {
   b64u, randomBytes, signRequest, signRotation, publicIdentity, sealDrop, openDrop, parseEnvelope,
-  fragmentFingerprint, keyFingerprint, normalizeCodename, utf8, MAX_MESSAGE_BYTES, DROP_ID_RE,
+  fragmentFingerprint, keyFingerprint, normalizeCodename, utf8, MAX_MESSAGE_BYTES, DROP_ID_RE, ENVELOPE_PREFIX,
   pinTag, pinBlind, pinFinalize, deriveIdentityFromPasskeyAndStation,
 } from './crypto.js';
 
@@ -134,13 +134,26 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
    * the station's word.
    */
   async function whoami(identity, opts) {
-    const me = await call(identity, '/whoami', {}, opts);
+    let me = await call(identity, '/whoami', {}, opts);
     const mine = publicIdentity(identity);
+    // An account from before post-quantum keys has none on file. Its keys
+    // already hold one (it comes from the same PIN or passphrase), so it is
+    // put on file here, once, the first time the account looks in. Messages
+    // waiting at that moment were encrypted the old way and are deleted.
+    if (!me.deactivated && me.kem_pub == null) {
+      // (refused as "already there": another of this account's devices got in first, and the check below says whether with the same key)
+      await call(identity, '/identity/kem', { kem_pub: mine.kem_pub }).catch((e) => { if (!(e instanceof ApiError && e.status === 409)) throw e; });
+      me = await call(identity, '/whoami', {});
+    }
+    if (!me.deactivated && me.kem_pub !== mine.kem_pub) {
+      throw new ApiError(409, 'key_mismatch', 'The server holds a different encryption key for this account than this device makes, so nothing was opened or sent. Tell whoever runs the server.');
+    }
     return {
       ...me,
-      fingerprint: keyFingerprint(mine.enc_pub, mine.sig_pub),
+      fingerprint: keyFingerprint(mine.enc_pub, mine.sig_pub, mine.kem_pub),
       // (a deactivated account is told only that: it has no contacts and nothing waiting)
-      contacts: (me.contacts ?? []).map((c) => ({ ...c, fingerprint: keyFingerprint(c.enc_pub, c.sig_pub) })),
+      // A contact with no post-quantum key on file yet (`kem_pub: null`) cannot be written to until they sign in once.
+      contacts: (me.contacts ?? []).map((c) => ({ ...c, kem_pub: c.kem_pub ?? null, fingerprint: keyFingerprint(c.enc_pub, c.sig_pub, c.kem_pub ?? null) })),
       waiting: me.waiting ?? [],
     };
   }
@@ -222,9 +235,9 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
     async rotateKeys(identity, next, { tag, epoch, ticket } = {}) {
       if (clockOffset === null) await health();
       const ts = String(Date.now() + clockOffset);
-      const { enc_pub, sig_pub } = publicIdentity(next);
+      const { enc_pub, sig_pub, kem_pub } = publicIdentity(next);
       return call(identity, '/identity/rotate', {
-        enc_pub, sig_pub, ts, proof: signRotation(next, { station, ts }), ...(tag ? { tag, epoch } : {}),
+        enc_pub, sig_pub, kem_pub, ts, proof: signRotation(next, { station, ts }), ...(tag ? { tag, epoch } : {}),
         // A key change is waited for as long as the server would still accept
         // it: giving up sooner could report as failed a change that then goes through.
       }, { ticket, patience: 4 });
@@ -241,7 +254,13 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
       const size = utf8(String(plaintext ?? '')).length;
       if (size === 0) throw new Error('Nothing to encrypt.');
       if (size > MAX_MESSAGE_BYTES) throw new Error('That message is too long.');
+      // The keys come from the list the caller holds and has checked (an agent
+      // against its pinned security codes), never from a second look of this
+      // function's own: a caller whose list is out of date fetches a new one.
       const recipient = await contactFor(identity, to, contacts);
+      if (recipient.kem_pub == null) {
+        throw new ApiError(409, 'contact_needs_update', `${recipient.codename} has not opened D3Dr0p since its encryption was strengthened. They need to sign in once; after that you can write to them.`);
+      }
       const reserve = () => call(identity, '/drops/create', {
         to: recipient.codename, ttl_seconds: ttlSeconds, to_enc_pub: recipient.enc_pub,
       });
@@ -305,7 +324,8 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
      */
     async readDrop(identity, dropId, { contacts, ticket } = {}) {
       if (!DROP_ID_RE.test(String(dropId ?? ''))) throw new Error('That is not a message id.');
-      const opened = await call(identity, '/drops/open', { drop_id: dropId }, { ticket });
+      // (`format`: what this client can read. The server opens nothing for one that cannot read what is waiting.)
+      const opened = await call(identity, '/drops/open', { drop_id: dropId, format: ENVELOPE_PREFIX }, { ticket });
       const sender = await contactFor(identity, opened.from, contacts);
       // From here the message is open on the server and its clock is running.
       // If it turns out not to be readable, say so in a way the caller can

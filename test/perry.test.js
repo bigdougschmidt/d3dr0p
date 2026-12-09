@@ -7,10 +7,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
 import { createClient } from '../core/client.js';
-import { deriveIdentity, randomBytes, randomToken } from '../core/crypto.js';
+import { deriveIdentity, keyFingerprint, randomBytes, randomToken } from '../core/crypto.js';
 import { createPerry, plistText } from '../perry/perry.js';
 import { COMMANDS, REPLY_LIMIT_BYTES, fit, handle, plain } from '../perry/commands.js';
 
@@ -23,7 +24,8 @@ const stationFetch = (url, init) => handler(new Request(url, init));
 const client = createClient({ baseUrl: 'http://localhost', fetchImpl: stationFetch });
 const pk = (codename) => {
   const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-  return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  const kem = ml_kem1024.keygen();
+  return { codename, encPriv, sigPriv, kemPriv: kem.secretKey, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv), kemPub: kem.publicKey };
 };
 
 // The internet, as Perry sees it: every address asked for is written down.
@@ -260,6 +262,40 @@ test('new keys for the owner pause Perry until someone at the computer accepts t
   assert.match((await replies())[0], /^✓ checkup\n/);
 });
 
+test('a Perry set up before the post-quantum key still starts, pauses, and is put right with "trust"', async () => {
+  const file = path.join(home, 'config.json');
+  const config = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const { kem_pub: third, ...owner } = config.owner;
+  assert.ok(third, 'a Perry set up now remembers three keys');
+  fs.writeFileSync(file, JSON.stringify({ ...config, owner }), { mode: 0o600 });
+  perry.close();
+  perry = make();
+  await perry.open(); // (before this fix: "the settings are damaged", for good)
+  await tell('ping');
+  ran.length = 0;
+  assert.equal(await perry.cycle(), 'paused', 'three keys where two are remembered is a changed security code');
+  assert.equal(await perry.cycle(), 'paused');
+  const notices = await replies();
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /^Perry is paused\. Your security code changed/);
+  const other = make();
+  let shown;
+  assert.equal((await other.trust({ confirm: async (codes) => { shown = codes; return true; } })).changed, true);
+  other.close();
+  assert.equal(shown.was, keyFingerprint(owner.enc_pub, owner.sig_pub), 'the code it had, from two keys');
+  assert.equal(shown.now, (await client.whoami(chief)).fingerprint);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).owner.kem_pub, third);
+  assert.equal(await perry.cycle(), 'ok');
+  assert.match((await replies())[0], /^✓ ping\n/);
+  // what is remembered still has to be a key: anything else in its place is damage
+  fs.writeFileSync(file, JSON.stringify({ ...config, owner: { ...owner, kem_pub: 'x' } }), { mode: 0o600 });
+  await assert.rejects(make().open(), /are damaged/);
+  fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
+  perry.close();
+  perry = make();
+  await perry.open();
+});
+
 test('a server that lies gets nothing run: a message shown twice, a second contact, an owner it cannot read', async () => {
   const log = () => fs.readFileSync(path.join(home, 'perry.log'), 'utf8');
   // the server keeps a copy of a command and shows it again, in the same run and after a restart
@@ -333,7 +369,7 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
 
   // the owner described with something that is not a key, or a name that is not a username: paused, nothing printed from it
   const esc = String.fromCharCode(27);
-  for (const change of [(c) => { c.enc_pub = `${esc}[31mnot a key`; }, (c) => { c.sig_pub = 42; }]) {
+  for (const change of [(c) => { c.enc_pub = `${esc}[31mnot a key`; }, (c) => { c.sig_pub = 42; }, (c) => { c.kem_pub = null; }, (c) => { c.kem_pub = '_'.repeat(2091); }, (c) => { c.kem_pub = 'A'.repeat(2090); }]) {
     twist = async (url, init, res) => {
       if (!url.endsWith('/whoami') || !res.ok) return res;
       const body = await res.json();
@@ -348,6 +384,26 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
     assert.equal((await replies()).length, 1);
     ran.length = 0;
   }
+
+  // the owner's post-quantum key alone is swapped for another real one (the way to strip that protection quietly): that is a key change like any other
+  const swapped = Buffer.from(ml_kem1024.keygen().publicKey).toString('base64url');
+  twist = async (url, init, res) => {
+    if (!url.endsWith('/whoami') || !res.ok) return res;
+    const body = await res.json();
+    body.contacts.find((c) => c.codename === 'quiet-compass').kem_pub = swapped;
+    return json(body);
+  };
+  await tell('checkup');
+  assert.equal(await perry.cycle(), 'paused');
+  assert.deepEqual(ran, []);
+  twist = null;
+  // (the notice Perry sent was encrypted to the swapped key, so the real owner cannot open it: thrown away here)
+  for (const w of (await client.whoami(chief)).waiting) await client.burnDrop(chief, w.drop_id).catch(() => client.readDrop(chief, w.drop_id).catch(() => client.burnDrop(chief, w.drop_id)));
+  assert.equal(await perry.cycle(), 'ok');
+  assert.equal((await replies()).length, 1);
+  ran.length = 0;
+  const kept2 = JSON.parse(fs.readFileSync(path.join(home, 'config.json'), 'utf8'));
+  assert.equal(kept2.owner.kem_pub, Buffer.from(chief.kemPub).toString('base64url'), 'what Perry remembers of its owner includes the post-quantum key');
 
   // what the server says when it refuses never reaches the log as written: one line per entry, no control characters
   twist = async () => json({ error: `too_many\n2026-01-01T00:00:00.000Z checkup done in 5 ms, reply sent ${esc}[2J${'x'.repeat(100000)}` }, 500);

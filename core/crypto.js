@@ -3,12 +3,16 @@
 import { ed25519, x25519, ristretto255_oprf } from '@noble/curves/ed25519.js';
 import { scryptAsync } from '@noble/hashes/scrypt.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
-import { sha256 } from '@noble/hashes/sha2.js';
+import { sha256, sha512 } from '@noble/hashes/sha2.js';
 import { randomBytes } from '@noble/hashes/utils.js';
 import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 
 export const PROTOCOL = 'd3dr0p/v1';
-export const ENVELOPE_PREFIX = 'D3D1';
+export const ENVELOPE_PREFIX = 'D3D2';
+/** Sizes of the post-quantum key (ML-KEM-1024, FIPS 203): its public half and what it adds to every message. */
+export const KEM_PUB_BYTES = 1568;
+export const KEM_CT_BYTES = 1568;
 export const MIN_PASSPHRASE = 40;
 export const MAX_MESSAGE_BYTES = 2000;
 export const CODENAME_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
@@ -78,6 +82,31 @@ export function passphraseProblem(raw) {
   return null;
 }
 
+// What the slow hash gives is cut into three keys: 32 bytes for X25519
+// (encryption), 32 for Ed25519 (signing) and 64 for ML-KEM-1024, the
+// post-quantum key every message is also encrypted to. The first 64 bytes
+// are what they were before the third key existed (scrypt's output is made
+// block by block), so an account's first two keys did not change when it
+// got its third.
+const IDENTITY_SEED_BYTES = 128;
+function identityFromSeed(codename, seed) {
+  const encPriv = seed.slice(0, 32);
+  const sigPriv = seed.slice(32, 64);
+  const kemSeed = seed.slice(64, 128);
+  seed.fill(0);
+  const kem = ml_kem1024.keygen(kemSeed);
+  kemSeed.fill(0);
+  return {
+    codename,
+    encPriv,
+    sigPriv,
+    kemPriv: kem.secretKey,
+    encPub: x25519.getPublicKey(encPriv),
+    sigPub: ed25519.getPublicKey(sigPriv),
+    kemPub: kem.publicKey,
+  };
+}
+
 /**
  * Derive an operative's identity from codename + passphrase. Deterministic:
  * the same pair always yields the same keys, so nothing has to be stored.
@@ -89,18 +118,9 @@ export async function deriveIdentity(codenameRaw, passphraseRaw) {
   const problem = passphraseProblem(passphraseRaw);
   if (problem) throw new Error(problem);
   const seed = await scryptAsync(utf8(normalizePassphrase(passphraseRaw)), utf8(`${PROTOCOL}/identity/${codename}`), {
-    N: 2 ** 16, r: 8, p: 1, dkLen: 64,
+    N: 2 ** 16, r: 8, p: 1, dkLen: IDENTITY_SEED_BYTES,
   });
-  const encPriv = seed.slice(0, 32);
-  const sigPriv = seed.slice(32, 64);
-  seed.fill(0);
-  return {
-    codename,
-    encPriv,
-    sigPriv,
-    encPub: x25519.getPublicKey(encPriv),
-    sigPub: ed25519.getPublicKey(sigPriv),
-  };
+  return identityFromSeed(codename, seed);
 }
 
 // ---- passkey identities ------------------------------------------------------
@@ -142,38 +162,13 @@ export function pinProblem(raw) {
   return null;
 }
 
-/**
- * Derive an identity from a passkey secret and a PIN. Deterministic, like
- * deriveIdentity: nothing is stored anywhere, the same passkey and PIN always
- * give the same keys, and a different PIN gives unrelated ones.
- */
-export async function deriveIdentityFromPasskey(codenameRaw, passkeySecret, pinRaw) {
-  const codename = normalizeCodename(codenameRaw);
-  if (!CODENAME_RE.test(codename)) throw new Error('A username is 3 to 24 characters: letters, digits, - or _.');
-  if (!(passkeySecret instanceof Uint8Array) || passkeySecret.length !== 32) throw new Error('The passkey did not release a usable secret.');
-  const problem = pinProblem(pinRaw);
-  if (problem) throw new Error(problem);
-  const salt = concat(utf8(`${PROTOCOL}/identity-passkey/${codename}\n`), passkeySecret);
-  const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
-  salt.fill(0);
-  const encPriv = seed.slice(0, 32);
-  const sigPriv = seed.slice(32, 64);
-  seed.fill(0);
-  return {
-    codename,
-    encPriv,
-    sigPriv,
-    encPub: x25519.getPublicKey(encPriv),
-    sigPub: ed25519.getPublicKey(sigPriv),
-  };
-}
-
 // ---- server-checked PIN ----------------------------------------------------
 //
-// The identity above can be attacked by someone who holds the passkey secret
-// (the unlocked phone) and anything to check a guess against (a public key, a
-// security code): they try PINs on their own machine until one fits. To close
-// that, the station takes a blind part in turning the PIN into keys (an
+// Keys made from the passkey secret and the PIN alone could be attacked by
+// someone who holds the passkey secret (the unlocked phone) and anything to
+// check a guess against (a public key, a security code): they try PINs on
+// their own machine until one fits. So the station takes a blind part in
+// turning the PIN into keys (an
 // oblivious pseudorandom function, RFC 9497 over ristretto255): the device
 // sends the PIN hidden under a random blind, the station applies a secret of
 // its own without learning the PIN or the result, and the result goes into
@@ -237,35 +232,45 @@ export async function deriveIdentityFromPasskeyAndStation(codenameRaw, passkeySe
   const problem = pinProblem(pinRaw);
   if (problem) throw new Error(problem);
   const salt = concat(utf8(`${PROTOCOL}/identity-passkey-2/${codename}\n`), passkeySecret, hardened);
-  const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
+  const seed = await scryptAsync(utf8(normalizePin(pinRaw)), salt, { N: 2 ** 16, r: 8, p: 1, dkLen: IDENTITY_SEED_BYTES });
   salt.fill(0);
-  const encPriv = seed.slice(0, 32);
-  const sigPriv = seed.slice(32, 64);
-  seed.fill(0);
-  return {
-    codename,
-    encPriv,
-    sigPriv,
-    encPub: x25519.getPublicKey(encPriv),
-    sigPub: ed25519.getPublicKey(sigPriv),
-  };
+  return identityFromSeed(codename, seed);
 }
 
 /** Zero the private halves of an identity. */
+/**
+ * A private copy of an identity's keys, for one operation that must outlive
+ * the original (which may be wiped at any moment). Kept next to wipeIdentity
+ * on purpose: every private key wiped there is copied here, so wiping the
+ * copy never reaches into the original.
+ */
+export function copyIdentity(id) {
+  return { ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice(), kemPriv: id.kemPriv.slice() };
+}
+
 export function wipeIdentity(id) {
   if (!id) return;
   id.encPriv?.fill(0);
   id.sigPriv?.fill(0);
+  id.kemPriv?.fill(0);
   id.wiped = true; // the client refuses to sign with it from here on
 }
 
 export function publicIdentity(id) {
-  return { codename: id.codename, enc_pub: b64u(id.encPub), sig_pub: b64u(id.sigPub) };
+  return { codename: id.codename, enc_pub: b64u(id.encPub), sig_pub: b64u(id.sigPub), kem_pub: b64u(id.kemPub) };
 }
 
-/** Short fingerprint two operatives can compare out of band. */
-export function keyFingerprint(encPubB64, sigPubB64) {
-  const h = sha256hex(concat(unb64u(encPubB64), unb64u(sigPubB64))).slice(0, 16).toUpperCase();
+/**
+ * Short fingerprint two operatives can compare out of band. It covers all
+ * three public keys, so a station that swapped any of them, the post-quantum
+ * one included, shows a different code. (An account that has no post-quantum
+ * key on file yet gets a code from its two older keys; nobody can write to
+ * it until it has one, and its code changes when it does.)
+ */
+export function keyFingerprint(encPubB64, sigPubB64, kemPubB64) {
+  const parts = [unb64u(encPubB64), unb64u(sigPubB64)];
+  if (kemPubB64 != null) parts.push(utf8(`\n${PROTOCOL}/kem\n`), sha256(unb64u(kemPubB64)));
+  const h = sha256hex(concat(...parts)).slice(0, 16).toUpperCase();
   return h.match(/.{4}/g).join(' ');
 }
 
@@ -279,7 +284,7 @@ export function fragmentFingerprint(fragmentB64) {
 export function isSoundSigPub(b64) {
   try {
     const bytes = unb64u(b64);
-    if (bytes.length !== 32) return false;
+    if (bytes.length !== 32 || b64u(bytes) !== b64) return false; // (one spelling per key: keys are compared as text)
     const point = ed25519.Point.fromBytes(bytes);
     return !point.isSmallOrder() && point.isTorsionFree();
   } catch {
@@ -291,8 +296,22 @@ export function isSoundSigPub(b64) {
 export function isSoundEncPub(b64) {
   try {
     const bytes = unb64u(b64);
-    if (bytes.length !== 32) return false;
+    if (bytes.length !== 32 || b64u(bytes) !== b64) return false;
     x25519.getSharedSecret(randomBytes(32), bytes); // throws on low-order points
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const KEM_PUB_RE = new RegExp(`^[A-Za-z0-9_-]{${Math.ceil((KEM_PUB_BYTES * 4) / 3)}}$`);
+/** A usable ML-KEM-1024 public key: the right length, and every number in it in range (the check FIPS 203 asks for). */
+export function isSoundKemPub(b64) {
+  try {
+    if (typeof b64 !== 'string' || !KEM_PUB_RE.test(b64)) return false;
+    const bytes = unb64u(b64);
+    if (bytes.length !== KEM_PUB_BYTES || b64u(bytes) !== b64) return false;
+    ml_kem1024.encapsulate(bytes); // throws on a key that is not one
     return true;
   } catch {
     return false;
@@ -329,8 +348,8 @@ export function verifyRequest(sigPubB64, fields, sigB64) {
 // signed with the old key (as every request is), and it carries this proof,
 // signed with the new key, that whoever asks really holds the new one.
 
-function rotationMessage({ station, codename, enc_pub, sig_pub, ts }) {
-  return utf8(`${PROTOCOL}/rotate\n${station}\n${codename}\n${enc_pub}\n${sig_pub}\n${ts}`);
+function rotationMessage({ station, codename, enc_pub, sig_pub, kem_pub, ts }) {
+  return utf8(`${PROTOCOL}/rotate2\n${station}\n${codename}\n${enc_pub}\n${sig_pub}\n${sha256hex(String(kem_pub))}\n${ts}`);
 }
 
 export function signRotation(newIdentity, { station, ts }) {
@@ -347,15 +366,26 @@ export function verifyRotation(fields, proofB64) {
 
 // ---- drops -----------------------------------------------------------------
 
-function dropKey({ dh1, dh2, fragment, dropId, ephPub, senderPub, recipientPub, from, to }) {
+// The message key is made from four secrets, and all four are needed:
+//   dh1   an X25519 exchange with a one-time key (nothing of the sender's opens it later)
+//   dh2   the X25519 exchange between sender and recipient (says who sent it)
+//   kem   a secret sent under the recipient's ML-KEM-1024 key (holds if X25519 is ever broken, by a quantum computer or otherwise)
+//   fragment  held by the station until the message is read or expires
+// and it is tied to both usernames, every public key involved and the exact
+// post-quantum ciphertext, so none of them can be swapped for another.
+function dropKey({ dh1, dh2, kem, fragment, dropId, ephPub, senderPub, recipientPub, kemCt, recipientKemPub, from, to }) {
+  const ikm = concat(dh1, dh2, kem, fragment);
   const okm = hkdf(
-    sha256,
-    concat(dh1, dh2, fragment),
+    sha512,
+    ikm,
     utf8(dropId),
-    concat(utf8(`${PROTOCOL}/drop\n${from}\n${to}\n`), ephPub, senderPub, recipientPub),
+    concat(utf8(`${PROTOCOL}/drop2\n${from}\n${to}\n`), ephPub, senderPub, recipientPub, sha256(kemCt), sha256(recipientKemPub)),
     44,
   );
-  return { key: okm.slice(0, 32), nonce: okm.slice(32, 44) };
+  const out = { key: okm.slice(0, 32), nonce: okm.slice(32, 44) };
+  ikm.fill(0);
+  okm.fill(0);
+  return out;
 }
 
 // Messages are padded to a multiple of PAD_BLOCK bytes before encryption so the
@@ -375,56 +405,68 @@ function unpad(padded) {
 }
 
 /**
- * Encrypt a message for one recipient.
- * The key mixes three secrets: an ephemeral DH (forward secrecy on the sender
- * side), a static DH (proves which operative sent it) and the server-held
- * fragment (destroying it makes the envelope permanently unreadable, also
- * for someone who kept a copy of it).
+ * Encrypt a message for one recipient (see dropKey for what goes into the
+ * key). Destroying the server-held fragment makes the envelope permanently
+ * unreadable, also for someone who kept a copy of it.
  */
 export function sealDrop({ plaintext, dropId, fragmentB64, sender, recipient }) {
   const msg = utf8(plaintext);
   if (msg.length === 0) throw new Error('Nothing to encrypt.');
   if (msg.length > MAX_MESSAGE_BYTES) throw new Error('That message is too long.');
   if (!DROP_ID_RE.test(dropId)) throw new Error('Bad drop id.');
+  if (!isSoundKemPub(recipient.kem_pub)) throw new Error('That contact has no post-quantum key on file yet. They need to sign in to D3Dr0p once; then try again.');
   const recipientPub = unb64u(recipient.enc_pub);
+  const recipientKemPub = unb64u(recipient.kem_pub);
   const fragment = unb64u(fragmentB64);
   const eph = randomBytes(32);
   const ephPub = x25519.getPublicKey(eph);
+  const { cipherText: kemCt, sharedSecret: kem } = ml_kem1024.encapsulate(recipientKemPub);
   const { key, nonce } = dropKey({
     dh1: x25519.getSharedSecret(eph, recipientPub),
     dh2: x25519.getSharedSecret(sender.encPriv, recipientPub),
-    fragment, dropId, ephPub, senderPub: sender.encPub, recipientPub,
+    kem, fragment, dropId, ephPub, senderPub: sender.encPub, recipientPub, kemCt, recipientKemPub,
     from: sender.codename, to: recipient.codename,
   });
   const padded = pad(msg);
   const ct = chacha20poly1305(key, nonce, utf8(dropId)).encrypt(padded);
-  eph.fill(0); key.fill(0); fragment.fill(0); padded.fill(0); msg.fill(0);
-  return `${ENVELOPE_PREFIX}.${dropId}.${b64u(concat(ephPub, ct))}`;
+  eph.fill(0); kem.fill(0); key.fill(0); fragment.fill(0); padded.fill(0); msg.fill(0);
+  return `${ENVELOPE_PREFIX}.${dropId}.${b64u(concat(ephPub, kemCt, ct))}`;
 }
 
-/** Take an encrypted message (`D3D1.<id>.<body>`) apart. Exactly that and nothing around it. */
+// An encrypted message is `D3D2.<id>.<base64url(one-time X25519 key ‖ ML-KEM ciphertext ‖ sealed text)>`.
+const ENVELOPE_FIXED_BYTES = 32 + KEM_CT_BYTES + 16;
+const b64Len = (bytes) => Math.ceil((bytes * 4) / 3);
+/** The shortest and longest an encrypted message's last part can be, in characters. */
+export const MIN_ENVELOPE_BODY = b64Len(ENVELOPE_FIXED_BYTES + PAD_BLOCK);
+export const MAX_ENVELOPE_BODY = b64Len(ENVELOPE_FIXED_BYTES + Math.ceil((MAX_MESSAGE_BYTES + 2) / PAD_BLOCK) * PAD_BLOCK);
+const ENVELOPE_RE = new RegExp(`^${ENVELOPE_PREFIX}\\.([0-9A-HJKMNP-TV-Z]{10})\\.([A-Za-z0-9_-]{${MIN_ENVELOPE_BODY},${MAX_ENVELOPE_BODY}})$`);
+
+/** Take an encrypted message (`D3D2.<id>.<body>`) apart. Exactly that and nothing around it. */
 export function parseEnvelope(raw) {
-  const m = (typeof raw === 'string' ? raw : '').match(/^D3D1\.([0-9A-HJKMNP-TV-Z]{10})\.([A-Za-z0-9_-]{64,4000})$/);
+  const m = (typeof raw === 'string' ? raw : '').match(ENVELOPE_RE);
   const body = m ? unb64u(m[2]) : null;
-  if (!body || body.length < 32 + 16 + PAD_BLOCK) throw new Error('The message would not open: what the server sent is not a whole D3Dr0p message.');
-  return { dropId: m[1], ephPub: body.slice(0, 32), ct: body.slice(32) };
+  if (!body || body.length < ENVELOPE_FIXED_BYTES + PAD_BLOCK) throw new Error('The message would not open: what the server sent is not a whole D3Dr0p message.');
+  return { dropId: m[1], ephPub: body.slice(0, 32), kemCt: body.slice(32, 32 + KEM_CT_BYTES), ct: body.slice(32 + KEM_CT_BYTES) };
 }
 
 export function openDrop({ envelope, fragmentB64, recipient, sender }) {
-  const { dropId, ephPub, ct } = typeof envelope === 'string' ? parseEnvelope(envelope) : envelope;
+  const { dropId, ephPub, kemCt, ct } = typeof envelope === 'string' ? parseEnvelope(envelope) : envelope;
   // Whatever is wrong with it (a key that is no key, a seal that does not
   // fit, contents that are not text), the answer is the same plain sentence.
   let key = null;
+  let kem = null;
   let fragment = null;
   let plain = null;
   try {
     const senderPub = unb64u(sender.enc_pub);
     fragment = unb64u(fragmentB64);
+    // (a ciphertext made for another key, or a damaged one, gives a secret that opens nothing: ML-KEM never says which)
+    kem = ml_kem1024.decapsulate(kemCt, recipient.kemPriv);
     let nonce;
     ({ key, nonce } = dropKey({
       dh1: x25519.getSharedSecret(recipient.encPriv, ephPub),
       dh2: x25519.getSharedSecret(recipient.encPriv, senderPub),
-      fragment, dropId, ephPub, senderPub, recipientPub: recipient.encPub,
+      kem, fragment, dropId, ephPub, senderPub, recipientPub: recipient.encPub, kemCt, recipientKemPub: recipient.kemPub,
       from: sender.codename, to: recipient.codename,
     }));
     const padded = chacha20poly1305(key, nonce, utf8(dropId)).decrypt(ct);
@@ -434,7 +476,7 @@ export function openDrop({ envelope, fragmentB64, recipient, sender }) {
   } catch {
     throw new Error('The message would not open. It was damaged on the way, or it was not sent to this account.');
   } finally {
-    key?.fill(0); fragment?.fill(0); plain?.fill(0);
+    key?.fill(0); kem?.fill(0); fragment?.fill(0); plain?.fill(0);
   }
 }
 

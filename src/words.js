@@ -52,6 +52,8 @@ export function explain(e) {
       case 'not_found': return 'This message was not sent to this account, or it has already been deleted.';
       case 'no_such_contact': return 'That person is not one of your contacts.';
       case 'stale_contact': return 'Your contact has a new PIN or a new phone, so their security code changed. Compare codes with them (Security codes, on the home screen), then send again.';
+      case 'needs_update': return 'This copy of the app is out of date. Close this page, open D3Dr0p again and retry.';
+      case 'key_mismatch': return 'The server holds a different encryption key for this account than your sign-in makes, so you were not signed in. This needs whoever runs D3Dr0p to look at it: tell them your username.';
       case 'conflict': return 'Something changed on the server while this was in progress. Sign out, sign in again and retry.';
       case 'bad_proof': return 'The new PIN could not be confirmed. Try again.';
       case 'too_many': return e.message;

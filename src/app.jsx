@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks';
 import { ApiError, createClient } from '../core/client.js';
 import {
-  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, passphraseProblem, pinProblem, normalizePassphrase,
+  deriveIdentity, copyIdentity, wipeIdentity, passphraseProblem, pinProblem, normalizePassphrase,
   normalizePin, normalizeCodename, utf8, MIN_PASSPHRASE, MIN_PIN, MAX_PIN, CODENAME_RE, MAX_MESSAGE_BYTES,
 } from '../core/crypto.js';
 import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
@@ -22,8 +22,6 @@ const MAX_CHARS = 1000;
 const PUBLIC_VIEWS = ['gate', 'enlist'];
 /** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
 const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
-/** A private copy of an identity's keys, for one operation that must outlive a lock. */
-const copyIdentity = (id) => ({ ...id, encPriv: id.encPriv.slice(), sigPriv: id.sigPriv.slice() });
 const HOME_REFRESH_MS = 30 * 1000; // how often the home screen asks whether a message has arrived or been read
 const FIND_FROM = 7; // with this many contacts, the home screen offers a search field
 /** People can invite, AI agents cannot; the server says which. (A server from before it said so let the admin and organizers invite.) */
@@ -40,16 +38,12 @@ const PIN_HINT_LETTER = `${MIN_PIN} to ${MAX_PIN} letters or digits, with at lea
 const refusal = (e) => e instanceof ApiError || e instanceof TypeError;
 /**
  * Keys for a passkey account that is signing in. The server takes part in
- * making them and counts the try. Accounts set up before it did have keys
- * made from the passkey and a digits-only PIN alone; those still open, and
- * are asked to update (`legacy`).
- *
- * The old way is only ever tried for a passkey from that time (`checked` is
- * false) and a PIN of digits alone, and such a passkey is never again given
- * a PIN of digits alone. So nobody who tampers with the server's answers can
- * make this app sign anything with keys that the server took no part in.
+ * making them and counts the try; there is no other way to make them. (Until
+ * 2026-12-09 accounts from before the server did had a second way, from the
+ * passkey and a digits-only PIN alone. Every account has moved over, and
+ * that way is gone from the app.)
  */
-async function keysAtDoor(name, secret, pin, checked) {
+async function keysAtDoor(name, secret, pin) {
   let made = null;
   try {
     made = await api.passkeyIdentity({ codename: name }, secret, pin);
@@ -59,21 +53,13 @@ async function keysAtDoor(name, secret, pin, checked) {
     // Otherwise it was a list shared with strangers that was full, which says
     // nothing about this account: the server does not know this passkey as its own.
   }
-  // A passkey from before never gets a digits-only PIN from this app once it
-  // has updated. If the server knows one all the same, the update was done
-  // somewhere else, with the old PIN: ask for it again, with a new PIN.
-  if (made?.known) return { identity: made.identity, ticket: made.ticket, legacy: false, update: !checked && /^\d+$/.test(normalizePin(pin)) };
+  if (made?.known) return { identity: made.identity, ticket: made.ticket };
   wipeIdentity(made?.identity);
-  if (!checked && /^\d+$/.test(normalizePin(pin))) {
-    return { identity: await deriveIdentityFromPasskey(name, secret, pin), ticket: made?.ticket ?? null, legacy: true, update: true };
-  }
-  // The server does not know this passkey as the account's own, and the old way of making keys does not apply: nothing to try.
+  // The server does not know this passkey as the account's own: nothing to try.
   throw new ApiError(401, 'unauthorized', 'Unknown account or wrong credentials.');
 }
-/** The keys of a signed-in passkey account, made again from scratch (to open a message, to change the PIN). */
-const keysAgain = async (session, secret, pin) => (session.passkey.legacy
-  ? { identity: await deriveIdentityFromPasskey(session.identity.codename, secret, pin), ticket: null, tag: null }
-  : api.passkeyIdentity({ codename: session.identity.codename }, secret, pin));
+/** The keys of a signed-in passkey account, made again from scratch (to change the PIN). */
+const keysAgain = (session, secret, pin) => api.passkeyIdentity({ codename: session.identity.codename }, secret, pin);
 const sameKeys = (a, b) => a.sigPub.length === b.sigPub.length && a.sigPub.every((x, i) => x === b.sigPub[i]);
 // Phones and tablets have a microphone key on their keyboard that types what
 // is said. The app itself never asks for the microphone (the site forbids it).
@@ -386,10 +372,10 @@ function Gate({ flash, onEnter, onEnlist }) {
     let keys = null;
     try {
       if (!name) throw new Error('That passkey does not belong to a D3Dr0p account.');
-      keys = await keysAtDoor(name, secret, typed, checked);
+      keys = await keysAtDoor(name, secret, typed);
       const me = await api.whoami(keys.identity, { ticket: keys.ticket });
       setPin('');
-      onEnter(keys.identity, me, undefined, { credentialId, legacy: keys.legacy, update: keys.update, checked });
+      onEnter(keys.identity, me, undefined, { credentialId, checked });
     } catch (e) {
       wipeIdentity(keys?.identity);
       if (e instanceof ApiError && e.code === 'unauthorized') {
@@ -567,7 +553,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
       setPin(''); setPinAgain('');
       made.current = null;
       entered = true;
-      onDone(identity, me, { name: 'home' }, { credentialId, legacy: false, checked: true });
+      onDone(identity, me, { name: 'home' }, { credentialId, checked: true });
     } finally {
       secret.fill(0);
       if (!entered) wipeIdentity(identity);
@@ -914,15 +900,6 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
       )}
       {note && <p class="info" role="status">{note}</p>}
       <Notice>{error}</Notice>
-      {session.passkey?.update && (
-        <div class="group">
-          <p class="info">
-            New: the server can now count every try at your PIN, so someone who gets hold of your phone gets only a few guesses.
-            Turning it on takes a minute.
-          </p>
-          <Btn kind="secondary" onClick={() => go('keys')}>Update PIN protection</Btn>
-        </div>
-      )}
       {only && (
         <>
           <div class={`solo ${onlyNew.length ? 'contact-new' : ''}`}>
@@ -992,7 +969,7 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
         {(has || (me.members ?? []).length > 0) && (
           <button type="button" class="link link-row" onClick={() => go('contacts')}>Manage contacts</button>
         )}
-        {(session.passkey ? !session.passkey.update : passkeysAvailable()) && (
+        {(session.passkey || passkeysAvailable()) && (
           <button type="button" class="link link-row" onClick={() => go('keys')}>
             {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
           </button>
@@ -1005,10 +982,16 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
             To be sure nobody is in the middle, compare these with each contact in person or on a call. Both of
             you should see the same code next to each name.
           </p>
+          {me.contacts.some((c) => c.kem_pub == null) && (
+            <p class="hint">
+              A code marked “will change” belongs to someone who has not opened D3Dr0p since its encryption was
+              strengthened. Compare it after they have signed in.
+            </p>
+          )}
           <dl class="rows">
             <div class="row"><dt>You</dt><dd class="code code-mine">{me.fingerprint}</dd></div>
             {me.contacts.map((c) => (
-              <div class="row" key={c.codename}><dt>{c.codename}</dt><dd class="code code-theirs">{c.fingerprint}</dd></div>
+              <div class="row" key={c.codename}><dt>{c.codename}</dt><dd class="code code-theirs">{c.fingerprint}{c.kem_pub == null ? ' (will change)' : ''}</dd></div>
             ))}
           </dl>
         </details>
@@ -1036,7 +1019,14 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
     } catch (e) {
       // The contact changed keys since this list was fetched: fetch their new
       // key (and security code) so it can be checked before sending again.
-      if (e instanceof ApiError && e.code === 'stale_contact') { try { await refreshMe(); } catch { /* keep the first error */ } }
+      // (or they have signed in since, and now have the key they lacked)
+      if (e instanceof ApiError && (e.code === 'stale_contact' || e.code === 'contact_needs_update')) {
+        let now = null;
+        try { now = (await refreshMe()).contacts.find((c) => c.codename === contact.codename); } catch { /* keep the first error */ }
+        if (e.code === 'contact_needs_update' && now?.kem_pub != null) {
+          throw new Error(`${contact.codename} has signed in since, and their security code has changed. Compare codes with them (Security codes, on the home screen), then send again.`);
+        }
+      }
       throw e;
     }
     if (!alive(identity)) return; // signed out (or someone else signed in) while sending
@@ -1050,6 +1040,11 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
       <h1 class="title">New message</h1>
       <p class="lede">To {contact.codename}. It is deleted once they have read it.</p>
       {banner && <p class="info" role="status">{banner}</p>}
+      {contact.kem_pub == null && (
+        <p class="info" role="status">
+          {contact.codename} has not opened D3Dr0p since its encryption was strengthened. They need to sign in once; after that you can write to them.
+        </p>
+      )}
       <Field
         label="Your message"
         value={text}
@@ -1599,12 +1594,9 @@ function Recruit({ session, go, refreshMe }) {
 function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   // fixed when the screen opens: after a switch-over the session has a passkey too
   const [changing] = useState(() => Boolean(session.passkey));
-  // an account from before the server checked PINs: this screen moves it over
-  const [legacy] = useState(() => Boolean(session.passkey?.update));
-  // A passkey from that time keeps its old digits-only PIN guessable by
+  // A passkey from before the server checked PINs keeps its old digits-only PIN guessable by
   // whoever holds the phone and the old security code, so the new PIN must
-  // differ; and it must have a letter, because the old way of making keys is
-  // only ever tried with digits (see keysAtDoor).
+  // differ; and it must have a letter, which a PIN from that time never had.
   const [needsLetter] = useState(() => Boolean(session.passkey && !session.passkey.checked));
   const [current, setCurrent] = useState(''); // the passphrase or PIN in force now
   const [pin, setPin] = useState('');
@@ -1682,7 +1674,7 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
       }
       adopted = true;
       made.current = null;
-      await rekey(next, { credentialId, legacy: false, checked: Boolean(checked) }, fresh.ticket);
+      await rekey(next, { credentialId, checked: Boolean(checked) }, fresh.ticket);
       setCurrent(''); setPin(''); setAgain('');
       setDone(res);
     } finally {
@@ -1695,11 +1687,9 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   if (done) {
     return (
       <section class="screen">
-        <h1 class="title">{legacy ? 'PIN protection updated' : changing ? 'PIN changed' : 'Sign-in changed'}</h1>
+        <h1 class="title">{changing ? 'PIN changed' : 'Sign-in changed'}</h1>
         <p class="lede">
-          {legacy
-            ? 'From now on the server counts every try at your PIN, so someone who gets hold of your phone gets only a few guesses. Your old PIN no longer works.'
-            : changing ? 'Your old PIN no longer works.' : `Your passphrase no longer works. From now on you sign in with your PIN and ${UNLOCK}.`}
+          {changing ? 'Your old PIN no longer works.' : `Your passphrase no longer works. From now on you sign in with your PIN and ${UNLOCK}.`}
           {' '}Your security code has changed too: tell your contact, so they can compare it again.
           {done.destroyed > 0 && ` ${done.destroyed === 1 ? 'One unread message was' : `${done.destroyed} unread messages were`} deleted. Send again if it mattered.`}
         </p>
@@ -1709,11 +1699,9 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   }
   return (
     <section class="screen">
-      <h1 class="title">{legacy ? 'Update PIN protection' : changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
+      <h1 class="title">{changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
       <p class="lede">
-        {legacy
-          ? 'Choose a new PIN with at least one letter. Unread messages to or from you will be deleted.'
-          : changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
+        {changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
       </p>
       {changing
         ? <Field label="Current PIN" value={current} onInput={setCurrent} masked maxLength={MAX_PIN + 4} />
@@ -1722,7 +1710,7 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
       <Field label="Repeat new PIN" value={again} onInput={setAgain} masked maxLength={MAX_PIN + 4} onEnter={submit} />
       <Notice>{error}</Notice>
       <Btn busy={busy} disabled={!current || !pin || !again} onClick={submit}>
-        {confirm ? `Confirm with ${UNLOCK}` : legacy ? 'Update' : changing ? 'Change PIN' : 'Switch'}
+        {confirm ? `Confirm with ${UNLOCK}` : changing ? 'Change PIN' : 'Switch'}
       </Btn>
       <Back go={go} />
     </section>

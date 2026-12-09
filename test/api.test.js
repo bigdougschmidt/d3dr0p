@@ -7,11 +7,22 @@ import { createMemoryBackend } from '../server/backend-memory.js';
 import { createVault } from '../server/vault.js';
 import { createClient, ApiError } from '../core/client.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
+import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
+import { scryptAsync } from '@noble/hashes/scrypt.js';
 import {
-  deriveIdentity, deriveIdentityFromPasskey, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop, sealDrop,
-  signRequest, b64u, unb64u, publicIdentity,
+  deriveIdentity, deriveIdentityFromPasskeyAndStation, copyIdentity, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop, sealDrop,
+  signRequest, b64u, unb64u, publicIdentity, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY, isSoundKemPub, isSoundEncPub, isSoundSigPub, keyFingerprint,
 } from '../core/crypto.js';
 
+/** An identity with random keys of all three kinds, made without the slow hash. */
+const freshKeys = (name) => {
+  const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+  const kem = ml_kem1024.keygen();
+  return {
+    codename: String(name).toLowerCase(), encPriv, sigPriv, kemPriv: kem.secretKey,
+    encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv), kemPub: kem.publicKey,
+  };
+};
 const remote = process.env.D3_TEST_URL;
 let clock = Date.now();
 const tick = (ms) => { clock += ms; };
@@ -28,7 +39,7 @@ const storedDrop = (dropId) => {
 const rewriteDrop = (dropId, change) => {
   const row = backend._tables.drops.get(vault.index('drop', dropId));
   const bind = `${row.sender}|${row.recipient}`;
-  row.sealed = vault.seal('drop', row.id_ix, change(vault.open('drop', row.id_ix, row.sealed, bind)), bind, 4096);
+  row.sealed = vault.seal('drop', row.id_ix, change(vault.open('drop', row.id_ix, row.sealed, bind)), bind, 6400);
 };
 const storedOperative = (id) => {
   const row = backend._tables.operatives.get(id);
@@ -129,6 +140,15 @@ test('authentication: wrong cover key, unknown codename, stale and tampered requ
     const again = await raw(asset, '/whoami', '{}', { ts, nonce });
     assert.equal(again.status, 401);
     assert.equal((await again.json()).error, 'replayed');
+    // ... nor in another spelling of the same signature (the same bytes, other spare bits at the end)
+    const ts2 = String(clock); const nonce2 = randomToken(12);
+    const sig = signRequest(asset, { station, route: '/whoami', ts: ts2, nonce: nonce2, body: '{}' });
+    const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const respelled = `${sig.slice(0, -1)}${ALPHABET[ALPHABET.indexOf(sig.at(-1)) ^ 1]}`;
+    assert.deepEqual(unb64u(respelled), unb64u(sig));
+    assert.equal((await raw(asset, '/whoami', '{}', { ts: ts2, nonce: nonce2, sig: respelled })).status, 401, 'refused before it is used');
+    assert.equal((await raw(asset, '/whoami', '{}', { ts: ts2, nonce: nonce2, sig })).status, 200);
+    assert.equal((await raw(asset, '/whoami', '{}', { ts: ts2, nonce: nonce2, sig: respelled })).status, 401);
   }
 });
 
@@ -151,7 +171,7 @@ test('full drop: seal, hand in, find it waiting, reveal, burn, receipt, shred', 
   assert.equal(made.envelope, undefined, 'the encrypted message goes to the station; nothing is left to carry');
   if (!remote) {
     const body = storedDrop(made.dropId).body;
-    assert.match(body, new RegExp(`^D3D1\\.${made.dropId}\\.[A-Za-z0-9_-]+$`));
+    assert.match(body, new RegExp(`^D3D2\\.${made.dropId}\\.[A-Za-z0-9_-]+$`));
     assert.ok(!body.includes('bench'));
   }
   // it is on the reader's list, with the id that opens it; nobody else's
@@ -221,8 +241,16 @@ test('tampering and misdelivery are detected', async () => {
     // (said in a way a program can act on: it is open on the server, will never be readable, and can only be deleted)
     await assert.rejects(client.readDrop(asset, made.dropId), (e) => e.unreadable === true && e.dropId === made.dropId && /would not open/.test(e.message));
     // a one-time key that is no key at all gets the same plain sentence, not the library's own words
-    rewriteDrop(made.dropId, (d) => ({ ...d, body: `D3D1.${made.dropId}.${b64u(new Uint8Array(32 + 64))}` }));
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: `D3D2.${made.dropId}.${b64u(new Uint8Array(32 + 1568 + 64))}` }));
     await assert.rejects(client.readDrop(asset, made.dropId), /^Error: The message would not open\. It was damaged on the way/);
+    // the post-quantum part alone changed (one bit of it): the message does not open, and the answer is the same sentence
+    const parts = unb64u(body.split('.')[2]);
+    parts[32 + 700] ^= 1;
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: `D3D2.${made.dropId}.${b64u(parts)}` }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /^Error: The message would not open\. It was damaged on the way/);
+    // a message in the format from before post-quantum keys is not a message any more
+    rewriteDrop(made.dropId, (d) => ({ ...d, body: `D3D1.${made.dropId}.${b64u(new Uint8Array(32 + 64))}` }));
+    await assert.rejects(client.readDrop(asset, made.dropId), /not a whole D3Dr0p message/);
     rewriteDrop(made.dropId, (d) => ({ ...d, body: body.slice(0, 60) }));
     await assert.rejects(client.readDrop(asset, made.dropId), /not a whole D3Dr0p message/);
     rewriteDrop(made.dropId, (d) => ({ ...d, body: ` ${body}` }));
@@ -287,10 +315,12 @@ test('a message is handed in once, by its sender, and is not there to read until
   const body = envelope.split('.')[2];
   const bad = [
     undefined, 7, '', envelope.slice(0, 40), `${envelope}=`, `${envelope} `, `x${envelope}`, envelope.replace(drop.drop_id, noSuch),
-    `D3D1.${drop.drop_id}.${'A'.repeat(106)}`, `D3D1.${drop.drop_id}.${'A'.repeat(2753)}`, `D3D1.${drop.drop_id}.${body.slice(0, -1)}.`,
+    `D3D2.${drop.drop_id}.${'A'.repeat(MIN_ENVELOPE_BODY - 1)}`, `D3D2.${drop.drop_id}.${'A'.repeat(MAX_ENVELOPE_BODY + 1)}`, `D3D3.${drop.drop_id}.${body}`, `d3d2.${drop.drop_id}.${body}`, `D3D2.${drop.drop_id}.${body.slice(0, -1)}.`,
     { toString: () => envelope }, [envelope],
   ];
   for (const e of bad) await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope: e }), 400, 'bad_request');
+  // (the older kind, from a page that was open before the change: told to reload)
+  for (const e of [`D3D1.${drop.drop_id}.${'A'.repeat(107)}`, `D3D1.${drop.drop_id}.${body}`]) await rejects(client.call(chief, '/drops/deposit', { drop_id: drop.drop_id, envelope: e }), 409, 'needs_update');
   await rejects(client.call(chief, '/drops/deposit', { drop_id: '../x', envelope }), 400);
   if (!remote) assert.equal(storedDrop(drop.drop_id).body, null);
   // handed in: now it waits
@@ -464,7 +494,7 @@ test('database holds only ciphertext and keyed indexes', { skip: remote && 'insp
   assert.throws(() => createVault(randomToken(32)).open('drop', d1.id_ix, d1.sealed, bind));
   // the encrypted message itself is in there, sealed again like everything else
   const body = storedDrop(live.dropId).body;
-  assert.match(body, /^D3D1\./);
+  assert.match(body, /^D3D2\./);
   assert.equal(dump.includes(body.split('.')[2].slice(0, 24)), false, 'database dump leaks the encrypted message');
   // ciphertext length does not depend on a drop's state or on how much was written:
   // a short one, the longest one, one reserved and not handed in, one being read, one deleted
@@ -642,14 +672,24 @@ test('ledger cap bounds how many rows one operative can create', { skip: remote 
 test('passkey identity: PIN rules, and keys that need both the passkey secret and the PIN', async () => {
   for (const weak of ['123456', '654321', '000000', '121212', '123123', '12345', 'abcdef', 'zyxwvu', 'aaaaaa', 'ab-12cd', 'abcabc', 'abababab', 'pin with $', 'a'.repeat(13)]) assert.ok(pinProblem(weak), weak);
   for (const fine of ['482913', '12ab56', 'Rx7k2Qp9', 'aB3 dE6', 'ABCDEf123456']) assert.equal(pinProblem(fine), null, fine);
+  // (the server's part in making the keys, `hardened`, is tested further down: here it is a fixed stand-in)
   const secret = randomBytes(32);
-  const a = await deriveIdentityFromPasskey('Night-Owl', secret, '482913');
-  const again = await deriveIdentityFromPasskey('night-owl', secret, '48 29 13');
-  assert.deepEqual(a.sigPub, again.sigPub, 'same passkey and PIN give the same keys');
-  assert.notDeepEqual(a.sigPub, (await deriveIdentityFromPasskey('night-owl', secret, '482914')).sigPub, 'another PIN gives other keys');
-  assert.notDeepEqual(a.sigPub, (await deriveIdentityFromPasskey('night-owl', randomBytes(32), '482913')).sigPub, 'another passkey gives other keys');
-  await assert.rejects(deriveIdentityFromPasskey('night-owl', secret.slice(0, 16), '482913'));
-  await assert.rejects(deriveIdentityFromPasskey('night-owl', secret, '111111'));
+  const hardened = randomBytes(64);
+  const make = (name, sec, pin, hard = hardened) => deriveIdentityFromPasskeyAndStation(name, sec, pin, hard);
+  const a = await make('Night-Owl', secret, '482913');
+  const again = await make('night-owl', secret, '48 29 13');
+  assert.deepEqual([a.sigPub, a.encPub, a.kemPub], [again.sigPub, again.encPub, again.kemPub], 'same passkey, PIN and server answer give the same keys, all three');
+  for (const [what, other] of [
+    ['another PIN', await make('night-owl', secret, '482914')],
+    ['another passkey', await make('night-owl', randomBytes(32), '482913')],
+    ['another answer from the server', await make('night-owl', secret, '482913', randomBytes(64))],
+  ]) {
+    assert.notDeepEqual(a.sigPub, other.sigPub, `${what} gives other keys`);
+    assert.notDeepEqual(a.kemPub, other.kemPub, `${what} gives another post-quantum key`);
+  }
+  await assert.rejects(make('night-owl', secret.slice(0, 16), '482913'));
+  await assert.rejects(make('night-owl', secret, '111111'));
+  await assert.rejects(make('night-owl', secret, '482913', randomBytes(32)));
 });
 
 test('key rotation: old key signs, new key proves itself, packages in flight are destroyed', { skip: remote && 'local only' }, async () => {
@@ -657,11 +697,11 @@ test('key rotation: old key signs, new key proves itself, packages in flight are
   const fromAsset = await client.sendDrop(asset, { to: names.chief, plaintext: 'also for the old keys' });
   const staleContacts = (await client.whoami(chief)).contacts;
   const oldSeal = staleContacts.find((c) => c.codename === names.asset).fingerprint;
-  const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '482913');
+  const next = freshKeys(names.asset);
   const ts = String(clock);
   const body = (o) => JSON.stringify({ ...publicIdentity(next), ts, proof: signRotation(next, { station, ts }), ...o });
   // only the owner can rotate, and only to a key they hold
-  const impostor = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '482913');
+  const impostor = freshKeys(names.asset);
   assert.equal((await raw(asset, '/identity/rotate', body({ proof: signRotation(impostor, { station, ts }) }))).status, 400, 'proof by another key');
   assert.equal((await raw(asset, '/identity/rotate', body({ proof: signRotation(next, { station: 'other-station-id', ts }) }))).status, 400, 'proof for another station');
   assert.equal((await raw(asset, '/identity/rotate', body({ ts: String(clock - 5 * 60e3) }))).status, 400, 'stale proof');
@@ -701,8 +741,8 @@ test('key rotation: old key signs, new key proves itself, packages in flight are
 test('key rotation races: one of two rivals wins; a drop slipped in under the old key does not survive', { skip: remote && 'local only' }, async () => {
   const second = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
   // two key changes at once: exactly one takes, and the loser's keys open nothing
-  const b = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '730164');
-  const c = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '915273');
+  const b = freshKeys(names.asset);
+  const c = freshKeys(names.asset);
   const [c1, c2] = [second(), second()];
   await c1.health(); await c2.health();
   const settled = await Promise.allSettled([c1.rotateKeys(asset, b), c2.rotateKeys(asset, c)]);
@@ -729,7 +769,7 @@ test('key rotation races: one of two rivals wins; a drop slipped in under the ol
   const slipped = second().sendDrop(asset, { to: names.chief, plaintext: 'wire the money', contacts });
   await atInsert;
   backend.insertDrop = realInsert;
-  const next = await deriveIdentityFromPasskey(names.asset, randomBytes(32), '264801');
+  const next = freshKeys(names.asset);
   const before = backend._tables.drops.size;
   assert.equal((await second().rotateKeys(asset, next)).destroyed, 0);
   release();
@@ -762,7 +802,7 @@ test('deleting the connection with an AI agent deletes the agent; everything abo
 test('handlers: commissioned by the chief, they recruit a circle of their own and take it with them', { skip: remote && 'local only' }, async () => {
   tick(16 * 60e3);
   const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
-  const pk = (name, pin = '482913') => deriveIdentityFromPasskey(name, randomBytes(32), pin);
+  const pk = async (name) => freshKeys(name);
   const inv = await client.createInvite(chief, { grant: 'handler', kind: 'agent', label: 'pair one' });
   assert.equal(inv.grant, 'handler');
   assert.equal(inv.kind, 'human', 'a handler is always a person');
@@ -857,7 +897,7 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
 });
 
 test('everyone can invite: chains of contacts, who has a message waiting, and a deleted connection leaves everyone else alone', { skip: remote && 'local only' }, async () => {
-  const pk = (name) => deriveIdentityFromPasskey(name, randomBytes(32), '482913');
+  const pk = async (name) => freshKeys(name);
   const join = async (inviter, name, opts) => {
     const who = await pk(name);
     await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
@@ -902,7 +942,7 @@ test('everyone can invite: chains of contacts, who has a message waiting, and a 
   assert.equal(view.inbound_live, 2);
   // the list says who, when and which; nothing that opens a message, and nothing of what it says
   assert.deepEqual(Object.keys(view.waiting[0]).sort(), ['drop_id', 'expires_at', 'from', 'opened', 'sent_at']);
-  assert.ok(!JSON.stringify(view).includes(storedDrop(fromBen.dropId).fragment) && !JSON.stringify(view).includes('D3D1.'));
+  assert.ok(!JSON.stringify(view).includes(storedDrop(fromBen.dropId).fragment) && !JSON.stringify(view).includes('D3D2.'));
   assert.equal(storedDrop(fromBen.dropId).opened_at, null, 'looking at the list opens nothing and starts no timer');
   assert.deepEqual((await client.whoami(ben)).waiting, []);
   // not for anyone else, the sender included; same answer as a message that does not exist
@@ -1011,10 +1051,7 @@ test('a client never signs with keys that have been wiped', async () => {
 
 test('an enrolment that is undone removes that one account; whoever joined under it or connected with it meanwhile stays', { skip: remote && 'local only' }, async () => {
   const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
-  const pk = (codename) => {
-    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
-  };
+  const pk = freshKeys;
   const join = async (inviter, name) => {
     const who = pk(name);
     await client.enroll(who, { invite: (await client.createInvite(inviter)).code });
@@ -1105,8 +1142,6 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   assert.notDeepEqual(await other({ codename: name, invite: inv.code }, secret, pin), first.identity.sigPub, 'a spent invitation no longer answers for the account');
   assert.notDeepEqual(await other({ codename: names.chief, invite: founderInvite }, secret, pin), await other({ codename: names.chief }, secret, pin),
     'the founder invitation does not answer for the admin once there is one');
-  // without the station's answer the keys cannot be made at all
-  assert.notDeepEqual((await deriveIdentityFromPasskey(name, secret, '482913')).sigPub, first.identity.sigPub);
   tick(16 * 60e3);
 
   // a stranger learns nothing: an unknown username, another passkey and the real thing all get the same kind of answer
@@ -1188,9 +1223,9 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   const back = await client.passkeyIdentity({ codename: name }, secret, pin);
   await client.whoami(back.identity, { ticket: back.ticket });
 
-  // an account from before (keys from passkey and PIN alone) is not known to the station this way, until it moves over
+  // an account with keys of another kind (a passphrase) is not known to the station this way, until it moves over
   const oldSecret = randomBytes(32);
-  const old = await deriveIdentityFromPasskey('olga-zulu', oldSecret, '482913');
+  const old = freshKeys('olga-zulu');
   await client.enroll(old, { invite: (await client.createInvite(chief)).code });
   const before = await client.passkeyIdentity({ codename: 'olga-zulu' }, oldSecret, '482913');
   assert.equal(before.known, false);
@@ -1243,13 +1278,13 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   // a key change that arrives while the account is being removed is refused, and the trimmed record stays as it is
   const olgaId = [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === 'olga-zulu');
   const olgaRow = backend._tables.operatives.get(olgaId);
-  const { codename: oc, kind: ok, role: orole, depth: od, enc_pub: oe, sig_pub: os } = storedOperative(olgaId);
+  const { codename: oc, kind: ok, role: orole, depth: od, enc_pub: oe, sig_pub: os, kem_pub: okem } = storedOperative(olgaId);
   const live = olgaRow.sealed;
   const lookUp = backend.operativesByIds;
   backend.operativesByIds = async (ids) => {
     if (ids.length === 1 && ids[0] === olgaId) { // removal gets in between the signature check and the key change
       backend.operativesByIds = lookUp;
-      olgaRow.sealed = vault.seal('operative', olgaId, { codename: oc, kind: ok, role: 'retired', retired_from: orole, depth: od, enc_pub: oe, sig_pub: os });
+      olgaRow.sealed = vault.seal('operative', olgaId, { codename: oc, kind: ok, role: 'retired', retired_from: orole, depth: od, enc_pub: oe, sig_pub: os, kem_pub: okem }, '', 3072);
     }
     return lookUp.call(backend, ids);
   };
@@ -1371,10 +1406,7 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
 
 test('two accounts connect again with an invitation, and only an invitation for a person does that', { skip: remote && 'local only' }, async () => {
   tick(16 * 60e3);
-  const pk = (codename) => {
-    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
-  };
+  const pk = freshKeys;
   const join = async (inviter, name, opts) => {
     const who = pk(name);
     await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
@@ -1473,7 +1505,7 @@ test('two accounts connect again with an invitation, and only an invitation for 
   await rejects(client.removeContact(una, 'vic-zulu'), 404, 'no_such_contact');
   assert.equal(backend._tables.drops.size, before + 1);
   assert.equal((await client.whoami(vic)).waiting.length, 0);
-  await rejects(client.call(vic, '/drops/open', { drop_id: strand.dropId }), 404, 'not_found');
+  await rejects(client.call(vic, '/drops/open', { drop_id: strand.dropId, format: 'D3D2' }), 404, 'not_found');
   assert.equal(backend._tables.drops.size, before, 'asking for it by its id cleared it instead of opening it');
   // ...and nothing that comes back when the two connect again
   await client.acceptInvite(vic, (await client.createInvite(una)).code);
@@ -1483,7 +1515,7 @@ test('two accounts connect again with an invitation, and only an invitation for 
   await client.acceptInvite(una, (await client.createInvite(vic)).code);
   assert.equal((await client.whoami(vic)).waiting.length, 0, 'a new connection starts with nothing waiting');
   assert.equal(backend._tables.drops.size, before);
-  await rejects(client.call(vic, '/drops/open', { drop_id: older.dropId }), 404, 'not_found');
+  await rejects(client.call(vic, '/drops/open', { drop_id: older.dropId, format: 'D3D2' }), 404, 'not_found');
   // a message across a tie that stands still opens
   const kept = await client.sendDrop(una, { to: 'vic-zulu', plaintext: 'una again' });
   assert.equal((await client.readDrop(vic, kept.dropId)).plaintext, 'una again');
@@ -1500,10 +1532,7 @@ test('two accounts connect again with an invitation, and only an invitation for 
 test('deactivating an account takes it off every list and touches nobody else; the same person can reactivate it', { skip: remote && 'local only' }, async () => {
   tick(16 * 60e3);
   const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
-  const pk = (codename) => {
-    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
-  };
+  const pk = freshKeys;
   const join = async (inviter, name, opts) => {
     const who = pk(name);
     await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
@@ -1629,7 +1658,7 @@ test('deactivating an account takes it off every list and touches nobody else; t
   await rejects(client.call(middle, '/account/deactivate'), 500);
   assert.equal((await client.whoami(middle)).deactivated, true);
   assert.equal(new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length)).size, 1, 'an older record seals to the same length when deactivated');
-  await rejects(client.call(top, '/drops/open', { drop_id: leftover.dropId }), 404, 'not_found');
+  await rejects(client.call(top, '/drops/open', { drop_id: leftover.dropId, format: 'D3D2' }), 404, 'not_found');
   assert.deepEqual(await namesOf(top), [names.chief], 'already off every list, even with its tie still on file');
   await rejects(client.call(top, '/drops/create', { to: mid }), 404, 'no_such_contact');
   await client.call(middle, '/account/reactivate');
@@ -1654,4 +1683,198 @@ test('deactivating an account takes it off every list and touches nobody else; t
   const chiefBack = await client.whoami(chief);
   assert.deepEqual([chiefBack.role, chiefBack.contacts, chiefBack.members], ['admin', [], []]);
   await purge('org-zulu', 'member-zulu');
+});
+
+test('post-quantum: every message needs both locks, older accounts get their key once, and a swapped key shows', { skip: remote && 'local only' }, async () => {
+  const pk = freshKeys;
+  const join = async (inviter, name, opts) => {
+    const who = pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
+    return who;
+  };
+  const pub = (who) => publicIdentity(who);
+
+  // the third key comes from the same passphrase, and the first two are what they always were
+  const made = await deriveIdentity('pq-zulu', phrase('pq'));
+  const before = await scryptAsync(new TextEncoder().encode(phrase('pq')), new TextEncoder().encode('d3dr0p/v1/identity/pq-zulu'), { N: 2 ** 16, r: 8, p: 1, dkLen: 64 });
+  assert.deepEqual(made.encPriv, before.slice(0, 32), 'the encryption key did not change when the third key was added');
+  assert.deepEqual(made.sigPriv, before.slice(32, 64), 'nor did the signing key');
+  assert.deepEqual([made.kemPub.length, made.kemPriv.length], [1568, 3168], 'ML-KEM-1024');
+  assert.deepEqual((await deriveIdentity('pq-zulu', phrase('pq'))).kemPub, made.kemPub, 'the same passphrase gives the same post-quantum key');
+  assert.notDeepEqual((await deriveIdentity('pq-zulu', phrase('qp'))).kemPub, made.kemPub);
+  const gone = await deriveIdentity('pq-zulu', phrase('pq'));
+  wipeIdentity(gone);
+  assert.ok(gone.kemPriv.every((b) => b === 0), 'wiping clears the post-quantum private key too');
+
+  // what counts as a post-quantum public key
+  const good = b64u(made.kemPub);
+  assert.equal(isSoundKemPub(good), true);
+  const outOfRange = Uint8Array.from(made.kemPub); outOfRange.fill(0xff, 0, 3); // a number above the modulus
+  for (const bad of [undefined, null, 7, '', good.slice(0, -1), `${good}A`, `${good.slice(0, -1)}=`, b64u(outOfRange), b64u(made.kemPub.slice(0, 1184)), [good], { toString: () => good }]) {
+    assert.equal(isSoundKemPub(bad), false, String(bad).slice(0, 20));
+  }
+
+  // a message opens only with both of the reader's private keys: either one alone is not enough
+  const [ann, ben] = [pk('ann-zulu'), pk('ben-zulu')];
+  const frag = b64u(randomBytes(32));
+  const env = sealDrop({ plaintext: 'both locks', dropId: 'ABCDEFGHJK', fragmentB64: frag, sender: ann, recipient: pub(ben) });
+  assert.equal(openDrop({ envelope: env, fragmentB64: frag, recipient: ben, sender: pub(ann) }), 'both locks');
+  const other = pk('ben-zulu');
+  const open = (recipient) => openDrop({ envelope: env, fragmentB64: frag, recipient, sender: pub(ann) });
+  assert.throws(() => open({ ...ben, kemPriv: other.kemPriv, kemPub: other.kemPub }), /would not open/, 'the right X25519 key with another post-quantum key');
+  assert.throws(() => open({ ...ben, kemPriv: other.kemPriv }), /would not open/);
+  assert.throws(() => open({ ...ben, kemPub: other.kemPub }), /would not open/, 'the key is tied to the reader\'s post-quantum public key as well');
+  assert.throws(() => open({ ...ben, encPriv: other.encPriv, encPub: other.encPub }), /would not open/, 'the right post-quantum key with another X25519 key');
+  const { kemCt } = parseEnvelope(env);
+  assert.equal(kemCt.length, 1568);
+  // the post-quantum part of one message does not fit another, even between the same two people
+  const env2 = sealDrop({ plaintext: 'both locks', dropId: 'ABCDEFGHJK', fragmentB64: frag, sender: ann, recipient: pub(ben) });
+  const [a1, a2] = [unb64u(env.split('.')[2]), unb64u(env2.split('.')[2])];
+  const mixed = `D3D2.ABCDEFGHJK.${b64u(new Uint8Array([...a1.slice(0, 32), ...a2.slice(32, 1600), ...a1.slice(1600)]))}`;
+  assert.throws(() => openDrop({ envelope: mixed, fragmentB64: frag, recipient: ben, sender: pub(ann) }), /would not open/);
+  // nobody can be written to without one
+  assert.throws(() => sealDrop({ plaintext: 'x', dropId: 'ABCDEFGHJK', fragmentB64: frag, sender: ann, recipient: { ...pub(ben), kem_pub: null } }), /no post-quantum key on file/);
+  assert.throws(() => sealDrop({ plaintext: 'x', dropId: 'ABCDEFGHJK', fragmentB64: frag, sender: ann, recipient: { ...pub(ben), kem_pub: b64u(outOfRange) } }), /no post-quantum key on file/);
+
+  // the security code covers all three keys
+  const three = keyFingerprint(pub(ann).enc_pub, pub(ann).sig_pub, pub(ann).kem_pub);
+  assert.notEqual(three, keyFingerprint(pub(ann).enc_pub, pub(ann).sig_pub));
+  assert.notEqual(three, keyFingerprint(pub(ann).enc_pub, pub(ann).sig_pub, pub(ben).kem_pub));
+
+  // signing up and changing keys take all three
+  const inv = await client.createInvite(chief);
+  const newbie = pk('pia-zulu');
+  const { kem_pub: _k, ...twoKeys } = pub(newbie);
+  await rejects(client.call(newbie, '/enroll', { invite: inv.code, ...twoKeys }), 400, 'needs_update');
+  await rejects(client.call(newbie, '/enroll', { invite: inv.code, ...twoKeys, kem_pub: b64u(outOfRange) }), 400, 'needs_update');
+  await client.enroll(newbie, { invite: inv.code });
+  assert.equal((await client.whoami(newbie)).kem_pub, pub(newbie).kem_pub);
+  assert.equal((await client.whoami(chief)).contacts.find((c) => c.codename === 'pia-zulu').fingerprint, keyFingerprint(pub(newbie).enc_pub, pub(newbie).sig_pub, pub(newbie).kem_pub));
+  const next = pk('pia-zulu');
+  const ts = String(clock);
+  const proof = signRotation(next, { station, ts });
+  await rejects(client.call(newbie, '/identity/rotate', { ...pub(next), kem_pub: undefined, ts, proof }), 400, 'needs_update');
+  await rejects(client.call(newbie, '/identity/rotate', { ...pub(next), kem_pub: pub(ann).kem_pub, ts, proof }), 400, 'bad_proof'); // (the proof covers the post-quantum key)
+  await rejects(client.call(newbie, '/identity/rotate', { ...pub(next), kem_pub: pub(newbie).kem_pub, ts, proof: signRotation({ ...next, kemPub: newbie.kemPub }, { station, ts }) }), 400, 'bad_request'); // (new keys means all three)
+  assert.equal((await client.rotateKeys(newbie, next)).rotated, true);
+  assert.equal(storedOperative(idOf('pia-zulu')).kem_pub, pub(next).kem_pub);
+
+  // an account from before: on file with two keys, as every account was
+  const old = await join(chief, 'odo-zulu');
+  const peer = await join(old, 'pol-zulu');
+  const asBefore = () => {
+    const id = idOf('odo-zulu');
+    const { id: _id, kem_pub: _kem, ...record } = { ...storedOperative(id) };
+    backend._tables.operatives.get(id).sealed = vault.seal('operative', id, record);
+  };
+  const waitingForOld = await client.sendDrop(peer, { to: 'odo-zulu', plaintext: 'sent before odo looked in' });
+  const sentByOld = await client.sendDrop(old, { to: 'pol-zulu', plaintext: 'sent by odo before' });
+  asBefore();
+  // nobody can write to it, and it can write to nobody, until it has looked in once
+  const seen = (await client.whoami(peer)).contacts.find((c) => c.codename === 'odo-zulu');
+  assert.equal(seen.kem_pub, null);
+  assert.equal(seen.fingerprint, keyFingerprint(pub(old).enc_pub, pub(old).sig_pub), 'its code is the one it had');
+  const drops = backend._tables.drops.size;
+  await rejects(client.sendDrop(peer, { to: 'odo-zulu', plaintext: 'not yet' }), 409, 'contact_needs_update');
+  await rejects(client.sendDrop(peer, { to: 'odo-zulu', plaintext: 'not yet', contacts: [seen] }), 409, 'contact_needs_update');
+  await rejects(client.call(peer, '/drops/create', { to: 'odo-zulu' }), 409, 'contact_needs_update');
+  await rejects(client.call(old, '/drops/create', { to: 'pol-zulu' }), 409, 'needs_update');
+  assert.equal(backend._tables.drops.size, drops, 'nothing was reserved for any of them');
+  // only the account itself can put a key on file, and only a real one
+  await rejects(client.call(old, '/identity/kem', {}), 400, 'bad_request');
+  await rejects(client.call(old, '/identity/kem', { kem_pub: b64u(outOfRange) }), 400, 'bad_request');
+  await rejects(client.call({ ...pk('odo-zulu') }, '/identity/kem', { kem_pub: pub(old).kem_pub }), 401, 'unauthorized');
+  tick(16 * 60e3);
+  assert.equal(storedOperative(idOf('odo-zulu')).kem_pub, undefined);
+  // looking in does it, once; what was waiting either way was encrypted the old way and is destroyed
+  const me = await client.whoami(old);
+  assert.equal(me.kem_pub, pub(old).kem_pub);
+  assert.equal(me.fingerprint, keyFingerprint(pub(old).enc_pub, pub(old).sig_pub, pub(old).kem_pub));
+  assert.deepEqual(me.waiting, []);
+  assert.equal(storedOperative(idOf('odo-zulu')).kem_pub, pub(old).kem_pub);
+  for (const [who, id] of [[peer, waitingForOld.dropId], [old, sentByOld.dropId]]) {
+    const receipt = (await client.receipts(who)).sent.find((s) => s.drop_id === id);
+    assert.deepEqual([receipt.status, receipt.burn_method], ['burned', 'keys_changed']);
+  }
+  assert.equal(new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length)).size, 1, 'every account row is one length again');
+  assert.deepEqual(await client.call(old, '/identity/kem', { kem_pub: pub(old).kem_pub }), { codename: 'odo-zulu', stored: true, destroyed: 0 });
+  await rejects(client.call(old, '/identity/kem', { kem_pub: pub(ann).kem_pub }), 409, 'conflict'); // (it changes only with the other keys)
+  assert.equal(storedOperative(idOf('odo-zulu')).kem_pub, pub(old).kem_pub);
+  // and now messages go both ways
+  const back = await client.sendDrop(peer, { to: 'odo-zulu', plaintext: 'now it works' });
+  assert.equal((await client.readDrop(old, back.dropId)).plaintext, 'now it works');
+  await client.burnDrop(old, back.dropId);
+  assert.match(storedDrop((await client.sendDrop(old, { to: 'pol-zulu', plaintext: 'and back' })).dropId).body, /^D3D2\.[0-9A-Z]{10}\.[A-Za-z0-9_-]{2198,}$/);
+
+  // two devices of an older account looking in at the same moment: one key goes on file, both end up fine
+  asBefore();
+  const both = await Promise.allSettled([createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) }).whoami(old), client.whoami(old)]);
+  assert.deepEqual(both.map((r) => r.status), ['fulfilled', 'fulfilled']);
+  assert.equal((await client.whoami(old)).kem_pub, pub(old).kem_pub);
+
+  // the server holds another post-quantum key for an account than its device makes: the device says so and goes no further
+  const id = idOf('odo-zulu');
+  const { id: _id2, ...record } = { ...storedOperative(id) };
+  backend._tables.operatives.get(id).sealed = vault.seal('operative', id, { ...record, kem_pub: pub(ann).kem_pub }, '', 3072);
+  await rejects(client.whoami(old), 409, 'key_mismatch');
+  // its contacts see a different security code for it than it shows itself: that is how the two of them would notice
+  assert.notEqual((await client.whoami(peer)).contacts.find((c) => c.codename === 'odo-zulu').fingerprint, me.fingerprint);
+  await purge('odo-zulu', 'pol-zulu', 'pia-zulu');
+});
+
+test('a copy of the keys can be wiped without touching the keys it was copied from', async () => {
+  const me = await deriveIdentity('copy-cat', 'a passphrase that is long enough to pass, forty');
+  const before = [me.encPriv, me.sigPriv, me.kemPriv].map((k) => b64u(k));
+  const copy = copyIdentity(me);
+  assert.deepEqual([copy.encPriv, copy.sigPriv, copy.kemPriv].map((k) => b64u(k)), before);
+  wipeIdentity(copy);
+  assert.equal(copy.wiped, true);
+  assert.ok([copy.encPriv, copy.sigPriv, copy.kemPriv].every((k) => k.every((x) => x === 0)));
+  // every private key the wipe reaches is the copy's own
+  assert.deepEqual([me.encPriv, me.sigPriv, me.kemPriv].map((k) => b64u(k)), before);
+  assert.notEqual(me.wiped, true);
+  for (const [k, v] of Object.entries(me)) {
+    if (k.endsWith('Priv')) assert.notEqual(copy[k], v, `${k} is shared with the copy`);
+  }
+});
+
+test('the list in hand decides who a message is locked for, an out-of-date page opens nothing, and a key has one spelling', { skip: remote && 'local only' }, async () => {
+  const [ria, rob] = [freshKeys('ria-zulu'), freshKeys('rob-zulu')];
+  await client.enroll(ria, { invite: (await client.createInvite(chief)).code });
+  await client.enroll(rob, { invite: (await client.createInvite(ria)).code });
+  const listed = (await client.whoami(ria)).contacts.find((c) => c.codename === 'rob-zulu');
+
+  // A caller that passes its own list (an agent that checked it against pinned
+  // security codes, the app with the codes it showed) gets exactly those keys
+  // or a refusal: never keys fetched behind its back.
+  const drops = backend._tables.drops.size;
+  await rejects(client.sendDrop(ria, { to: 'rob-zulu', plaintext: 'x', contacts: [{ ...listed, kem_pub: null }] }), 409, 'contact_needs_update');
+  assert.equal(backend._tables.drops.size, drops, 'and nothing was reserved');
+
+  // A page or agent file from before the change says nothing about what it can
+  // read: the server opens nothing for it, so no timer starts and nothing is marked read.
+  const sent = await client.sendDrop(ria, { to: 'rob-zulu', plaintext: 'for an up-to-date app' });
+  await rejects(client.call(rob, '/drops/open', { drop_id: sent.dropId }), 409, 'needs_update');
+  await rejects(client.call(rob, '/drops/open', { drop_id: sent.dropId, format: 'D3D1' }), 409, 'needs_update');
+  assert.equal(storedDrop(sent.dropId).opened_at ?? null, null);
+  assert.equal((await client.receipts(ria)).sent.find((r) => r.drop_id === sent.dropId).status, 'live');
+  await rejects(client.call(chief, '/drops/open', { drop_id: sent.dropId }), 404, 'not_found'); // (and it tells a stranger nothing new)
+  assert.equal((await client.readDrop(rob, sent.dropId)).plaintext, 'for an up-to-date app');
+  await client.burnDrop(rob, sent.dropId);
+  // ... and it is told to reload when it hands in a message of the older kind
+  const made = await client.call(ria, '/drops/create', { to: 'rob-zulu', ttl_seconds: 3600 });
+  await rejects(client.call(ria, '/drops/deposit', { drop_id: made.drop_id, envelope: `D3D1.${made.drop_id}.${'A'.repeat(200)}` }), 409, 'needs_update');
+  await client.call(ria, '/drops/recall', { drop_id: made.drop_id });
+
+  // Keys are compared as text, so each has exactly one spelling: the same
+  // bytes written with other spare bits at the end are not a key.
+  const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const respell = (key) => `${key.slice(0, -1)}${ALPHABET[ALPHABET.indexOf(key.at(-1)) ^ 1]}`;
+  const mine = publicIdentity(ria);
+  for (const [key, sound] of [[mine.kem_pub, isSoundKemPub], [mine.enc_pub, isSoundEncPub], [mine.sig_pub, isSoundSigPub]]) {
+    assert.equal(sound(key), true);
+    assert.deepEqual(unb64u(respell(key)), unb64u(key), 'the same bytes');
+    assert.equal(sound(respell(key)), false);
+  }
+  await purge('ria-zulu', 'rob-zulu');
 });

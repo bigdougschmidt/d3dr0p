@@ -6,7 +6,7 @@ import { mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { startDevServer } from '../server/dev-server.js';
 import { createVault } from '../server/vault.js';
-import { deriveIdentityFromPasskey, publicIdentity, randomToken, PASSKEY_PRF_INPUT } from '../core/crypto.js';
+import { randomToken } from '../core/crypto.js';
 
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
 const shots = process.argv[2];
@@ -18,11 +18,13 @@ const vault = createVault(masterSecret);
 const { server, url, founderInvite, backend } = await startDevServer({ masterSecret });
 const browser = await chromium.launch();
 const problems = [];
+const pages = []; // [name, page] of every phone, for a look at each when a check fails
 async function phone(name) {
   const ctx = await browser.newContext({ ...devices['iPhone 14'], permissions: ['clipboard-read', 'clipboard-write'] });
   // (an iPhone has a share sheet; the test browser has none, so stand one in that remembers what it was given)
   await ctx.addInitScript(() => { navigator.share = async (data) => { window.__shared = data; }; });
   const page = await ctx.newPage();
+  pages.push([name, page]);
   page.on('console', (m) => { if (['error', 'warning'].includes(m.type())) problems.push(`${name} console ${m.type()}: ${m.text()}`); });
   page.on('pageerror', (e) => problems.push(`${name} pageerror: ${e.message}`));
   page.on('requestfailed', (r) => problems.push(`${name} request failed: ${r.url()}`));
@@ -43,7 +45,7 @@ const KEY = {
   chief: 'https://en.wikipedia.org/wiki/Dead_drop#Considerations-chief-edition-1961',
   other: 'https://en.wikipedia.org/wiki/Numbers_station#Suspected_origins_and_use_asset',
 };
-const PIN = { asset: '482915', assetNew: 'otter7301X', chief: '915273', organizer: '571306', organizerNew: 'Heron571x', finch: 'Finch4815' };
+const PIN = { asset: '482915', assetNew: 'otter7301X', chief: '915273', organizer: '571306', finch: 'Finch4815' };
 const field = (page, label) => page.getByLabel(label, { exact: true });
 const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
 
@@ -383,21 +385,9 @@ try {
   await snap(chief.page, '15g-contacts-admin');
   await click(chief.page, 'Back');
 
-  // --- an account from before the server checked PINs: its keys came from the
-  // passkey and a digits-only PIN alone. (Put back into that state here, the
-  // way the database held it.) It still signs in, and is asked to update once.
-  const oldSecret = new Uint8Array(await third.page.evaluate(async (input) => {
-    const got = await navigator.credentials.get({ publicKey: {
-      rpId: location.hostname, challenge: crypto.getRandomValues(new Uint8Array(32)), userVerification: 'required',
-      extensions: { prf: { eval: { first: new Uint8Array(input) } } },
-    } });
-    return [...new Uint8Array(got.getClientExtensionResults().prf.results.first)];
-  }, [...PASSKEY_PRF_INPUT]));
-  const oldKeys = publicIdentity(await deriveIdentityFromPasskey('grey-heron', oldSecret, PIN.organizer));
-  const heronRow = [...backend._tables.operatives.values()].find((row) => vault.open('operative', row.id, row.sealed).codename === 'grey-heron');
-  const { pin: mark, ...heron } = vault.open('operative', heronRow.id, heronRow.sealed);
-  assert.match(mark, /^[A-Za-z0-9_-]{38}$/, 'an account set up now is marked as server-checked');
-  heronRow.sealed = vault.seal('operative', heronRow.id, { ...heron, ...oldKeys });
+  // --- a wrong PIN is told apart from a right one. (Until 2026-12-09 an
+  // account from before the server checked PINs was moved over at this
+  // point; that older way of making keys is gone from the app.)
   await click(third.page, 'Sign out');
   await third.page.getByText('Signed out.').waitFor();
   await field(third.page, 'PIN').fill('571307');
@@ -405,34 +395,8 @@ try {
   await third.page.getByText('Wrong PIN for grey-heron.').waitFor();
   await field(third.page, 'PIN').fill(PIN.organizer);
   await click(third.page, 'Sign in with Face ID');
-  await third.page.getByText('the server can now count every try at your PIN').waitFor();
-  await snap(third.page, '15f2-update-notice');
-  await click(third.page, 'Update PIN protection');
-  await third.page.getByRole('heading', { name: 'Update PIN protection' }).waitFor();
-  await third.page.getByText('Choose a new PIN with at least one letter.').waitFor();
-  // a passkey from before keeps to PINs with a letter: digits alone are refused before Face ID is even asked
-  await field(third.page, 'Current PIN').fill(PIN.organizer);
-  await field(third.page, 'New PIN').fill('730184');
-  await field(third.page, 'Repeat new PIN').fill('730184');
-  await click(third.page, 'Update');
-  await third.page.getByText('Your new PIN needs at least one letter.').waitFor();
-  await field(third.page, 'New PIN').fill(PIN.organizerNew);
-  await field(third.page, 'Repeat new PIN').fill(PIN.organizerNew);
-  await snap(third.page, '15f3-update-pin');
-  await withFaceId(third.page, 'Update', third.page.getByRole('heading', { name: 'PIN protection updated' }));
-  await click(third.page, 'Done');
   await third.page.getByRole('button', { name: 'Invite someone' }).waitFor();
-  assert.equal(await third.page.getByText('the server can now count every try').count(), 0, 'asked once, not again');
-  assert.ok(vault.open('operative', heronRow.id, backend._tables.operatives.get(heronRow.id).sealed).pin);
-  // the old PIN is dead; the new one, with letters, signs in
-  await click(third.page, 'Sign out');
-  await field(third.page, 'PIN').fill(PIN.organizer);
-  await click(third.page, 'Sign in with Face ID');
-  await third.page.getByText('Wrong PIN for grey-heron.').waitFor();
-  await field(third.page, 'PIN').fill(PIN.organizerNew);
-  await click(third.page, 'Sign in with Face ID');
-  await third.page.getByRole('button', { name: 'Invite someone' }).waitFor();
-  assert.equal(await third.page.getByText('the server can now count every try').count(), 0);
+  assert.equal(await third.page.getByText('Update PIN protection').count(), 0);
 
   // --- a contact invites someone of their own, and then has two people to tell apart
   await click(asset.page, 'Invite');
@@ -495,7 +459,7 @@ try {
     .map((r) => ({ ...r, drop: vault.open('drop', r.row.id_ix, r.row.sealed, r.bind) }))
     .filter((r) => r.drop.body && !r.drop.burned_at)
     .sort((a, b) => a.drop.created_at.localeCompare(b.drop.created_at));
-  const rewrite = (r, record) => { r.row.sealed = vault.seal('drop', r.row.id_ix, record, r.bind, 4096); };
+  const rewrite = (r, record) => { r.row.sealed = vault.seal('drop', r.row.id_ix, record, r.bind, 6400); };
   const [, , neverMind, garbled] = waitingRows();
   assert.ok(neverMind.row.sealed.length > 5000, 'the encrypted message is stored, sealed, in a row of fixed size');
   rewrite(neverMind, { ...neverMind.drop, fragment: null, body: null, burned_at: new Date().toISOString(), burn_method: 'recalled_by_sender' });
@@ -772,17 +736,20 @@ try {
   for (const row of backend._tables.drops.values()) {
     const left = vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`);
     if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');
-    else assert.match(left.body, /^D3D1\./);
+    else assert.match(left.body, /^D3D2\.[A-Z0-9]{10}\.[A-Za-z0-9_-]{2198,4843}$/);
   }
   assert.equal(new Set([...backend._tables.drops.values()].map((row) => row.sealed.length)).size, 1);
   // the browser logs the refusals this test provokes on purpose: two wrong
-  // logins on each of three phones, two messages sealed for a stale key, one
+  // logins on each of two phones and one on a third, two messages sealed for a stale key, one
   // message that was gone when it was tapped, and one used invitation
   const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(03|04|09|10) /, /chief console error: .* 409 /];
   const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
   assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 10);
+  assert.equal(problems.length, 9);
   console.log('e2e: all checks passed');
+} catch (e) {
+  for (const [name, page] of pages) await snap(page, `failed-${name}`).catch(() => {});
+  throw e;
 } finally {
   await browser.close();
   server.close();
