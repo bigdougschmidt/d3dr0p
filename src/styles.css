@@ -64,6 +64,13 @@ button { font: inherit; color: inherit; }
 .bar-home { background: none; border: 0; padding: 0.25rem 0; cursor: pointer; display: flex; }
 .bar-name { margin-left: auto; min-width: 0; display: flex; align-items: center; gap: 0.4rem; color: var(--dim); font-size: 0.875rem; }
 .bar-name span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* the username opens a small menu right under it */
+.bar-account { margin-left: auto; min-width: 0; position: relative; display: flex; }
+.bar-name-button { margin-left: 0; max-width: 100%; min-height: 2.25rem; padding: 0.2rem 0.3rem; background: none; border: 0; border-radius: 8px; font: inherit; font-size: 0.875rem; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+.bar-name-button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+.bar-menu { position: absolute; top: 100%; right: 0; z-index: 2; margin-top: 0.3rem; padding: 0.35rem 0.8rem; background: var(--surface); border: 1px solid var(--edge); border-radius: 10px; white-space: nowrap; }
+.bar-menu .link { min-height: 2.25rem; font-weight: 400; }
+.points { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.45rem; font-size: 0.9375rem; }
 .avatar { flex: none; display: block; }
 .solo { display: flex; align-items: center; gap: 0.8rem; }
 .person-who { display: flex; align-items: center; gap: 0.6rem; min-width: 0; }
@@ -197,6 +204,10 @@ p.from { font-size: 1rem; }
 .people { display: flex; flex-direction: column; border-top: 1px solid var(--line); }
 .person { display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 3.25rem; padding: 0.5rem 0; border-bottom: 1px solid var(--line); }
 .person small { display: block; color: var(--dim); font-size: 0.8125rem; }
+/* a contact on the Manage contacts screen: its row, and under it the question asked before a connection is deleted */
+.person-block { border-bottom: 1px solid var(--line); }
+.person-block .person { border-bottom: 0; }
+.person-ask { display: flex; flex-direction: column; padding: 0 0 0.2rem; font-size: 0.875rem; }
 
 /* ---- reading a message ---- */
 .from { margin: 0; display: flex; align-items: center; gap: 0.7rem; font-size: 1.0625rem; font-weight: 400; }

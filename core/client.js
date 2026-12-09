@@ -116,7 +116,9 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     return {
       ...me,
       fingerprint: keyFingerprint(mine.enc_pub, mine.sig_pub),
-      contacts: me.contacts.map((c) => ({ ...c, fingerprint: keyFingerprint(c.enc_pub, c.sig_pub) })),
+      // (a deactivated account is told only that: it has no contacts and nothing waiting)
+      contacts: (me.contacts ?? []).map((c) => ({ ...c, fingerprint: keyFingerprint(c.enc_pub, c.sig_pub) })),
+      waiting: me.waiting ?? [],
     };
   }
 
@@ -182,7 +184,13 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     createInvite: (identity, opts = {}) => call(identity, '/invites/create', opts),
     listInvites: (identity) => call(identity, '/invites/list'),
     revokeInvite: (identity, id) => call(identity, '/invites/revoke', { id }),
-    retireOperative: (identity, codename) => call(identity, '/operatives/retire', { codename }),
+    /** Delete the connection with one contact (an AI agent's account goes with it). */
+    removeContact: (identity, codename) => call(identity, '/contacts/remove', { codename }),
+    /** Who an invitation is from, for an account that already exists; then connect with them. */
+    openInvite: (identity, invite) => call(identity, '/invites/open', { invite }),
+    acceptInvite: (identity, invite) => call(identity, '/invites/accept', { invite }),
+    deactivate: (identity) => call(identity, '/account/deactivate'),
+    reactivate: (identity) => call(identity, '/account/reactivate'),
 
     /**
      * Replace this operative's keys with `next` (same codename). Packages in
@@ -235,7 +243,15 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         if (failure) {
           // Take it back, so that "it failed" is true and nothing half-sent is left waiting.
           let back = null;
-          try { back = await takeBack(); } catch { /* could not be taken back either */ }
+          let gone = false;
+          try { back = await takeBack(); } catch (e) { gone = e instanceof ApiError && e.status === 404; }
+          // Nothing there to take back: the server deleted it (the connection was deleted, or an account deactivated, meanwhile).
+          // Only a refusal of the first hand-in says for certain that it never arrived.
+          if (gone) {
+            throw new Error(first instanceof ApiError && first.status < 500
+              ? 'The message was not sent: this contact is no longer connected with you.'
+              : 'This contact is no longer connected with you. The message is deleted; it is not certain whether it was read first.');
+          }
           if (!back) {
             throw new Error('The connection dropped while sending, and it is not certain whether the message went. Look at the Messages screen before sending it again.');
           }

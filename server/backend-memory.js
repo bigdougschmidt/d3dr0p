@@ -70,6 +70,7 @@ export function createMemoryBackend() {
 
     async insertChannel(a, b, sealed) {
       const [x, y] = [a, b].sort();
+      if (channels.has(pair(a, b))) throw conflict(); // one tie per pair, as the database's primary key has it
       channels.set(pair(a, b), { a: x, b: y, sealed });
     },
     async getChannel(a, b) {
@@ -77,6 +78,13 @@ export function createMemoryBackend() {
     },
     async channelsOf(id) {
       return [...channels.values()].filter((c) => c.a === id || c.b === id).map(copy);
+    },
+    /** Delete the tie between two accounts; says whether a row went away. */
+    async removeChannel(a, b) {
+      return channels.delete(pair(a, b));
+    },
+    async removeChannelsOf(id) {
+      for (const [k, c] of channels) if (c.a === id || c.b === id) channels.delete(k);
     },
 
     async insertDrop(row) {
@@ -108,6 +116,13 @@ export function createMemoryBackend() {
       if (!d || d.rev !== rev) return false;
       drops.delete(ix);
       return true;
+    },
+    /** Delete every message, read or not, that went either way between two accounts. */
+    async removeDropsBetween(a, b) {
+      for (const [k, d] of drops) if ((d.sender === a && d.recipient === b) || (d.sender === b && d.recipient === a)) drops.delete(k);
+    },
+    async removeDropsOf(id) {
+      for (const [k, d] of drops) if (d.sender === id || d.recipient === id) drops.delete(k);
     },
 
     async insertStrike(row) {

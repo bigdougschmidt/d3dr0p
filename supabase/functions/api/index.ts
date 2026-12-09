@@ -4111,8 +4111,8 @@ var DROP_RECORD_BYTES = 4096;
 var MAX_TRACKED_DROPS = 60;
 var MAX_PENDING_INVITES = 10;
 var MAX_HANDLER_CIRCLE = 3;
+var MAX_CONTACTS = 50;
 var MAX_DEPTH = 5;
-var MAX_BRANCH = 25;
 var MIN_FOUNDER_INVITE = 20;
 var SWEEP_MIN_INTERVAL_MS = 15 * 1e3;
 var THROTTLE_MAX_FAILURES = 10;
@@ -4214,8 +4214,9 @@ function createHandler({
     return channelIsGenuine(await backend.getChannel(a, b));
   }
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
+  const dormant = (op) => op?.off === true;
   const depthOf = (op) => Number.isInteger(op?.depth) ? op.depth : op?.role === "admin" ? 0 : op?.role === "handler" ? 1 : 2;
-  const recruits = (op) => op?.role === "admin" || (op?.role === "handler" || op?.role === "operative" && op?.kind === "human") && depthOf(op) < MAX_DEPTH;
+  const recruits = (op) => !dormant(op) && (op?.role === "admin" || (op?.role === "handler" || op?.role === "operative" && op?.kind === "human") && depthOf(op) < MAX_DEPTH);
   const roleBefore = (op) => op?.role !== "retired" ? op?.role : op.retired_from === "operative" ? "operative" : "handler";
   function inviterOf(row, x, y) {
     const info = channelInfo(row);
@@ -4236,7 +4237,7 @@ function createHandler({
     for (const r of rows) {
       const other = ops.get(otherId(r));
       const info = channelInfo(r);
-      if (!other || !info) continue;
+      if (!other || !info || dormant(other)) continue;
       const hint = typeof info.hint === "string" ? info.hint : void 0;
       if (info.linked === true) {
         const mine = inviterOf(r, me, other) === me.id;
@@ -4334,42 +4335,35 @@ function createHandler({
     }
     return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
   }
-  async function removeBranch(root) {
-    const seen = /* @__PURE__ */ new Set();
-    let removed = 0;
-    async function walk(op) {
-      if (!op || op.role === "admin" || seen.has(op.id)) return;
-      seen.add(op.id);
-      if (seen.size > MAX_BRANCH) throw new HttpError(429, "more_to_remove", "That is a large group, and only part of it has been removed. Remove them again to finish.");
-      for (let attempt = 0; ; attempt++) {
-        const [row] = await backend.operativesByIds([op.id]);
-        const current = openOperative(row);
-        if (!current || current.role === "admin") return;
-        if (current.role === "retired") {
-          op = current;
-          break;
-        }
-        const { id, codename, kind, role, depth, enc_pub, sig_pub } = current;
-        const retired = { codename, kind, role: "retired", retired_from: role, depth, enc_pub, sig_pub };
-        if (await backend.updateOperative(id, vault.seal("operative", id, retired), row.sealed)) {
-          op = { id, ...retired };
-          break;
-        }
-        if (attempt >= 4) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
+  async function removeAccount(op) {
+    if (!op || op.role === "admin") return;
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await backend.operativesByIds([op.id]);
+      const current = openOperative(row);
+      if (!current || current.role === "admin") return;
+      if (current.role === "retired") {
+        op = current;
+        break;
       }
-      for (const inv of await backend.invitesByOwner(op.id)) await backend.removeInvite(inv.id, op.id);
+      const { id, codename, kind, role, depth, enc_pub, sig_pub } = current;
+      const retired = { codename, kind, role: "retired", retired_from: role, depth, enc_pub, sig_pub };
+      if (await backend.updateOperative(id, vault.seal("operative", id, retired), row.sealed)) {
+        op = { id, ...retired };
+        break;
+      }
+      if (attempt >= 4) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
+    }
+    for (const inv of await backend.invitesByOwner(op.id)) await backend.removeInvite(inv.id, op.id);
+    if (op.kind !== "agent") {
       const rows = await backend.channelsOf(op.id);
       const otherId = (r) => r.a === op.id ? r.b : r.a;
       const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
       for (const r of rows) {
         const other = ops.get(otherId(r));
-        if (other && inviterOf(r, op, other) === op.id) await walk(other);
+        if (other?.kind === "agent" && channelIsGenuine(r) && inviterOf(r, op, other) === op.id) await removeAccount(other);
       }
-      await backend.removeOperative(op.id);
-      removed++;
     }
-    await walk(root);
-    return removed;
+    await backend.removeOperative(op.id);
   }
   function readAuth(req, route, bodyText) {
     const codename = req.headers.get("x-d3-codename") ?? "";
@@ -4407,7 +4401,7 @@ function createHandler({
     }
     return { id, locked: live > THROTTLE_MAX_FAILURES };
   }
-  async function requireOperative(req, route, bodyText) {
+  async function requireOperative(req, route, bodyText, { dormantOk = false } = {}) {
     const { codename, sig, fields } = readAuth(req, route, bodyText);
     const me = await operativeByCodename(codename);
     const own = vault.index("strike", codename);
@@ -4421,7 +4415,56 @@ function createHandler({
     if (!ok) throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     useOnce(sig);
     await refundPinTry(me, req.headers.get("x-d3-ticket"));
+    if (dormant(me) && !dormantOk) throw new HttpError(403, "deactivated", "This account is deactivated. Reactivate it to use D3Dr0p again.");
     return me;
+  }
+  async function setDormant(id, on) {
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await backend.operativesByIds([id]);
+      const current = openOperative(row);
+      if (!current || current.role === "retired") throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
+      if (dormant(current) === on) return;
+      const { id: _id, off, phone_e164, created_at, ...record } = current;
+      if (await backend.updateOperative(id, vault.seal("operative", id, on ? { ...record, off: true } : record), row.sealed)) return;
+      if (attempt >= 4) throw new HttpError(409, "conflict", "Your account changed while this was in progress. Try again.");
+    }
+  }
+  async function clearOut(me) {
+    for (const inv of await backend.invitesByOwner(me.id)) await backend.removeInvite(inv.id, me.id);
+    const rows = await backend.channelsOf(me.id);
+    const otherId = (r) => r.a === me.id ? r.b : r.a;
+    const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
+    for (const r of rows) {
+      const other = ops.get(otherId(r));
+      if (other?.kind === "agent" && channelIsGenuine(r) && inviterOf(r, me, other) === me.id) await removeAccount(other);
+    }
+    await backend.removeChannelsOf(me.id);
+    await backend.removeDropsOf(me.id);
+  }
+  async function inviteForMember(me, body) {
+    const bad = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
+    if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent talks only to the person who set it up.");
+    const { invite } = body;
+    if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw bad;
+    if (founder && sameSecret(invite, founder)) throw bad;
+    const ix = vault.index("invite", invite);
+    const row = await backend.inviteByIndex(ix);
+    let inv = null;
+    try {
+      inv = row ? inviteOf(row) : null;
+    } catch {
+    }
+    if (!inv || Date.parse(inv.expires_at) <= now()) throw bad;
+    if (row.owner === me.id) throw new HttpError(409, "own_invite", "That is your own invitation. Send it to the person you want to connect with.");
+    if (inv.kind === "agent" || inv.grant === "handler") {
+      throw new HttpError(409, "wrong_invite", "That invitation sets up a new account. It cannot connect an account that already exists.");
+    }
+    const owner = await operativeById(row.owner);
+    if (!recruits(owner)) throw bad;
+    if (await backend.getChannel(me.id, owner.id)) {
+      throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
+    }
+    return { ix, inv, owner, bad };
   }
   const pinTicket = (strikeId, codename) => `${strikeId}.${vault.index("pin-ticket", `${strikeId}
 ${codename}`)}`;
@@ -4554,7 +4597,7 @@ ${vault.index("codename", codename)}`, tag, device ? mine.epoch : "", blinded);
         if (!recruits(still) || !await backend.getChannel(row.owner, id)) throw badInvite;
         if (still.role !== "admin" && await circleSize(still) > MAX_HANDLER_CIRCLE) throw badInvite;
       } catch (e) {
-        await removeBranch({ id, ...rec }).catch(() => backend.removeOperative(id).catch(() => {
+        await removeAccount({ id, ...rec }).catch(() => backend.removeOperative(id).catch(() => {
         }));
         throw e;
       }
@@ -4612,7 +4655,8 @@ ${inviteIx}`;
       return json(200, { evaluated: pinAnswer(me.id, tag, epoch, blinded) });
     },
     async "/whoami"(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText);
+      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
       const [{ contacts, members }, inbound] = await Promise.all([
         circleOf(me),
         backend.dropsByRecipient(me.id).then(settleRows)
@@ -4636,7 +4680,8 @@ ${inviteIx}`;
         // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
         ...me.role === "admin" ? { members: members.map((m) => ({ codename: m.codename, ...m.hint ? { hint: m.hint } : {} })) } : {},
         ...inviter && me.role !== "admin" ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {},
-        inbound_live: live.length,
+        inbound_live: live.filter((d) => names.has(d.sender)).length,
+        // (only what the list below shows)
         // What is waiting to be read, oldest first: who it is from, when it
         // was sent, and the id that opens it. Never anything of what it says.
         waiting: live.filter((d) => names.has(d.sender)).sort((a, b) => a.created_at.localeCompare(b.created_at)).map((d) => ({
@@ -4714,19 +4759,102 @@ ${inviteIx}`;
       if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new HttpError(400, "bad_request", "Malformed invitation id.");
       return json(200, { revoked: await backend.removeInvite(id, me.id) });
     },
-    // Remove someone you invited from the station for good (lost phone, leaked
-    // passphrase). Their identity, links, pending drops and receipts are all
-    // deleted, and so is everyone they invited in turn.
-    async "/operatives/retire"(req, route, bodyText, body) {
+    // Delete your connection with one contact. Either of the two may do it,
+    // whoever invited whom. Both accounts stay, and so do everyone else's
+    // connections: only the tie between these two goes, with every message
+    // that went either way between them. An AI agent talks only to whoever
+    // set it up, so deleting that connection deletes the agent's account.
+    // To connect again, one of the two sends the other a new invitation.
+    async "/contacts/remove"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      if (!recruits(me)) throw new HttpError(403, "forbidden", "This account cannot remove people.");
+      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot delete its connection. The person who set it up can.");
       const name = String(body.codename ?? "").toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
       const tie = target && target.id !== me.id ? await backend.getChannel(me.id, target.id) : null;
-      const mine = Boolean(tie) && target.role !== "admin" && inviterOf(tie, me, target) === me.id;
-      if (!mine) throw new HttpError(404, "no_such_contact", "You have no contact with that username.");
-      const removed = await removeBranch(target);
-      return json(200, { retired: target.codename, also: Math.max(0, removed - 1) });
+      const info = channelInfo(tie);
+      const gone = new HttpError(404, "no_such_contact", "You have no contact with that username.");
+      if (!info) throw gone;
+      let deleted = false;
+      if (info.linked === true) {
+        if (target.kind === "agent" || target.role === "retired") {
+          await removeAccount(target);
+          deleted = true;
+        } else {
+          await backend.removeChannel(me.id, target.id);
+          await backend.removeDropsBetween(me.id, target.id);
+        }
+      } else if (info.sponsor === me.id) {
+        await backend.removeChannel(me.id, target.id);
+      } else throw gone;
+      return json(200, { removed: target.codename, account_deleted: deleted });
+    },
+    // Who an invitation is from, asked by an account that already exists
+    // before it connects (see /invites/accept). Changes nothing.
+    async "/invites/open"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { inv, owner } = await inviteForMember(me, body);
+      return json(200, { from: owner.codename, expires_at: inv.expires_at });
+    },
+    // An account that already exists uses an invitation to connect with
+    // whoever sent it: this is how two people find each other again after a
+    // connection was deleted or an account was deactivated. The invitation is
+    // spent exactly as when a new account is made with it.
+    async "/invites/accept"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { ix, owner, bad } = await inviteForMember(me, body);
+      if ((await contactsOf(me)).length >= MAX_CONTACTS) {
+        throw new HttpError(429, "contacts_full", `An account can have ${MAX_CONTACTS} contacts. Delete a connection first.`);
+      }
+      const row = await backend.takeInvite(ix);
+      if (!row || row.owner !== owner.id) throw bad;
+      let inv;
+      try {
+        inv = inviteOf(row);
+      } catch {
+        throw bad;
+      }
+      if (Date.parse(inv.expires_at) <= now() || inv.kind === "agent" || inv.grant === "handler") throw bad;
+      const kept = cleanHint(inv.label);
+      if (await backend.getChannel(owner.id, me.id)) throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
+      await backend.removeDropsBetween(owner.id, me.id);
+      try {
+        await backend.insertChannel(owner.id, me.id, vault.seal(
+          "channel",
+          channelKey(owner.id, me.id),
+          { linked: true, by: owner.id, ...kept ? { hint: kept } : {} }
+        ));
+      } catch (e) {
+        if (e.code === "conflict") throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
+        throw e;
+      }
+      const [still, meNow] = await Promise.all([operativeById(owner.id), operativeById(me.id)]);
+      const sound = recruits(still) && meNow && meNow.role !== "retired" && !dormant(meNow) && (still.role === "admin" || await circleSize(still) <= MAX_HANDLER_CIRCLE);
+      if (!sound) {
+        await backend.removeChannel(owner.id, me.id);
+        throw bad;
+      }
+      return json(200, { connected: owner.codename });
+    },
+    // Deactivate your own account. It disappears from every contact list, its
+    // open invitations, the AI agents it set up and every message to or from
+    // it are deleted, and nobody else's account or connections are touched.
+    // The username and keys stay, so the same person can sign in later and
+    // reactivate; they then need new invitations to connect with anyone.
+    // (Asking again finishes a deactivation that failed half way.)
+    async "/account/deactivate"(req, route, bodyText) {
+      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot deactivate itself. The person who set it up can delete it.");
+      await setDormant(me.id, true);
+      await clearOut(me);
+      return json(200, { codename: me.codename, deactivated: true });
+    },
+    async "/account/reactivate"(req, route, bodyText) {
+      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      if (dormant(me)) {
+        await clearOut(me);
+        await setDormant(me.id, false);
+      }
+      return json(200, { codename: me.codename, reactivated: true });
     },
     // Replace this operative's keys (moving to a passkey, changing a PIN).
     // Signed with the current key like any request, and carrying a proof made
@@ -4772,7 +4900,7 @@ ${inviteIx}`;
       const me = await requireOperative(req, route, bodyText);
       const toName = String(body.to ?? "").toLowerCase();
       const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
-      if (!to || to.id === me.id || to.role === "retired" || !await linked(me.id, to.id)) {
+      if (!to || to.id === me.id || to.role === "retired" || dormant(to) || !await linked(me.id, to.id)) {
         throw new HttpError(404, "no_such_contact", "You have no contact with that username.");
       }
       if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
@@ -4821,6 +4949,11 @@ ${inviteIx}`;
         });
         throw mineChanged ? new HttpError(401, "unauthorized", "Unknown account or wrong credentials.") : new HttpError(409, "stale_contact", "Your contact has changed keys since you last checked in.");
       }
+      if (dormant(meNow) || dormant(toNow) || !await linked(me.id, to.id)) {
+        await backend.removeDrop(row.id_ix, 0).catch(() => {
+        });
+        throw new HttpError(404, "no_such_contact", "You have no contact with that username.");
+      }
       return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
     },
     // The sender hands in the encrypted message, made on their device with
@@ -4852,6 +4985,12 @@ ${inviteIx}`;
       const missing = new HttpError(404, "not_found", "No message with that id was sent to this account. It may already be deleted.");
       const peek = await backend.getDrop(ix);
       if (!peek || peek.recipient !== me.id) throw missing;
+      const sender = await operativeById(peek.sender);
+      if (!sender || sender.role === "retired" || dormant(sender) || !await linked(me.id, peek.sender)) {
+        await backend.removeDropsBetween(me.id, peek.sender).catch(() => {
+        });
+        throw missing;
+      }
       const drop = await mutateDrop(ix, (d) => d.burned_at || d.opened_at || !d.body ? d : { ...d, opened_at: iso(now()), burn_deadline: iso(now() + BURN_AFTER_OPEN_MS) });
       if (!drop || drop.recipient !== me.id) throw missing;
       if (!drop.burned_at && !drop.body) throw missing;
@@ -4901,7 +5040,7 @@ ${inviteIx}`;
           burn_method: d.burn_method,
           fingerprint: d.fingerprint
         })),
-        inbound_live: inbound.filter((d) => !d.burned_at && d.body).length,
+        inbound_live: inbound.filter((d) => !d.burned_at && d.body && names.has(d.sender)).length,
         server_time: iso(now())
       });
     },
@@ -5081,6 +5220,13 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async channelsOf(id) {
       return readAll(`/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, "a.asc,b");
     },
+    async removeChannel(a, b) {
+      const [x, y] = [a, b].sort();
+      return (await rest("DELETE", `/channels?a=eq.${q(x)}&b=eq.${q(y)}`)).length > 0;
+    },
+    async removeChannelsOf(id) {
+      await rest("DELETE", `/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, void 0, { returning: false });
+    },
     async insertDrop(row) {
       await rest("POST", "/drops", row, { returning: false });
     },
@@ -5104,6 +5250,13 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     },
     async removeDrop(ix, rev) {
       return (await rest("DELETE", `/drops?id_ix=eq.${q(ix)}&rev=eq.${Number(rev)}`)).length > 0;
+    },
+    async removeDropsBetween(a, b) {
+      const way = (from, to) => `and(sender.eq.${q(from)},recipient.eq.${q(to)})`;
+      await rest("DELETE", `/drops?or=(${way(a, b)},${way(b, a)})`, void 0, { returning: false });
+    },
+    async removeDropsOf(id) {
+      await rest("DELETE", `/drops?or=(sender.eq.${q(id)},recipient.eq.${q(id)})`, void 0, { returning: false });
     },
     async insertStrike(row) {
       await rest("POST", "/strikes", row, { returning: false });

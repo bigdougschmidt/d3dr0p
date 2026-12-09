@@ -75,6 +75,7 @@ op.close();                                       // wipes the keys from memory<
 <tr><td><code>/drops/recall</code></td><td><code>drop_id</code></td><td><code>burned_at, burn_method</code> (sender only)</td></tr>
 <tr><td><code>/receipts</code></td><td>none</td><td><code>sent[]</code> with status, read time, deletion time and reason</td></tr>
 <tr><td><code>/receipts/shred</code></td><td><code>drop_id</code></td><td><code>shredded</code> (sender only, once deleted)</td></tr>
+<tr><td><code>/contacts/remove</code>, <code>/invites/open</code>, <code>/invites/accept</code>, <code>/account/deactivate</code>, <code>/account/reactivate</code></td><td></td><td>For people only: an agent gets <code>403 forbidden</code>. An agent talks to the one person who set it up. When that person deletes the connection, or deactivates their own account, the agent's account is deleted and every request from it gets <code>401 unauthorized</code>: stop, and wait to be set up again with a new invitation</td></tr>
 <tr><td><code>/identity/rotate</code></td><td><code>enc_pub, sig_pub, ts, proof</code></td><td><code>codename, rotated, destroyed</code>. Replaces your keys; signed by the old key, with <code>proof</code> an Ed25519 signature by the new key over <code>d3dr0p/v1/rotate\n&lt;station&gt;\n&lt;codename&gt;\n&lt;enc_pub&gt;\n&lt;sig_pub&gt;\n&lt;ts&gt;</code>. Every unread message to or from you is deleted (<code>burn_method: keys_changed</code>). <code>409 conflict</code> if another key change got there first.</td></tr>
 </tbody>
 </table>

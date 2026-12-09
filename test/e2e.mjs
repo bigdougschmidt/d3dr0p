@@ -249,9 +249,12 @@ try {
   await field(asset.page, 'Your message').fill('Understood. Blue folder, 9pm.');
   await click(asset.page, 'Send message');
   await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
-  await click(asset.page, 'Done');
+  // the confirmation does not need a tap: it goes back to the Messages screen by itself after 10 seconds
+  await asset.page.getByText('This screen closes by itself after 10 seconds.').waitFor();
+  const sentAt = Date.now();
+  await home(asset.page).waitFor({ timeout: 15_000 });
+  assert.ok(Date.now() - sentAt > 8_000, 'not before its time');
   // the message that was read and deleted is not on the list any more
-  await home(asset.page).waitFor();
   assert.equal(await asset.page.locator('.waiting').count(), 0);
 
   // --- chief reads and deletes the reply
@@ -370,12 +373,14 @@ try {
   await third.page.getByText('You can invite 2 more people').waitFor();
   assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{24}$/);
   await snap(third.page, '15f-organizer-invites');
-  // the chief sees the organizer on the invite screen, not among their contacts
+  // the chief sees the organizer on the contacts screen, apart from their contacts, and nobody can be thrown out from the invite screen
+  assert.equal(await chief.page.getByRole('button', { name: /Remove/ }).count(), 0);
   await click(chief.page, 'Back');
   assert.equal(await chief.page.getByRole('button', { name: /grey-heron/ }).count(), 0);
-  await click(chief.page, 'Invite');
-  await chief.page.getByRole('heading', { name: 'Organizers' }).waitFor();
+  await click(chief.page, 'Manage contacts');
+  await chief.page.getByRole('heading', { name: 'Organizers you appointed' }).waitFor();
   await chief.page.locator('.person', { hasText: 'grey-heron' }).waitFor();
+  await snap(chief.page, '15g-contacts-admin');
   await click(chief.page, 'Back');
 
   // --- an account from before the server checked PINs: its keys came from the
@@ -563,19 +568,98 @@ try {
   assert.equal(await asset.page.locator('.contact-new').count(), 0);
   assert.equal(await asset.page.locator('.waiting').count(), 0);
   assert.equal(await asset.page.locator('.info').count(), 0);
-  // each account removes only the people it invited
-  await fourth.ctx.close();
-  await click(asset.page, 'Invite');
-  await asset.page.getByRole('heading', { name: 'People you invited' }).waitFor();
+  // --- deleting a connection: either of the two can, from "Manage contacts". Both accounts stay.
+  await click(asset.page, 'Manage contacts');
+  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
+  assert.equal(await asset.page.locator('.person').count(), 2);
+  await asset.page.locator('.person', { hasText: 'amber-finch' }).getByText('Invited by you').waitFor();
+  await asset.page.getByRole('button', { name: 'Delete connection: amber-finch' }).click();
+  await asset.page.getByText('Delete your connection with amber-finch? You come off each other').waitFor();
+  await snap(asset.page, '15k-delete-connection');
+  await click(asset.page, 'Keep');
+  assert.equal(await asset.page.locator('.person').count(), 2, 'nothing is deleted by the first tap');
+  await asset.page.getByRole('button', { name: 'Delete connection: amber-finch' }).click();
+  await click(asset.page, 'Yes, delete');
+  await asset.page.getByText('Your connection with amber-finch is deleted.').waitFor();
   assert.equal(await asset.page.locator('.person').count(), 1);
-  await asset.page.locator('.person', { hasText: 'amber-finch' }).getByRole('button', { name: 'Remove' }).click();
-  await snap(asset.page, '15k-remove');
-  await click(asset.page, 'Tap again to remove');
-  await asset.page.getByText('amber-finch was removed.').waitFor();
-  await asset.page.getByText('You can invite 3 more people').waitFor();
   await click(asset.page, 'Back');
   await asset.page.getByRole('button', { name: 'New message to night-heron' }).waitFor();
   assert.equal(await asset.page.locator('.contact').count(), 0, 'back to one contact, and the single button');
+  // the other one still has an account: no contacts for now, and what was waiting between the two is gone
+  await putAway(fourth.page); // (picking the phone up again refreshes the screen)
+  await fourth.page.getByRole('heading', { name: 'Welcome' }).waitFor();
+  assert.equal(await fourth.page.locator('.waiting').count(), 0);
+
+  // --- connecting again: one sends the other an invitation; the one who has an account signs in with it
+  await click(asset.page, 'Invite');
+  await asset.page.getByText('You can invite 3 more people').waitFor();
+  await click(asset.page, 'Create invitation');
+  const againLink = await linkShown(asset.page);
+  await click(asset.page, 'Back');
+  await click(fourth.page, 'Sign out');
+  await fourth.page.goto(againLink);
+  await fourth.page.getByText('Your invitation is ready (it expires in 24 hours).').waitFor();
+  await click(fourth.page, 'I already have an account: sign in to connect');
+  await fourth.page.getByText('Sign in to connect with the person who sent you the invitation.').waitFor();
+  await field(fourth.page, 'PIN').fill(PIN.finch);
+  await click(fourth.page, 'Sign in with Face ID');
+  await fourth.page.getByRole('heading', { name: 'Connect', exact: true }).waitFor();
+  await fourth.page.getByText('invited you to connect.').waitFor();
+  assert.equal((await fourth.passkeys()).length, 1, 'no second account, no second passkey');
+  await snap(fourth.page, '15l-connect');
+  await click(fourth.page, 'Connect with velvet-otter');
+  await fourth.page.getByText('You are now connected with velvet-otter.').waitFor();
+  await fourth.page.getByRole('button', { name: 'New message to velvet-otter' }).waitFor();
+  await putAway(asset.page);
+  await asset.page.locator('.contact', { hasText: 'amber-finch' }).waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 2);
+
+  // --- deactivating: under the username, asked for twice. Off everyone's list, nobody else touched; then back again.
+  await fourth.page.getByRole('button', { name: 'Account options for amber-finch' }).click();
+  await snap(fourth.page, '15m-account-menu');
+  await click(fourth.page, 'Deactivate account');
+  await fourth.page.getByRole('heading', { name: 'Deactivate account' }).waitFor();
+  // (a double tap on the first button must not deactivate: the question appears somewhere else and ignores the second tap)
+  await fourth.page.getByRole('button', { name: 'Deactivate my account' }).dblclick();
+  await fourth.page.getByRole('button', { name: 'Yes, deactivate' }).waitFor();
+  await fourth.page.waitForTimeout(700);
+  await fourth.page.getByRole('heading', { name: 'Deactivate account' }).waitFor();
+  await click(fourth.page, 'Keep my account');
+  await click(fourth.page, 'Deactivate my account');
+  await snap(fourth.page, '15n-deactivate');
+  await fourth.page.waitForTimeout(700);
+  await click(fourth.page, 'Yes, deactivate');
+  await fourth.page.getByRole('heading', { name: 'This account is deactivated' }).waitFor();
+  assert.equal(await fourth.page.getByRole('button', { name: /Account options/ }).count(), 0);
+  await snap(fourth.page, '15o-deactivated');
+  await asset.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // as when the phone is picked up again
+  await asset.page.getByRole('button', { name: 'New message to night-heron' }).waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 0, 'gone from the list of the one it was connected with');
+  // signing in again shows the same screen, and the way back
+  await click(fourth.page, 'Sign out');
+  await fourth.page.getByText('Signed out.').waitFor();
+  await field(fourth.page, 'PIN').fill(PIN.finch);
+  await click(fourth.page, 'Sign in with Face ID');
+  await fourth.page.getByRole('heading', { name: 'This account is deactivated' }).waitFor();
+  await click(fourth.page, 'Reactivate account');
+  await fourth.page.getByRole('heading', { name: 'Welcome' }).waitFor();
+  await fourth.page.getByText('Your account is active again.').waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 0, 'earlier connections do not come back by themselves');
+  // an invitation opened while signed in goes straight to the question, and connects nobody until it is answered
+  await click(asset.page, 'Invite');
+  await click(asset.page, 'Create invitation');
+  const thirdLink = await linkShown(asset.page);
+  await click(asset.page, 'Back');
+  await fourth.page.goto(thirdLink);
+  await fourth.page.getByRole('heading', { name: 'Connect', exact: true }).waitFor();
+  await fourth.page.getByText('invited you to connect.').waitFor();
+  assert.equal(new URL(fourth.page.url()).hash, '', 'the invitation is taken out of the address bar');
+  await click(fourth.page, 'Not now');
+  await fourth.page.getByRole('heading', { name: 'Welcome' }).waitFor();
+  await asset.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await asset.page.getByRole('button', { name: 'New message to night-heron' }).waitFor();
+  assert.equal(await asset.page.locator('.contact').count(), 0);
+  await fourth.ctx.close();
 
   // --- the asset changes PIN: old PIN dead, new PIN works, same passkey
   await home(asset.page).waitFor();

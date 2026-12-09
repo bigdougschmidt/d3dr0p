@@ -97,6 +97,13 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async channelsOf(id) {
       return readAll(`/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, 'a.asc,b');
     },
+    async removeChannel(a, b) {
+      const [x, y] = [a, b].sort();
+      return (await rest('DELETE', `/channels?a=eq.${q(x)}&b=eq.${q(y)}`)).length > 0;
+    },
+    async removeChannelsOf(id) {
+      await rest('DELETE', `/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, undefined, { returning: false });
+    },
 
     async insertDrop(row) {
       await rest('POST', '/drops', row, { returning: false });
@@ -121,6 +128,13 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     },
     async removeDrop(ix, rev) {
       return (await rest('DELETE', `/drops?id_ix=eq.${q(ix)}&rev=eq.${Number(rev)}`)).length > 0;
+    },
+    async removeDropsBetween(a, b) {
+      const way = (from, to) => `and(sender.eq.${q(from)},recipient.eq.${q(to)})`;
+      await rest('DELETE', `/drops?or=(${way(a, b)},${way(b, a)})`, undefined, { returning: false });
+    },
+    async removeDropsOf(id) {
+      await rest('DELETE', `/drops?or=(sender.eq.${q(id)},recipient.eq.${q(id)})`, undefined, { returning: false });
     },
 
     async insertStrike(row) {

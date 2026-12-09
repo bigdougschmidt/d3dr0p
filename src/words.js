@@ -58,7 +58,12 @@ export function explain(e) {
       case 'replayed': return 'That request was sent twice. Try again.';
       case 'not_configured': return 'This service is not set up yet.';
       case 'forbidden': return 'Your account is not allowed to do that.';
-      case 'circle_full': return 'You can invite up to three people, counting open invitations. Remove someone you invited or cancel an invitation first.';
+      case 'circle_full': return 'You can invite up to three people, counting open invitations. Delete a connection with someone you invited, or cancel an invitation, first.';
+      case 'deactivated': return 'This account is deactivated. Sign in again to reactivate it.';
+      case 'own_invite':
+      case 'wrong_invite':
+      case 'already_connected':
+      case 'contacts_full': return e.message;
       default: return e.status >= 500 ? 'Something went wrong on our side. Try again in a moment.' : e.message;
     }
   }

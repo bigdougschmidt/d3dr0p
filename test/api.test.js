@@ -34,6 +34,9 @@ const storedOperative = (id) => {
   const row = backend._tables.operatives.get(id);
   try { return row ? vault.open('operative', id, row.sealed) : null; } catch { return null; }
 };
+const idOf = (name) => [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === name);
+/** Take test accounts straight out of the store, with everything that refers to them: nobody can remove another person's account through the API. */
+const purge = async (...who) => { for (const name of who) { const id = idOf(name); if (id) await backend.removeOperative(id); } };
 const station = vault.index('station', 'id').slice(0, 16);
 /** Send a hand-built signed request straight to the handler. */
 const raw = (identity, route, body = '{}', { ts = String(clock), nonce = randomToken(12), sig, signedRoute = route, signedBody = body, signedStation = station } = {}) =>
@@ -103,7 +106,7 @@ test('invitations: single use, people only, bad codes rejected', async () => {
   assert.equal((await client.enroll(bot, { invite: inv2.code, kind: 'agent' })).kind, 'agent');
   // people can invite; AI agents cannot
   await rejects(client.createInvite(bot, {}), 403, 'forbidden');
-  await rejects(client.retireOperative(bot, names.chief), 403, 'forbidden');
+  await rejects(client.removeContact(bot, names.chief), 403, 'forbidden');
   assert.equal((await client.whoami(bot)).can_invite, false);
   assert.equal((await client.whoami(asset)).can_invite, true);
 });
@@ -700,13 +703,15 @@ test('key rotation races: one of two rivals wins; a drop slipped in under the ol
   tick(16 * 60e3);
 });
 
-test('the chief can retire an operative; everything about them is removed', { skip: remote && 'local only' }, async () => {
+test('deleting the connection with an AI agent deletes the agent; everything about it is removed', { skip: remote && 'local only' }, async () => {
   await client.sendDrop(chief, { to: names.bot, plaintext: 'last orders' });
-  await rejects(client.retireOperative(asset, names.bot), 404, 'no_such_contact');
-  await rejects(client.retireOperative(asset, names.chief), 404, 'no_such_contact');
-  await rejects(client.retireOperative(chief, names.chief), 404);
-  assert.equal((await client.retireOperative(chief, names.bot)).retired, names.bot);
+  await rejects(client.removeContact(asset, names.bot), 404, 'no_such_contact');
+  await rejects(client.removeContact(chief, names.chief), 404);
+  await rejects(client.removeContact(chief, 'nobody-here'), 404, 'no_such_contact');
+  await rejects(client.call(chief, '/operatives/retire', { codename: names.asset }), 404, 'no_route'); // nobody removes another person's account
+  assert.deepEqual(await client.removeContact(chief, names.bot), { removed: names.bot, account_deleted: true });
   await rejects(client.whoami(bot), 401, 'unauthorized');
+  assert.equal(idOf(names.bot), undefined);
   assert.equal((await client.whoami(chief)).contacts.some((c) => c.codename === names.bot), false);
   assert.equal((await client.receipts(chief)).sent.some((d) => d.to === names.bot), false);
 });
@@ -755,20 +760,22 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   assert.equal((await client.readDrop(wren, d.dropId)).plaintext, 'our own channel');
   await client.burnDrop(wren, d.dropId);
 
-  // who may retire whom
-  await rejects(client.retireOperative(wren, 'hawk-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(chief, 'wren-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(hawk, names.chief), 404, 'no_such_contact');
+  // a connection is deleted only by one of the two it connects: never a contact's contact, never the admin over an organizer's circle
+  await rejects(client.removeContact(chief, 'wren-zulu'), 404, 'no_such_contact');
+  await rejects(client.removeContact(hawk, names.chief), 404, 'no_such_contact');
   const other = await client.createInvite(chief, { grant: 'handler' });
   const kite = await pk('kite-zulu');
   await client.enroll(kite, { invite: other.code });
-  await rejects(client.retireOperative(kite, 'wren-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(kite, 'hawk-zulu'), 404, 'no_such_contact');
-  // a handler retires their own contact, which frees the place
+  await rejects(client.removeContact(kite, 'wren-zulu'), 404, 'no_such_contact');
+  await rejects(client.removeContact(kite, 'hawk-zulu'), 404, 'no_such_contact');
+  // an organizer deletes an AI agent they set up, which frees the place
   const bot2 = await deriveIdentity('lark-zulu', phrase('lark'));
   assert.equal((await client.enroll(bot2, { invite: i2.code })).kind, 'agent');
   assert.equal((await client.whoami(hawk)).circle.used, 2);
-  assert.deepEqual(await client.retireOperative(hawk, 'lark-zulu'), { retired: 'lark-zulu', also: 0 });
+  await rejects(client.removeContact(bot2, 'hawk-zulu'), 403, 'forbidden');
+  await rejects(client.call(bot2, '/account/deactivate'), 403, 'forbidden');
+  assert.deepEqual(await client.removeContact(hawk, 'lark-zulu'), { removed: 'lark-zulu', account_deleted: true });
+  await rejects(client.whoami(bot2), 401, 'unauthorized');
   assert.equal((await client.whoami(hawk)).circle.used, 1);
 
   // an invitation is not a way to sweep the station for codenames: ten "taken" answers, then it plays dead for a while
@@ -787,26 +794,18 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   await client.revokeInvite(hawk, later.id);
   tick(16 * 60e3);
 
-  // a retirement that fails half way can be run again, and the handler is locked out from its first step
+  // the admin takes an organizer off their list: the organizer's account, contacts and invitations are untouched
   const spare = await client.createInvite(hawk);
-  const realRemove = backend.removeOperative;
-  backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); };
-  await rejects(client.retireOperative(chief, 'hawk-zulu'), 500);
-  await rejects(client.whoami(hawk), 401, 'unauthorized');
-  assert.ok((await client.whoami(chief)).members.some((m) => m.codename === 'hawk-zulu'), 'still on the roster, to be retired again');
-  // (a recruit arriving in the middle of it does not stay)
-  await rejects(client.enroll(await pk('late-zulu'), { invite: spare.code }), 403, 'invalid_invite');
-  await rejects(client.whoami(wren), 401, 'unauthorized'); // everyone under the handler is locked out with them
-  tick(16 * 60e3);
-
-  // the chief retires the handler: the handler, their circle and their open invitations all go
-  assert.deepEqual(await client.retireOperative(chief, 'hawk-zulu'), { retired: 'hawk-zulu', also: 1 });
-  await rejects(client.whoami(hawk), 401, 'unauthorized');
-  await rejects(client.whoami(wren), 401, 'unauthorized');
-  assert.equal(backend._tables.invites.size, 0, 'the handler\'s open invitations went with them');
+  assert.deepEqual(await client.removeContact(chief, 'hawk-zulu'), { removed: 'hawk-zulu', account_deleted: false });
   assert.ok(!(await client.whoami(chief)).members.some((m) => m.codename === 'hawk-zulu'));
-  assert.equal((await client.whoami(kite)).codename, 'kite-zulu', 'other handlers are untouched');
-  assert.deepEqual(await client.retireOperative(chief, 'kite-zulu'), { retired: 'kite-zulu', also: 0 });
+  assert.ok((await client.whoami(chief)).members.some((m) => m.codename === 'kite-zulu'), 'other organizers are untouched');
+  const hawkNow = await client.whoami(hawk);
+  assert.deepEqual([hawkNow.role, hawkNow.can_invite, hawkNow.contacts.map((c) => c.codename)], ['handler', true, ['wren-zulu']]);
+  assert.deepEqual((await client.whoami(wren)).contacts.map((c) => c.codename), ['hawk-zulu']);
+  assert.equal((await client.enroll(await pk('late-zulu'), { invite: spare.code })).role, 'operative', 'and their open invitation still works');
+  await rejects(client.removeContact(chief, 'hawk-zulu'), 404, 'no_such_contact');
+  await purge('hawk-zulu', 'wren-zulu', 'late-zulu', 'kite-zulu');
+  assert.equal(backend._tables.invites.size, 0);
   // nothing readable was added to the database along the way
   for (const table of Object.values(backend._tables)) {
     for (const row of table.values()) assert.ok(!/zulu|handler|sponsor|grant/.test(JSON.stringify(row)));
@@ -814,7 +813,7 @@ test('handlers: commissioned by the chief, they recruit a circle of their own an
   tick(16 * 60e3);
 });
 
-test('everyone can invite: chains of contacts, who may remove whom, and who has a message waiting', { skip: remote && 'local only' }, async () => {
+test('everyone can invite: chains of contacts, who has a message waiting, and a deleted connection leaves everyone else alone', { skip: remote && 'local only' }, async () => {
   const pk = (name) => deriveIdentityFromPasskey(name, randomBytes(32), '482913');
   const join = async (inviter, name, opts) => {
     const who = await pk(name);
@@ -845,12 +844,10 @@ test('everyone can invite: chains of contacts, who may remove whom, and who has 
   await rejects(client.call(ben, '/drops/create', { to: 'cy-zulu' }), 404, 'no_such_contact');
   await rejects(client.createInvite(cy), 403, 'forbidden');
 
-  // only the one who invited an account can remove it
-  await rejects(client.retireOperative(ada, names.chief), 404, 'no_such_contact');
-  await rejects(client.retireOperative(ben, 'ada-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(chief, 'ben-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(ben, 'cy-zulu'), 404, 'no_such_contact');
-  await rejects(client.retireOperative(cy, 'ada-zulu'), 403, 'forbidden');
+  // nobody deletes a connection they are not part of, and an AI agent deletes none
+  await rejects(client.removeContact(chief, 'ben-zulu'), 404, 'no_such_contact');
+  await rejects(client.removeContact(ben, 'cy-zulu'), 404, 'no_such_contact');
+  await rejects(client.removeContact(cy, 'ada-zulu'), 403, 'forbidden');
 
   // who has something waiting for ada, oldest first, without handing out anything that opens it
   const fromBen = await client.sendDrop(ben, { to: 'ada-zulu', plaintext: 'ben here' });
@@ -883,7 +880,7 @@ test('everyone can invite: chains of contacts, who may remove whom, and who has 
   assert.deepEqual((await client.whoami(ada)).waiting, []);
   await rejects(client.readDrop(ada, fromChief.dropId), 410, 'burned');
 
-  // invitations stop five deep, so a removal always has a bounded way down
+  // invitations stop five deep
   const dee = await join(ben, 'dee-zulu');
   const eli = await join(dee, 'eli-zulu');
   const fay = await join(eli, 'fay-zulu');
@@ -905,125 +902,53 @@ test('everyone can invite: chains of contacts, who may remove whom, and who has 
   tie.sealed = vault.seal('channel', [tie.a, tie.b].sort().join('|'), { linked: true });
   assert.equal((await client.whoami(chief)).contacts.find((c) => c.codename === 'ada-zulu').invited_by_me, true);
   assert.equal((await client.whoami(ada)).contacts.find((c) => c.codename === names.chief).invited_by_me, false);
-  await rejects(client.retireOperative(ada, names.chief), 404, 'no_such_contact');
 
-  // removing ada removes everyone she invited, and everyone they invited in turn; a run that fails can be repeated
-  const realRemove = backend.removeOperative;
-  backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); };
-  await rejects(client.retireOperative(chief, 'ada-zulu'), 500);
-  for (const who of [ada, ben, dee, eli, fay]) await rejects(client.whoami(who), 401, 'unauthorized');
-  await rejects(client.enroll(await pk('late-zulu'), { invite: spare.code }), 403, 'invalid_invite');
-  tick(16 * 60e3);
-  assert.deepEqual(await client.retireOperative(chief, 'ada-zulu'), { retired: 'ada-zulu', also: 5 });
-  for (const who of [ada, ben, cy, dee, eli, fay]) await rejects(client.whoami(who), 401, 'unauthorized');
+  // The admin deletes the connection with ada. That is all that goes: ada's
+  // account, everyone she invited, everyone they invited, their ties, their
+  // messages and their open invitations stay exactly as they were.
+  const toAda = await client.sendDrop(chief, { to: 'ada-zulu', plaintext: 'for ada, unread' });
+  const fromAda = await client.sendDrop(ada, { to: names.chief, plaintext: 'for the chief, unread' });
+  const benToAda = await client.sendDrop(ben, { to: 'ada-zulu', plaintext: 'still here afterwards' });
+  const accounts = backend._tables.operatives.size;
+  const ties = backend._tables.channels.size;
+  assert.deepEqual(await client.removeContact(chief, 'ada-zulu'), { removed: 'ada-zulu', account_deleted: false });
+  assert.equal(backend._tables.operatives.size, accounts, 'no account was deleted');
+  assert.equal(backend._tables.channels.size, ties - 1, 'one tie went, and only that one');
   assert.ok(!(await namesOf(chief)).includes('ada-zulu'));
+  assert.deepEqual(await namesOf(ada), ['ben-zulu', 'cy-zulu']);
+  assert.deepEqual(await namesOf(ben), ['ada-zulu', 'dee-zulu']);
+  for (const who of [ada, ben, cy, dee, eli, fay]) assert.equal((await client.whoami(who)).codename, who.codename);
+  // every message between the two is gone, read or not; nobody else's is
+  assert.deepEqual([storedDrop(toAda.dropId), storedDrop(fromAda.dropId)], [null, null]);
+  assert.equal((await client.receipts(chief)).sent.some((d) => d.drop_id === toAda.dropId), false);
+  await rejects(client.readDrop(ada, toAda.dropId), 404, 'not_found');
+  assert.deepEqual((await client.whoami(ada)).waiting.map((w) => w.drop_id), [benToAda.dropId]);
+  assert.equal((await client.readDrop(ada, benToAda.dropId)).plaintext, 'still here afterwards');
+  await client.burnDrop(ada, benToAda.dropId);
+  // neither can write to the other, and it cannot be done twice
+  await rejects(client.call(chief, '/drops/create', { to: 'ada-zulu' }), 404, 'no_such_contact');
+  await rejects(client.call(ada, '/drops/create', { to: names.chief }), 404, 'no_such_contact');
+  await rejects(client.removeContact(chief, 'ada-zulu'), 404, 'no_such_contact');
+  await rejects(client.removeContact(ada, names.chief), 404, 'no_such_contact');
+  // ada still invites, her agent still works, and an invitation made before still brings someone in
+  assert.equal((await client.whoami(ada)).can_invite, true);
+  const d = await client.sendDrop(ada, { to: 'cy-zulu', plaintext: 'agent, are you there' });
+  assert.equal((await client.readDrop(cy, d.dropId)).plaintext, 'agent, are you there');
+  await client.burnDrop(cy, d.dropId);
+  assert.equal((await client.enroll(await pk('late-zulu'), { invite: spare.code })).role, 'operative');
+  assert.deepEqual(await namesOf(eli), ['dee-zulu', 'fay-zulu', 'late-zulu']);
+  // the one who was invited may delete the connection just as well
+  assert.deepEqual(await client.removeContact(dee, 'ben-zulu'), { removed: 'ben-zulu', account_deleted: false });
+  assert.deepEqual(await namesOf(ben), ['ada-zulu']);
+  assert.deepEqual(await namesOf(dee), ['eli-zulu']);
+  assert.equal((await client.whoami(ben)).circle.used, 0, 'which gives the inviter the place back');
+
+  await purge('ada-zulu', 'ben-zulu', 'cy-zulu', 'dee-zulu', 'eli-zulu', 'fay-zulu', 'late-zulu');
   assert.equal(backend._tables.invites.size, 0);
   assert.ok(![...backend._tables.operatives.values()].some((row) => /-zulu$/.test(storedOperative(row.id)?.codename ?? '') && !Object.values(names).includes(storedOperative(row.id).codename)));
   for (const table of Object.values(backend._tables)) {
     for (const row of table.values()) assert.ok(!/zulu|retired|depth|linked/.test(JSON.stringify(row)));
   }
-  tick(16 * 60e3);
-});
-
-test('a large group is removed over several runs, and every run removes someone', { skip: remote && 'local only' }, async () => {
-  // keys straight from random bytes: seventy accounts without seventy slow key derivations
-  const pk = (codename) => {
-    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
-  };
-  const join = async (inviter, name) => {
-    const who = await pk(name);
-    await client.enroll(who, { invite: (await client.createInvite(inviter)).code });
-    return who;
-  };
-  const root = await join(chief, 'oak-zulu');
-  const group = [root];
-  // three under each, level by level, until the group is bigger than one run will take
-  for (let i = 0; group.length < 70; i++) {
-    for (let k = 0; k < 3 && group.length < 70; k++) group.push(await join(group[i], `oak${group.length}-zulu`));
-    tick(16 * 60e3);
-  }
-  const before = backend._tables.operatives.size;
-  let done = null;
-  let runs = 0;
-  while (!done) {
-    runs++;
-    assert.ok(runs <= 6, 'the removal finishes in a few runs');
-    const size = backend._tables.operatives.size;
-    try {
-      done = await client.retireOperative(chief, 'oak-zulu');
-    } catch (e) {
-      assert.equal(e.code, 'more_to_remove');
-      assert.equal(e.status, 429);
-      await rejects(client.whoami(root), 401, 'unauthorized'); // locked out from the first run on
-      assert.ok(backend._tables.operatives.size < size, 'every run removes someone');
-      assert.ok((await client.whoami(chief)).contacts.some((c) => c.codename === 'oak-zulu'), 'still listed, so the removal can be run again');
-    }
-  }
-  assert.ok(runs > 1, 'a group this size takes more than one run');
-  assert.equal(done.retired, 'oak-zulu');
-  assert.equal(backend._tables.operatives.size, before - group.length);
-  for (const who of [group[1], group[30], group[69]]) await rejects(client.whoami(who), 401, 'unauthorized');
-  assert.equal(backend._tables.channels.size, [...backend._tables.channels.values()].filter((c) => backend._tables.operatives.has(c.a) && backend._tables.operatives.has(c.b)).length, 'no tie is left pointing at a removed account');
-  tick(16 * 60e3);
-});
-
-test('two removals that overlap leave nobody behind, on accounts from before the inviter was recorded', { skip: remote && 'local only' }, async () => {
-  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
-  const pk = (codename) => {
-    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
-    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
-  };
-  const join = async (inviter, name, opts) => {
-    const who = pk(name);
-    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
-    return who;
-  };
-  const idOf = (name) => [...backend._tables.operatives.keys()].find((id) => storedOperative(id)?.codename === name);
-  const reseal = (id, change) => {
-    const row = backend._tables.operatives.get(id);
-    row.sealed = vault.seal('operative', id, change(storedOperative(id)));
-  };
-  // an organizer, their contact and that contact's own invitee; usernames as long as they come
-  const long = (start) => start.padEnd(24, '-zulu');
-  const organizer = await join(chief, long('org'), { grant: 'handler' });
-  const org = idOf(long('org'));
-  const yank = await join(organizer, long('yank'));
-  await join(yank, long('zed'));
-  // ...as the database held them before this was recorded: no depth on the accounts, no inviter on the tie
-  for (const name of ['org', 'yank']) reseal(idOf(long(name)), ({ depth, ...rest }) => rest);
-  const tie = [...backend._tables.channels.values()].find((r) => [r.a, r.b].includes(org) && [r.a, r.b].includes(idOf(long('yank'))));
-  tie.sealed = vault.seal('channel', [tie.a, tie.b].sort().join('|'), { linked: true });
-
-  // Request A stalls just as it reaches the contact; request B runs meanwhile and fails part-way.
-  const yankId = idOf(long('yank'));
-  const realByIds = backend.operativesByIds;
-  const realRemove = backend.removeOperative;
-  let reached; let release;
-  const atContact = new Promise((r) => { reached = r; });
-  const held = new Promise((r) => { release = r; });
-  backend.operativesByIds = async (ids) => {
-    if (ids.length === 1 && ids[0] === yankId) { backend.operativesByIds = realByIds; reached(); await held; }
-    return realByIds(ids);
-  };
-  const failOnce = () => { backend.removeOperative = async () => { backend.removeOperative = realRemove; throw new Error('database hiccup'); }; };
-  const a = client.retireOperative(chief, long('org')).then(() => 'done', (e) => e.status);
-  await atContact;
-  failOnce();
-  await rejects(fresh().retireOperative(chief, long('org')), 500);
-  assert.equal(storedOperative(yankId).retired_from, 'operative');
-  failOnce();
-  release();
-  assert.equal(await a, 500);
-  // the second request's mark stands: the contact is still known as a plain member, so the tie still says who invited whom
-  assert.deepEqual([storedOperative(yankId).role, storedOperative(yankId).retired_from], ['retired', 'operative']);
-  // a half-removed account takes no messages, and looks like any other row in the database
-  await rejects(client.call(chief, '/drops/create', { to: long('org') }), 404, 'no_such_contact');
-  const lengths = new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length));
-  assert.equal(lengths.size, 1, 'every account record seals to the same length, removal in progress or not');
-  tick(16 * 60e3);
-  assert.deepEqual(await client.retireOperative(chief, long('org')), { retired: long('org'), also: 2 });
-  for (const name of ['org', 'yank', 'zed']) assert.equal(idOf(long(name)), undefined);
   tick(16 * 60e3);
 });
 
@@ -1041,7 +966,7 @@ test('a client never signs with keys that have been wiped', async () => {
   if (!remote) assert.equal((await client.whoami(chief)).role, 'admin', 'and nothing was counted against the account');
 });
 
-test('an enrolment that is undone takes along anyone who joined under it meanwhile', { skip: remote && 'local only' }, async () => {
+test('an enrolment that is undone removes that one account; whoever joined under it or connected with it meanwhile stays', { skip: remote && 'local only' }, async () => {
   const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
   const pk = (codename) => {
     const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
@@ -1068,19 +993,31 @@ test('an enrolment that is undone takes along anyone who joined under it meanwhi
   const joining = fresh().enroll(eve, { invite: inv.code }).then(() => 'joined', (e) => e.code);
   await atTie;
   // meanwhile pat takes the place the spent invitation freed, and eve, whose account already exists, brings in fay
+  // and is joined by gus, an account that has been there a while and has a contact and an AI agent of its own
+  const gus = await join(chief, 'gus-zulu');
+  const gal = await join(gus, 'gal-zulu');
+  const gusBot = pk('gusbot-zulu');
+  await client.enroll(gusBot, { invite: (await client.createInvite(gus, { kind: 'agent' })).code });
   await fresh().createInvite(pat);
   const fay = pk('fay-zulu');
   await fresh().enroll(fay, { invite: (await fresh().createInvite(eve)).code });
   assert.equal((await fresh().whoami(fay)).codename, 'fay-zulu');
+  await fresh().acceptInvite(gus, (await fresh().createInvite(eve)).code);
+  const namesOf = async (who) => (await fresh().whoami(who)).contacts.map((c) => c.codename).sort();
+  assert.deepEqual(await namesOf(gus), [names.chief, 'eve-zulu', 'gal-zulu', 'gusbot-zulu']);
   release();
   assert.equal(await joining, 'invalid_invite', 'pat is over three places, so eve does not stay');
-  // ...and neither does fay: nobody is left on the station with no one able to remove them
   assert.equal(idOf('eve-zulu'), undefined);
-  assert.equal(idOf('fay-zulu'), undefined);
-  await rejects(client.whoami(fay), 401, 'unauthorized');
+  await rejects(client.whoami(eve), 401, 'unauthorized');
+  // ...and nobody else goes with her: nobody's account is deleted by what happens to another
+  assert.deepEqual(await namesOf(fay), [], 'fay keeps her account, and finds new contacts by invitation');
+  assert.equal((await fresh().whoami(fay)).can_invite, true);
+  assert.deepEqual(await namesOf(gus), [names.chief, 'gal-zulu', 'gusbot-zulu']);
+  assert.deepEqual(await namesOf(gal), ['gus-zulu']);
+  assert.deepEqual(await namesOf(gusBot), ['gus-zulu']);
   assert.ok([...backend._tables.channels.values()].every((c) => backend._tables.operatives.has(c.a) && backend._tables.operatives.has(c.b)));
   tick(16 * 60e3);
-  assert.deepEqual(await client.retireOperative(chief, 'pat-zulu'), { retired: 'pat-zulu', also: 2 });
+  await purge('pat-zulu', 'pal1-zulu', 'pal2-zulu', 'fay-zulu', 'gus-zulu', 'gal-zulu', 'gusbot-zulu');
   assert.equal(backend._tables.invites.size, 0);
   tick(16 * 60e3);
 });
@@ -1294,7 +1231,7 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   for (const leak of [first.tag, moved.tag, 'zulu', pin]) assert.equal(dump.includes(leak), false, `database dump leaks ${leak}`);
 
   // removing the account ends the station's part for good: a new account under the same name starts afresh
-  await client.retireOperative(chief, name);
+  await purge(name);
   const gone = await client.passkeyIdentity({ codename: name }, secret, pin);
   assert.equal(gone.known, false);
   assert.notDeepEqual(gone.identity.sigPub, first.identity.sigPub);
@@ -1302,7 +1239,7 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   const reborn = await client.passkeyIdentity({ codename: name, invite: inv2.code }, secret, pin);
   assert.notDeepEqual(reborn.identity.sigPub, first.identity.sigPub, 'same name, passkey and PIN, but the old keys cannot be made again');
   await client.revokeInvite(chief, inv2.id);
-  await client.retireOperative(chief, 'olga-zulu');
+  await purge('olga-zulu');
   tick(16 * 60e3);
 });
 
@@ -1386,6 +1323,292 @@ test('an invitation hint stays with the inviter, and an invitation that expires 
   await client.revokeInvite(hana, again.id);
   assert.deepEqual((await client.whoami(hana)).circle, { max: 3, used: 1 }, 'a cancelled one gives its place back at once');
 
-  await client.retireOperative(chief, 'hana-zulu'); // (takes ivy along)
-  await client.retireOperative(chief, 'olaf-zulu');
+  await purge('hana-zulu', 'ivy-zulu', 'olaf-zulu');
+});
+
+test('two accounts connect again with an invitation, and only an invitation for a person does that', { skip: remote && 'local only' }, async () => {
+  tick(16 * 60e3);
+  const pk = (codename) => {
+    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  };
+  const join = async (inviter, name, opts) => {
+    const who = pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
+    return who;
+  };
+  const namesOf = async (who) => (await client.whoami(who)).contacts.map((c) => c.codename);
+  const una = await join(chief, 'una-zulu');
+  const vic = await join(una, 'vic-zulu');
+  const agent = await join(una, 'vex-zulu', { kind: 'agent' });
+  const organizer = await join(chief, 'wim-zulu', { grant: 'handler' });
+  await client.removeContact(vic, 'una-zulu');
+  assert.deepEqual(await namesOf(vic), []);
+  assert.equal((await client.whoami(vic)).can_invite, true, 'an account with no contacts is still an account');
+
+  // either may invite the other; the one who opens it is told who it is from before anything changes
+  const inv = await client.createInvite(vic, { label: 'una again' });
+  assert.deepEqual(await client.openInvite(una, inv.code), { from: 'vic-zulu', expires_at: inv.expires_at });
+  assert.deepEqual(await namesOf(una), [names.chief, 'vex-zulu']);
+  assert.equal((await client.listInvites(vic)).invites.length, 1, 'looking spends nothing');
+  // not the one who made it, not an AI agent, not without the right keys
+  await rejects(client.openInvite(vic, inv.code), 409, 'own_invite');
+  await rejects(client.acceptInvite(vic, inv.code), 409, 'own_invite');
+  await rejects(client.openInvite(agent, inv.code), 403, 'forbidden');
+  await rejects(client.acceptInvite(agent, inv.code), 403, 'forbidden');
+  await rejects(client.acceptInvite(una, 'not-a-real-invite-code-0000'), 403, 'invalid_invite');
+  await rejects(client.acceptInvite(una, founderInvite), 403, 'invalid_invite');
+  assert.equal((await raw(una, '/invites/accept', JSON.stringify({ invite: inv.code }), { sig: 'A'.repeat(86) })).status, 401);
+
+  assert.deepEqual(await client.acceptInvite(una, inv.code), { connected: 'vic-zulu' });
+  assert.deepEqual(await namesOf(una), [names.chief, 'vex-zulu', 'vic-zulu']);
+  const vicView = await client.whoami(vic);
+  assert.deepEqual(vicView.contacts.map((c) => [c.codename, c.invited_by_me, c.hint]), [['una-zulu', true, 'una again']]);
+  assert.equal((await client.whoami(una)).contacts.find((c) => c.codename === 'vic-zulu').invited_by_me, false, 'this time vic invited una');
+  assert.deepEqual(vicView.circle, { max: 3, used: 1 }, 'the invitation became a place taken');
+  // spent like any invitation: nobody else gets in with it, as a new account or an old one
+  await rejects(client.acceptInvite(organizer, inv.code), 403, 'invalid_invite');
+  await rejects(client.enroll(pk('xan-zulu'), { invite: inv.code }), 403, 'invalid_invite');
+  await rejects(client.checkInvite(inv.code), 403, 'invalid_invite');
+  // and they can write to each other again
+  const d = await client.sendDrop(una, { to: 'vic-zulu', plaintext: 'back in touch' });
+  assert.equal((await client.readDrop(vic, d.dropId)).plaintext, 'back in touch');
+  await client.burnDrop(vic, d.dropId);
+
+  // already connected: refused, and the invitation is not spent on it
+  const twice = await client.createInvite(vic);
+  await rejects(client.acceptInvite(una, twice.code), 409, 'already_connected');
+  await rejects(client.openInvite(una, twice.code), 409, 'already_connected');
+  assert.equal((await client.checkInvite(twice.code)).valid, true);
+  await client.revokeInvite(vic, twice.id);
+  // an invitation that sets up an AI agent or an organizer makes a new account, never a connection to an old one
+  const forAgent = await client.createInvite(una, { kind: 'agent' });
+  const forOrganizer = await client.createInvite(chief, { grant: 'handler' });
+  await rejects(client.acceptInvite(vic, forAgent.code), 409, 'wrong_invite');
+  await rejects(client.acceptInvite(vic, forOrganizer.code), 409, 'wrong_invite');
+  assert.equal((await client.whoami(vic)).role, 'operative');
+  // the admin and an organizer the admin appointed are already tied, though not as contacts
+  const fromAdmin = await client.createInvite(chief);
+  await rejects(client.acceptInvite(organizer, fromAdmin.code), 409, 'already_connected');
+  for (const i of [forOrganizer, fromAdmin]) await client.revokeInvite(chief, i.id);
+  // an organizer connects with a plain account like anyone else, and the number of places still holds
+  const byOrganizer = await client.createInvite(organizer);
+  assert.deepEqual(await client.acceptInvite(vic, byOrganizer.code), { connected: 'wim-zulu' });
+  assert.deepEqual(await namesOf(organizer), ['vic-zulu']);
+  await client.createInvite(organizer);
+  await client.createInvite(organizer);
+  await rejects(client.createInvite(organizer), 429, 'circle_full');
+  // an invitation that has expired connects nobody
+  const stale = await client.createInvite(una);
+  tick(24 * 3600e3 + 1000);
+  await rejects(client.acceptInvite(organizer, stale.code), 403, 'invalid_invite');
+
+  // a connection deleted while a message is on its way: the message does not survive it
+  const realInsert = backend.insertDrop;
+  let reached; let release;
+  const atInsert = new Promise((r) => { reached = r; });
+  const held = new Promise((r) => { release = r; });
+  backend.insertDrop = async (row) => { backend.insertDrop = realInsert; reached(); await held; return realInsert(row); };
+  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  const sending = fresh().call(una, '/drops/create', { to: 'vic-zulu' }).then(() => 'sent', (e) => e.code);
+  await atInsert;
+  const before = backend._tables.drops.size;
+  await fresh().removeContact(vic, 'una-zulu');
+  release();
+  assert.equal(await sending, 'no_such_contact');
+  assert.equal(backend._tables.drops.size, before, 'nothing was left behind between two accounts that are no longer connected');
+
+  // a deletion that fails half way (the tie is gone, the messages are not) leaves nothing that can be read...
+  const failOnce = () => {
+    const real = backend.removeDropsBetween;
+    backend.removeDropsBetween = async () => { backend.removeDropsBetween = real; throw new Error('database hiccup'); };
+  };
+  await client.acceptInvite(vic, (await client.createInvite(una)).code);
+  const strand = await client.sendDrop(una, { to: 'vic-zulu', plaintext: 'left behind' });
+  failOnce();
+  await rejects(client.removeContact(una, 'vic-zulu'), 500);
+  await rejects(client.removeContact(una, 'vic-zulu'), 404, 'no_such_contact');
+  assert.equal(backend._tables.drops.size, before + 1);
+  assert.equal((await client.whoami(vic)).waiting.length, 0);
+  await rejects(client.call(vic, '/drops/open', { drop_id: strand.dropId }), 404, 'not_found');
+  assert.equal(backend._tables.drops.size, before, 'asking for it by its id cleared it instead of opening it');
+  // ...and nothing that comes back when the two connect again
+  await client.acceptInvite(vic, (await client.createInvite(una)).code);
+  const older = await client.sendDrop(una, { to: 'vic-zulu', plaintext: 'older still' });
+  failOnce();
+  await rejects(client.removeContact(vic, 'una-zulu'), 500);
+  await client.acceptInvite(una, (await client.createInvite(vic)).code);
+  assert.equal((await client.whoami(vic)).waiting.length, 0, 'a new connection starts with nothing waiting');
+  assert.equal(backend._tables.drops.size, before);
+  await rejects(client.call(vic, '/drops/open', { drop_id: older.dropId }), 404, 'not_found');
+  // a message across a tie that stands still opens
+  const kept = await client.sendDrop(una, { to: 'vic-zulu', plaintext: 'una again' });
+  assert.equal((await client.readDrop(vic, kept.dropId)).plaintext, 'una again');
+  await client.burnDrop(vic, kept.dropId);
+
+  await purge('una-zulu', 'vic-zulu', 'vex-zulu', 'wim-zulu');
+  assert.equal(backend._tables.invites.size, 0);
+  for (const table of Object.values(backend._tables)) {
+    for (const row of table.values()) assert.ok(!/zulu|linked|una again/.test(JSON.stringify(row)));
+  }
+  tick(16 * 60e3);
+});
+
+test('deactivating an account takes it off every list and touches nobody else; the same person can reactivate it', { skip: remote && 'local only' }, async () => {
+  tick(16 * 60e3);
+  const fresh = () => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+  const pk = (codename) => {
+    const [encPriv, sigPriv] = [randomBytes(32), randomBytes(32)];
+    return { codename, encPriv, sigPriv, encPub: x25519.getPublicKey(encPriv), sigPub: ed25519.getPublicKey(sigPriv) };
+  };
+  const join = async (inviter, name, opts) => {
+    const who = pk(name);
+    await client.enroll(who, { invite: (await client.createInvite(inviter, opts)).code });
+    return who;
+  };
+  const namesOf = async (who) => (await client.whoami(who)).contacts.map((c) => c.codename);
+  // the longest username there is, so the record is as long as records get
+  const mid = 'mid'.padEnd(24, '-zulu');
+  const top = await join(chief, 'top-zulu');
+  const middle = await join(top, mid);
+  const low = await join(middle, 'low-zulu');
+  const lower = await join(low, 'lower-zulu');
+  const helper = await join(middle, 'helper-zulu', { kind: 'agent' });
+  const lowHelper = await join(low, 'lowbot-zulu', { kind: 'agent' });
+  const open = await client.createInvite(middle);
+  const lowOpen = await client.createInvite(low);
+  const toMid = await client.sendDrop(top, { to: mid, plaintext: 'to the middle' });
+  const fromMid = await client.sendDrop(middle, { to: 'low-zulu', plaintext: 'from the middle' });
+  const apart = await client.sendDrop(low, { to: 'lower-zulu', plaintext: 'nothing to do with the middle' });
+  const accounts = backend._tables.operatives.size;
+
+  assert.deepEqual(await client.call(middle, '/account/deactivate'), { codename: mid, deactivated: true });
+  // gone from every list it was on, with its messages, its open invitation and the AI agent it set up
+  assert.deepEqual(await namesOf(top), [names.chief]);
+  assert.deepEqual(await namesOf(low), ['lowbot-zulu', 'lower-zulu']);
+  assert.deepEqual([storedDrop(toMid.dropId), storedDrop(fromMid.dropId)], [null, null]);
+  assert.equal((await client.receipts(top)).sent.length, 0);
+  assert.deepEqual((await client.whoami(low)).waiting, []);
+  await rejects(client.enroll(pk('late-zulu'), { invite: open.code }), 403, 'invalid_invite');
+  await rejects(client.acceptInvite(top, open.code), 403, 'invalid_invite');
+  await rejects(client.whoami(helper), 401, 'unauthorized');
+  assert.equal(idOf('helper-zulu'), undefined);
+  assert.equal(backend._tables.operatives.size, accounts - 1, 'the agent it set up is the only account deleted');
+  // nobody else lost anything: the people it invited, the people they invited, their agents, messages and invitations
+  for (const who of [top, low, lower, lowHelper]) assert.equal((await client.whoami(who)).codename, who.codename);
+  assert.equal((await client.whoami(low)).can_invite, true);
+  assert.equal((await client.checkInvite(lowOpen.code)).valid, true);
+  assert.equal((await client.readDrop(lower, apart.dropId)).plaintext, 'nothing to do with the middle');
+  await client.burnDrop(lower, apart.dropId);
+  const viaAgent = await client.sendDrop(low, { to: 'lowbot-zulu', plaintext: 'agent of someone else' });
+  assert.equal((await client.readDrop(lowHelper, viaAgent.dropId)).plaintext, 'agent of someone else');
+  await client.burnDrop(lowHelper, viaAgent.dropId);
+  // nobody can write to it, look it up or connect with it
+  await rejects(client.call(top, '/drops/create', { to: mid }), 404, 'no_such_contact');
+  await rejects(client.removeContact(top, mid), 404, 'no_such_contact');
+
+  // the account itself is told it is deactivated, by the right keys only, and may do nothing else
+  assert.deepEqual(Object.keys(await client.call(middle, '/whoami')).sort(), ['codename', 'deactivated', 'kind', 'server_time']);
+  const dormantView = await client.whoami(middle);
+  assert.deepEqual([dormantView.deactivated, dormantView.contacts, dormantView.waiting], [true, [], []]);
+  for (const [route, body] of [['/invites/create', {}], ['/invites/list', {}], ['/receipts', {}], ['/drops/create', { to: 'top-zulu' }],
+    ['/contacts/remove', { codename: 'top-zulu' }], ['/invites/accept', { invite: lowOpen.code }], ['/invites/open', { invite: lowOpen.code }], ['/pin/eval-own', {}]]) {
+    await rejects(client.call(middle, route, body), 403, 'deactivated');
+  }
+  const spare = pk('spare-zulu');
+  await rejects(client.rotateKeys(middle, spare), 403, 'deactivated');
+  const wrongKeys = { ...pk(mid) };
+  await rejects(client.whoami(wrongKeys), 401, 'unauthorized'); // a stranger cannot tell a deactivated account from none
+  await rejects(client.call(wrongKeys, '/account/reactivate'), 401, 'unauthorized');
+  tick(16 * 60e3);
+  // the username stays taken
+  await rejects(client.enroll(pk(mid), { invite: (await client.createInvite(top)).code }), 409, 'codename_taken');
+  // in the database it is a row like any other
+  assert.equal(storedOperative(idOf(mid)).off, true);
+  assert.equal(new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length)).size, 1, 'a deactivated account seals to the same length as any other');
+  for (const table of Object.values(backend._tables)) {
+    for (const row of table.values()) assert.ok(!/zulu|deactivated|"off"/.test(JSON.stringify(row)));
+  }
+  // asking again changes nothing
+  assert.deepEqual(await client.call(middle, '/account/deactivate'), { codename: mid, deactivated: true });
+
+  // reactivating: the same keys, the same username, and nobody on the list until someone sends an invitation
+  assert.deepEqual(await client.call(middle, '/account/reactivate'), { codename: mid, reactivated: true });
+  const back = await client.whoami(middle);
+  assert.deepEqual([back.deactivated, back.contacts, back.waiting, back.can_invite], [undefined, [], [], true]);
+  assert.deepEqual(back.circle, { max: 3, used: 0 });
+  assert.equal(storedOperative(idOf(mid)).off, undefined);
+  assert.deepEqual(await namesOf(top), [names.chief], 'earlier connections do not come back by themselves');
+  assert.deepEqual(await client.call(middle, '/account/reactivate'), { codename: mid, reactivated: true });
+  assert.deepEqual(await client.acceptInvite(middle, lowOpen.code), { connected: 'low-zulu' });
+  assert.deepEqual(await namesOf(middle), ['low-zulu']);
+  const hello = await client.sendDrop(middle, { to: 'low-zulu', plaintext: 'back again' });
+  assert.equal((await client.readDrop(low, hello.dropId)).plaintext, 'back again');
+  await client.burnDrop(low, hello.dropId);
+
+  // someone joining, or connecting, with its invitation just as it deactivates does not end up tied to it
+  const racing = await client.createInvite(middle);
+  const realInsert = backend.insertChannel;
+  let reached; let release;
+  const atTie = new Promise((r) => { reached = r; });
+  const held = new Promise((r) => { release = r; });
+  backend.insertChannel = async (...args) => { backend.insertChannel = realInsert; reached(); await held; return realInsert(...args); };
+  const joining = fresh().enroll(pk('racer-zulu'), { invite: racing.code }).then(() => 'joined', (e) => e.code);
+  await atTie;
+  await fresh().call(middle, '/account/deactivate');
+  release();
+  assert.equal(await joining, 'invalid_invite');
+  assert.equal(idOf('racer-zulu'), undefined);
+  await client.call(middle, '/account/reactivate');
+  const racing2 = await client.createInvite(middle);
+  let reached2; let release2;
+  const atTie2 = new Promise((r) => { reached2 = r; });
+  const held2 = new Promise((r) => { release2 = r; });
+  backend.insertChannel = async (...args) => { backend.insertChannel = realInsert; reached2(); await held2; return realInsert(...args); };
+  const connecting = fresh().acceptInvite(top, racing2.code).then(() => 'connected', (e) => e.code);
+  await atTie2;
+  await fresh().call(middle, '/account/deactivate');
+  release2();
+  assert.equal(await connecting, 'invalid_invite');
+  assert.deepEqual(await namesOf(top), [names.chief]);
+  assert.equal([...backend._tables.channels.values()].filter((c) => [c.a, c.b].includes(idOf(mid))).length, 0, 'a deactivated account is tied to nobody');
+
+  // a deactivation that fails half way leaves the account deactivated; asking again, or coming back, finishes it
+  await client.call(middle, '/account/reactivate');
+  await client.acceptInvite(middle, (await client.createInvite(top)).code);
+  // (its record is made to look like one from before: two more fields that nothing reads. The mark must not make it seal any longer.)
+  const midRow = backend._tables.operatives.get(idOf(mid));
+  const { id: _midId, ...midRecord } = { ...storedOperative(idOf(mid)) };
+  midRow.sealed = vault.seal('operative', idOf(mid), { ...midRecord, phone_e164: null, created_at: '2026-11-01T10:00:00.000Z' });
+  const leftover = await client.sendDrop(middle, { to: 'top-zulu', plaintext: 'from an account about to go' });
+  const realClear = backend.removeChannelsOf;
+  backend.removeChannelsOf = async () => { backend.removeChannelsOf = realClear; throw new Error('database hiccup'); };
+  await rejects(client.call(middle, '/account/deactivate'), 500);
+  assert.equal((await client.whoami(middle)).deactivated, true);
+  assert.equal(new Set([...backend._tables.operatives.values()].map((row) => row.sealed.length)).size, 1, 'an older record seals to the same length when deactivated');
+  await rejects(client.call(top, '/drops/open', { drop_id: leftover.dropId }), 404, 'not_found');
+  assert.deepEqual(await namesOf(top), [names.chief], 'already off every list, even with its tie still on file');
+  await rejects(client.call(top, '/drops/create', { to: mid }), 404, 'no_such_contact');
+  await client.call(middle, '/account/reactivate');
+  assert.deepEqual(await namesOf(middle), [], 'what the failed deactivation left behind did not come back with the account');
+  assert.deepEqual(await namesOf(top), [names.chief]);
+
+  await purge('top-zulu', mid, 'low-zulu', 'lower-zulu', 'lowbot-zulu');
+  assert.equal(backend._tables.invites.size, 0);
+  tick(16 * 60e3);
+
+  // the admin can deactivate too: every other account carries on, and the admin comes back as the admin
+  const organizer = await join(chief, 'org-zulu', { grant: 'handler' });
+  const member = await join(organizer, 'member-zulu');
+  const everyone = backend._tables.operatives.size;
+  await client.call(chief, '/account/deactivate');
+  assert.equal(backend._tables.operatives.size, everyone);
+  assert.deepEqual(await namesOf(organizer), ['member-zulu']);
+  assert.deepEqual(await namesOf(member), ['org-zulu']);
+  assert.equal((await client.whoami(organizer)).can_invite, true);
+  await rejects(client.enroll(pk('usurper-zulu'), { invite: founderInvite }), 403, 'invalid_invite');
+  await client.call(chief, '/account/reactivate');
+  const chiefBack = await client.whoami(chief);
+  assert.deepEqual([chiefBack.role, chiefBack.contacts, chiefBack.members], ['admin', [], []]);
+  await purge('org-zulu', 'member-zulu');
 });
