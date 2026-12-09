@@ -20,6 +20,8 @@ const browser = await chromium.launch();
 const problems = [];
 async function phone(name) {
   const ctx = await browser.newContext({ ...devices['iPhone 14'], permissions: ['clipboard-read', 'clipboard-write'] });
+  // (an iPhone has a share sheet; the test browser has none, so stand one in that remembers what it was given)
+  await ctx.addInitScript(() => { navigator.share = async (data) => { window.__shared = data; }; });
   const page = await ctx.newPage();
   page.on('console', (m) => { if (['error', 'warning'].includes(m.type())) problems.push(`${name} console ${m.type()}: ${m.text()}`); });
   page.on('pageerror', (e) => problems.push(`${name} pageerror: ${e.message}`));
@@ -192,12 +194,15 @@ try {
   assert.ok(notice.endsWith(`\n${url}`));
   assert.ok(!notice.includes('D3D1.') && !notice.includes('boathouse') && !notice.includes('#'));
   // one tap opens Messages with all of it already typed in
-  const sms = await chief.page.getByRole('link', { name: 'Tell them by text' }).getAttribute('href');
+  const sms = await chief.page.getByRole('link', { name: 'Text', exact: true }).getAttribute('href');
   assert.equal(sms, `sms:&body=${encodeURIComponent(notice)}`);
+  // the screen is a confirmation: two small ways to tell them, what they will be told, and Done
+  assert.deepEqual(await chief.page.locator('.screen .btn').allInnerTexts(), ['Text', 'Share', 'Done']);
+  await click(chief.page, 'Share');
+  assert.deepEqual(await chief.page.evaluate(() => window.__shared), { text: notice }, 'sharing hands over the same words, and nothing else');
   await snap(chief.page, '08-sent');
-  await click(chief.page, 'Copy');
-  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), notice, 'copy button copies the notice');
   await click(chief.page, 'Done');
+  await home(chief.page).waitFor();
 
   // --- asset taps the link in the text: it is just the app. Sign in, and the
   // message is there on the list, saying who it is from and when.

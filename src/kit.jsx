@@ -86,11 +86,11 @@ export function PasteButton({ onPaste }) {
   );
 }
 
-export function Btn({ children, kind = 'primary', busy = false, disabled = false, onClick, wide = true }) {
+export function Btn({ children, kind = 'primary', busy = false, disabled = false, onClick, wide = true, compact = false }) {
   return (
     <button
       type="button"
-      class={`btn btn-${kind} ${wide ? 'btn-wide' : ''}`}
+      class={`btn btn-${kind} ${wide ? 'btn-wide' : ''} ${compact ? 'btn-compact' : ''}`}
       disabled={disabled || busy}
       aria-busy={busy}
       onClick={onClick}
@@ -104,11 +104,11 @@ export function Btn({ children, kind = 'primary', busy = false, disabled = false
  * Opens the phone's Messages app with `text` already typed in, ready to send.
  * A plain link (not script), so it works under the strict content policy.
  */
-export function TextButton({ text, children = 'Send by text', kind = 'primary' }) {
+export function TextButton({ text, children = 'Send by text', kind = 'primary', compact = false }) {
   // iOS wants "sms:&body=", everything else "sms:?body=".
   const apple = /iPhone|iPad|iPod|Macintosh/.test(navigator.userAgent);
   return (
-    <a class={`btn btn-${kind} btn-wide`} href={`sms:${apple ? '&' : '?'}body=${encodeURIComponent(text)}`}>
+    <a class={`btn btn-${kind} btn-wide ${compact ? 'btn-compact' : ''}`} href={`sms:${apple ? '&' : '?'}body=${encodeURIComponent(text)}`}>
       {children}
     </a>
   );

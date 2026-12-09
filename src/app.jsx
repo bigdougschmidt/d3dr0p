@@ -1029,20 +1029,22 @@ function Sealed({ session, go, drop }) {
   return (
     <section class="screen">
       <h1 class="title">Message sent</h1>
-      <p class="lede">It is waiting for {drop.to} in D3Dr0p. Text them so they know to look.</p>
-      <TextButton text={text}>Tell them by text</TextButton>
-      <div class="split">
-        <CopyButton text={text} kind="secondary">Copy</CopyButton>
-        {canShare && (
-          <Btn kind="secondary" onClick={() => navigator.share({ text }).catch(() => {})}>Share…</Btn>
-        )}
+      <p class="lede">It is waiting for {drop.to} in D3Dr0p.</p>
+      <div class="group">
+        <h2 class="section">Let {drop.to} know</h2>
+        <div class="split">
+          <TextButton text={text} kind="secondary" compact>Text</TextButton>
+          {canShare && (
+            <Btn kind="secondary" compact onClick={() => navigator.share({ text }).catch(() => {})}>Share</Btn>
+          )}
+        </div>
+        <pre class="linkbox" aria-label="What the text or share will say">{text}</pre>
+        <p class="hint">
+          It says only that there is a message, never what you wrote. If the message is not read
+          within {until(drop.expiresAt)}, it deletes itself.
+        </p>
       </div>
-      <pre class="linkbox" aria-label="What the text will say">{text}</pre>
-      <p class="hint">
-        The text says only that there is a message, never what it says. What you wrote is no longer on this device.
-        If the message is not read within {until(drop.expiresAt)}, it deletes itself. The Messages screen shows when it is read.
-      </p>
-      <Btn kind="secondary" onClick={() => go('home')}>Done</Btn>
+      <Btn onClick={() => go('home')}>Done</Btn>
     </section>
   );
 }
