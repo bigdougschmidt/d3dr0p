@@ -16,8 +16,31 @@ export class ApiError extends Error {
   }
 }
 
-export function createClient({ baseUrl = '', fetchImpl } = {}) {
-  const doFetch = fetchImpl ?? ((...a) => globalThis.fetch(...a));
+/** How long a request may go unanswered before the client gives up on it. */
+export const REQUEST_TIMEOUT_MS = 15 * 1000;
+/** No answer from the server itself: the network failed, the wait ran out, or something in front of the server answered for it. */
+const noAnswer = (e) => !(e instanceof ApiError) || [502, 503, 504].includes(e.status);
+
+export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  const rawFetch = fetchImpl ?? ((...a) => globalThis.fetch(...a));
+  // Every request has a time limit. A request the server never answers would
+  // otherwise leave its screen waiting for good, and hold up every request
+  // queued behind it. Running out of time reads like any lost connection.
+  const doFetch = (url, init, limit = timeoutMs) => {
+    const stop = typeof AbortController === 'function' ? new AbortController() : null;
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => { reject(new TypeError('The server did not answer in time.')); stop?.abort(); }, limit);
+    });
+    // (the whole answer is read inside the time limit, so one that stalls half way is given up on as well)
+    const answer = Promise.resolve().then(async () => {
+      const res = await rawFetch(url, stop ? { ...init, signal: stop.signal } : init);
+      const text = await res.text();
+      return { ok: res.ok, status: res.status, json: async () => JSON.parse(text) };
+    });
+    answer.catch(() => {}); // (an answer that fails after the wait ran out has nobody listening)
+    return Promise.race([answer, late]).finally(() => clearTimeout(timer));
+  };
   const root = `${baseUrl.replace(/\/+$/, '')}/api/v1`;
   let clockOffset = null; // server time minus local time, ms
   let station = null; // public id of this station; signatures are bound to it
@@ -52,7 +75,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
     return result;
   }
 
-  async function send(identity, route, payload, { keepalive = false, retried = false, ticket } = {}) {
+  async function send(identity, route, payload, { keepalive = false, retried = false, ticket, patience = 1 } = {}) {
     if (clockOffset === null) await health();
     // Keys that have been wiped (signed out while this request was waiting its
     // turn) would only produce a bad signature, and the station counts those
@@ -75,13 +98,13 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         ...(ticket ? { 'x-d3-ticket': ticket } : {}),
       },
       body,
-    });
+    }, timeoutMs * patience);
     try {
       return await parse(res);
     } catch (e) {
       if (e instanceof ApiError && e.code === 'clock_skew' && !retried) {
         clockOffset = null;
-        return send(identity, route, payload, { keepalive, retried: true, ticket });
+        return send(identity, route, payload, { keepalive, retried: true, ticket, patience });
       }
       throw e;
     }
@@ -202,7 +225,9 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       const { enc_pub, sig_pub } = publicIdentity(next);
       return call(identity, '/identity/rotate', {
         enc_pub, sig_pub, ts, proof: signRotation(next, { station, ts }), ...(tag ? { tag, epoch } : {}),
-      }, { ticket });
+        // A key change is waited for as long as the server would still accept
+        // it: giving up sooner could report as failed a change that then goes through.
+      }, { ticket, patience: 4 });
     },
 
     /**
@@ -217,9 +242,13 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
       if (size === 0) throw new Error('Nothing to encrypt.');
       if (size > MAX_MESSAGE_BYTES) throw new Error('That message is too long.');
       const recipient = await contactFor(identity, to, contacts);
-      const drop = await call(identity, '/drops/create', {
+      const reserve = () => call(identity, '/drops/create', {
         to: recipient.codename, ttl_seconds: ttlSeconds, to_enc_pub: recipient.enc_pub,
       });
+      // No answer is not a no. Nothing of the message has left this device
+      // yet, so asking once more is safe: at worst an empty reservation is
+      // left behind, which holds nothing and expires by itself.
+      const drop = await reserve().catch((e) => { if (!noAnswer(e) || identity?.wiped) throw e; return reserve(); });
       const takeBack = () => call(identity, '/drops/recall', { drop_id: drop.drop_id });
       let envelope;
       try {
@@ -237,7 +266,7 @@ export function createClient({ baseUrl = '', fetchImpl } = {}) {
         // No answer is not a no: the message may be there. Handing the same
         // text in again is harmless, so ask once more before giving up.
         let failure = first;
-        if (!(first instanceof ApiError)) {
+        if (noAnswer(first)) {
           try { await handIn(); failure = null; } catch (e) { failure = e; }
         }
         if (failure) {

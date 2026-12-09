@@ -325,6 +325,34 @@ test('a message is handed in once, by its sender, and is not there to read until
     assert.equal(stub.burn_method, 'recalled_by_sender');
     assert.equal(stub.body, null);
 
+    // The server never answers the request that starts a send (the worker
+    // that took it was being replaced, say). The client gives up waiting and
+    // asks once more; the message goes, and nothing else is held up.
+    const silentOnce = (route, times = 1) => {
+      let left = times;
+      return createClient({
+        baseUrl: 'http://station.test',
+        timeoutMs: 80,
+        fetchImpl: (url, init) => (String(url).endsWith(route) && left-- > 0 ? new Promise(() => {}) : handler(new Request(url, init))),
+      });
+    };
+    const afterSilence = await silentOnce('/drops/create').sendDrop(chief, { to: names.asset, plaintext: 'after a silence', contacts });
+    assert.equal((await client.readDrop(asset, afterSilence.dropId)).plaintext, 'after a silence');
+    await client.burnDrop(asset, afterSilence.dropId);
+    const handedInTwice = await silentOnce('/drops/deposit').sendDrop(chief, { to: names.asset, plaintext: 'silence at the hand-in', contacts });
+    assert.equal((await client.readDrop(asset, handedInTwice.dropId)).plaintext, 'silence at the hand-in');
+    await client.burnDrop(asset, handedInTwice.dropId);
+    // silence both times: the send fails like a lost connection instead of waiting for good
+    const dropsBefore = backend._tables.drops.size;
+    await assert.rejects(silentOnce('/drops/create', 2).sendDrop(chief, { to: names.asset, plaintext: 'never leaves', contacts }), TypeError);
+    assert.equal(backend._tables.drops.size, dropsBefore);
+    // any request that gets no answer fails in time, and the next one in line still goes
+    const mute = silentOnce('/receipts');
+    const stuck = mute.call(chief, '/receipts').then(() => 'answered', (e) => e.constructor.name);
+    const next = mute.whoami(chief);
+    assert.equal(await stuck, 'TypeError');
+    assert.equal((await next).codename, names.chief);
+
     // The answer to the hand-in is lost, though the message arrived. Asked
     // again (the same text is the same answer), and the message is sent.
     const through = (after) => createClient({
