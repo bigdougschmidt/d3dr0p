@@ -17,7 +17,7 @@ const AWAY_LOCK_MS = 2 * 60 * 1000;
 const FORGET_IDLE_MS = 2 * 60 * 1000; // a typed but unused PIN or passphrase is cleared after this
 const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
-const SENT_SCREEN_MS = 10 * 1000; // how long the "Message sent" confirmation stays before going back
+const SENT_SCREEN_MS = 60 * 1000; // how long the "Message sent" confirmation stays before going back
 const MAX_CHARS = 1000;
 const PUBLIC_VIEWS = ['gate', 'enlist'];
 /** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
@@ -1107,7 +1107,7 @@ function Sealed({ session, go, drop }) {
           within {until(drop.expiresAt)}, it deletes itself.
         </p>
       </div>
-      <p class="hint">This screen closes by itself after 10 seconds.</p>
+      <p class="hint">This screen closes by itself after 1 minute.</p>
       <Btn onClick={() => go('home')}>Done</Btn>
     </section>
   );

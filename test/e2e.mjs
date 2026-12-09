@@ -249,11 +249,11 @@ try {
   await field(asset.page, 'Your message').fill('Understood. Blue folder, 9pm.');
   await click(asset.page, 'Send message');
   await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
-  // the confirmation does not need a tap: it goes back to the Messages screen by itself after 10 seconds
-  await asset.page.getByText('This screen closes by itself after 10 seconds.').waitFor();
+  // the confirmation does not need a tap: it goes back to the Messages screen by itself after a minute
+  await asset.page.getByText('This screen closes by itself after 1 minute.').waitFor();
   const sentAt = Date.now();
-  await home(asset.page).waitFor({ timeout: 15_000 });
-  assert.ok(Date.now() - sentAt > 8_000, 'not before its time');
+  await home(asset.page).waitFor({ timeout: 70_000 });
+  assert.ok(Date.now() - sentAt > 55_000, 'not before its time');
   // the message that was read and deleted is not on the list any more
   assert.equal(await asset.page.locator('.waiting').count(), 0);
 
