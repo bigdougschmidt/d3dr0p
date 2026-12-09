@@ -9,12 +9,14 @@
 import {
   CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, isSoundKemPub, b64u, randomBytes,
   ENVELOPE_PREFIX, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY,
-  randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate,
+  randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate, relayOpen, relayPublic,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
 import { getTransport } from './transports.js';
 
 const MAX_BODY = 16 * 1024;
+const MAX_SEALED = MAX_BODY + 4096; // a request wrapped for the relay: its headers, padding and seal on top
+const MAX_SEEN_SEALS = 20000; // wrapped requests remembered at a time (each for 75 seconds)
 const CLOCK_PAST_MS = 60 * 1000; // how old a signed request may be
 const CLOCK_FUTURE_MS = 15 * 1000; // how far ahead its clock may run
 const BURN_AFTER_OPEN_MS = 10 * 60 * 1000;
@@ -96,8 +98,8 @@ const json = (status, data) =>
 const iso = (t) => (t == null ? null : new Date(t).toISOString());
 
 /** Read the request body, giving up as soon as it exceeds the limit (even without a content-length). */
-async function readBody(req) {
-  if (!req.body) return '';
+async function readBytes(req, limit) {
+  if (!req.body) return new Uint8Array(0);
   const reader = req.body.getReader();
   const chunks = [];
   let size = 0;
@@ -105,14 +107,15 @@ async function readBody(req) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.length;
-    if (size > MAX_BODY) {
+    if (size > limit) {
       await reader.cancel().catch(() => {});
       throw new HttpError(413, 'too_large', 'Request body too large.');
     }
     chunks.push(value);
   }
-  return new TextDecoder().decode(concat(...chunks));
+  return concat(...chunks);
 }
+const readBody = async (req) => new TextDecoder().decode(await readBytes(req, MAX_BODY));
 
 function sameSecret(a, b) {
   const x = sha256hex(String(a));
@@ -135,6 +138,10 @@ export function createHandler({
   // Public identifier of this station. Clients sign it into every request, so
   // a request captured here is useless against any other station.
   const stationId = vault ? vault.index('station', 'id').slice(0, 16) : null;
+  // The key requests are wrapped for on their way through the relay (see
+  // "sealed requests" in core/crypto.js). Its public half is given out by /health.
+  const relayPriv = vault ? vault.secret('relay', 'x25519') : null;
+  const relayKey = relayPriv ? relayPublic(relayPriv) : null;
   // The founder's row id: fixed for this station (so the founder invitation
   // can only ever be claimed once) but unpredictable without the master key.
   const founderId = vault ? vault.rowId('operative', 'founder') : null;
@@ -143,6 +150,7 @@ export function createHandler({
   // a server-checked PIN before the account exists (see /pin/eval).
   const accountIdFor = (inviteIx) => vault.rowId('operative-invited', inviteIx);
   const seenNonces = new Map(); // signature -> expiry; best-effort replay guard within one instance
+  const seenSeals = new Map(); // one-time key of a wrapped request -> expiry; likewise
   let lastSweep = 0;
 
   // ---- encrypted records ---------------------------------------------------
@@ -1283,6 +1291,28 @@ export function createHandler({
     });
   }
 
+  /** One request to one route, whichever way it arrived. Always resolves to a response. */
+  async function answer(req, route) {
+    try {
+      if (!vault) throw new HttpError(503, 'not_configured', 'This service has no master key yet.');
+      if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Use POST.');
+      const fn = Object.hasOwn(routes, route) ? routes[route] : null;
+      if (!fn) throw new HttpError(404, 'no_route', 'Unknown endpoint.');
+      if (Number(req.headers.get('content-length') ?? 0) > MAX_BODY) throw new HttpError(413, 'too_large', 'Request body too large.');
+      const bodyText = await readBody(req);
+      let body;
+      try { body = bodyText ? JSON.parse(bodyText) : {}; } catch { throw new HttpError(400, 'bad_request', 'Body must be JSON.'); }
+      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
+        throw new HttpError(400, 'bad_request', 'Body must be a JSON object.');
+      }
+      return await fn(req, route, bodyText, body);
+    } catch (e) {
+      if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...e.extra });
+      console.error('d3dr0p internal error:', e?.message ?? e);
+      return json(500, { error: 'internal', message: 'The station is having trouble. Try again.' });
+    }
+  }
+
   return async function handle(req) {
     try {
       const { pathname } = new URL(req.url);
@@ -1292,7 +1322,7 @@ export function createHandler({
       const route = at === -1 ? '' : pathname.slice(at + 3);
       if (route === '/health') {
         return json(200, {
-          ok: Boolean(vault), service: 'd3dr0p', api: 'v1', station: stationId, transport: carrier.name, time: iso(now()),
+          ok: Boolean(vault), service: 'd3dr0p', api: 'v1', station: stationId, relay: relayKey, transport: carrier.name, time: iso(now()),
         });
       }
       if (!vault) throw new HttpError(503, 'not_configured', 'This service has no master key yet.');
@@ -1307,16 +1337,37 @@ export function createHandler({
         }
         return json(200, { ok: true });
       }
-      const fn = Object.hasOwn(routes, route) ? routes[route] : null;
-      if (!fn) throw new HttpError(404, 'no_route', 'Unknown endpoint.');
-      if (Number(req.headers.get('content-length') ?? 0) > MAX_BODY) throw new HttpError(413, 'too_large', 'Request body too large.');
-      const bodyText = await readBody(req);
-      let body;
-      try { body = bodyText ? JSON.parse(bodyText) : {}; } catch { throw new HttpError(400, 'bad_request', 'Body must be JSON.'); }
-      if (body === null || typeof body !== 'object' || Array.isArray(body)) {
-        throw new HttpError(400, 'bad_request', 'Body must be a JSON object.');
+      if (route === '/sealed') {
+        // A request wrapped for this server, so that whatever passed it on
+        // could read neither it nor the answer. Inside is an ordinary request
+        // to one of the routes above, answered exactly as if it had come in
+        // the open; the answer, its status included, goes back wrapped.
+        // Only as the kind of request a web page cannot make another site's
+        // visitors send without that site being asked first (and it never is):
+        // inside, nothing more is known about where a request came from.
+        if (!/^application\/octet-stream\s*(;|$)/i.test(req.headers.get('content-type') ?? '')) {
+          throw new HttpError(415, 'unsupported_media_type', 'Wrapped requests are sent as application/octet-stream.');
+        }
+        if (Number(req.headers.get('content-length') ?? 0) > MAX_SEALED) throw new HttpError(413, 'too_large', 'Request body too large.');
+        let inner;
+        try { inner = relayOpen(relayPriv, await readBytes(req, MAX_SEALED)); } catch (e) {
+          if (e instanceof HttpError) throw e;
+          throw new HttpError(400, 'bad_seal', 'This request was not wrapped for this server.');
+        }
+        // The same wrapped request is answered once (as far as one instance
+        // can tell): whatever passes requests on gains nothing by sending one twice.
+        for (const [k, exp] of seenSeals) if (exp <= now()) seenSeals.delete(k);
+        if (seenSeals.has(inner.once)) throw new HttpError(409, 'seal_used', 'This request was already answered.');
+        if (seenSeals.size < MAX_SEEN_SEALS) seenSeals.set(inner.once, now() + CLOCK_PAST_MS + CLOCK_FUTURE_MS);
+        const res = await answer(new Request('http://sealed.invalid/v1/', {
+          method: 'POST', headers: { ...inner.headers, 'content-type': 'application/json' }, body: inner.body,
+        }), inner.route);
+        return new Response(inner.seal(res.status, await res.text()), {
+          status: 200,
+          headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
+        });
       }
-      return await fn(req, route, bodyText, body);
+      return await answer(req, route);
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...e.extra });
       console.error('d3dr0p internal error:', e?.message ?? e);

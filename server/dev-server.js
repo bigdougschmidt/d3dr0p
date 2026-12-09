@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHandler } from './handler.js';
 import { createMemoryBackend } from './backend-memory.js';
+import { createRelay } from './relay.js';
 import { randomToken } from '../core/crypto.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -22,6 +23,8 @@ export async function startDevServer({ port = 0, now, masterSecret = randomToken
   const backend = createMemoryBackend();
   const founderInvite = randomToken(18);
   const handler = createHandler({ backend, masterSecret, founderInvite, now });
+  // As in production, requests reach the API through the relay, which hands on nothing of the caller.
+  const relay = createRelay({ upstream: 'http://api.internal/v1', fetchImpl: (url, init) => handler(new Request(url, init)) });
   const vercel = JSON.parse(readFileSync(path.join(root, 'vercel.json'), 'utf8'));
   const globalHeaders = Object.fromEntries(
     (vercel.headers ?? []).filter((h) => h.source === '/(.*)').flatMap((h) => h.headers.map((x) => [x.key, x.value])),
@@ -38,9 +41,9 @@ export async function startDevServer({ port = 0, now, masterSecret = randomToken
           headers: req.headers,
           body: ['GET', 'HEAD'].includes(req.method) ? undefined : Buffer.concat(chunks),
         });
-        const out = await handler(request);
+        const out = await relay(request);
         res.writeHead(out.status, Object.fromEntries(out.headers));
-        res.end(await out.text());
+        res.end(Buffer.from(await out.arrayBuffer()));
         return;
       }
       let file = path.join(dist, path.normalize(url.pathname));

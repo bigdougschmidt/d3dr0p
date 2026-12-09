@@ -4,7 +4,7 @@
 import {
   b64u, randomBytes, signRequest, signRotation, publicIdentity, sealDrop, openDrop, parseEnvelope,
   fragmentFingerprint, keyFingerprint, normalizeCodename, utf8, MAX_MESSAGE_BYTES, DROP_ID_RE, ENVELOPE_PREFIX,
-  pinTag, pinBlind, pinFinalize, deriveIdentityFromPasskeyAndStation,
+  pinTag, pinBlind, pinFinalize, deriveIdentityFromPasskeyAndStation, relaySeal,
 } from './crypto.js';
 
 export class ApiError extends Error {
@@ -21,8 +21,74 @@ export const REQUEST_TIMEOUT_MS = 15 * 1000;
 /** No answer from the server itself: the network failed, the wait ran out, or something in front of the server answered for it. */
 const noAnswer = (e) => !(e instanceof ApiError) || [502, 503, 504].includes(e.status);
 
-export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+/**
+ * How requests travel: wrapped for the server, so that the relay they pass
+ * through (the site's own host, which hands them on without the caller's
+ * internet address) can read neither the request nor the answer. Returns a
+ * function used like fetch, with the ordinary address and headers of each
+ * route; what goes over the wire is one kind of request, to one address.
+ * Only GET /health goes in the open: it is how the server's key is learned.
+ *
+ * `relayKey`: the server's key, when the caller already knows it (an agent
+ * that remembers it from when it was set up). It is then never taken from
+ * /health, so a relay cannot hand out a key of its own to read what passes.
+ */
+export function sealedTransport({ baseUrl = '', fetchImpl, relayKey } = {}) {
   const rawFetch = fetchImpl ?? ((...a) => globalThis.fetch(...a));
+  const root = `${baseUrl.replace(/\/+$/, '')}/api/v1`;
+  const pinned = typeof relayKey === 'string' && relayKey !== '';
+  let key = pinned ? relayKey : null;
+  const learn = async (signal) => {
+    const res = await rawFetch(`${root}/health`, { method: 'GET', cache: 'no-store', signal });
+    const data = await res.json().catch(() => null);
+    if (typeof data?.relay !== 'string') throw new ApiError(503, 'not_configured', 'This station is not open yet.');
+    key = data.relay;
+  };
+  // What a caller is told when no answer of the server's own came back.
+  const failed = () => new Response(JSON.stringify({ error: 'relay_failed', message: 'The server could not be reached. Try again in a moment.' }), {
+    status: 502, headers: { 'content-type': 'application/json; charset=utf-8' },
+  });
+  async function transport(url, init = {}, retried = false) {
+    if ((init.method ?? 'GET') !== 'POST') return rawFetch(url, init);
+    if (!String(url).startsWith(`${root}/`)) throw new Error('Not an address of this server.');
+    if (key === null) await learn(init.signal);
+    const { 'content-type': _type, ...headers } = init.headers ?? {};
+    const sealed = relaySeal(key, { route: String(url).slice(root.length), headers, body: init.body ?? '' });
+    const res = await rawFetch(`${root}/sealed`, {
+      method: 'POST',
+      cache: 'no-store',
+      keepalive: init.keepalive,
+      signal: init.signal,
+      headers: { 'content-type': 'application/octet-stream' },
+      body: sealed.packet,
+    });
+    if (res.status === 200 && /^application\/octet-stream\b/.test(res.headers.get('content-type') ?? '')) {
+      // (bytes that are not the server's answer to this very request are no answer at all)
+      let opened;
+      try { opened = sealed.open(new Uint8Array(await res.arrayBuffer())); } catch { return failed(); }
+      const { status, text } = opened;
+      return new Response([204, 205, 304].includes(status) ? null : text, { status, headers: { 'content-type': 'application/json; charset=utf-8' } });
+    }
+    // Anything else did not come from the server wrapped, so it is never
+    // taken for the server's answer, whatever it says: only the server can
+    // answer a wrapped request, and it wraps what it says. One case is acted
+    // on: "not wrapped for this server" can mean the server's key is not the
+    // one this client learned (it changes only with the server's master
+    // key), so the key is learned again and the request sent once more.
+    if (res.status === 400 && !retried && !pinned) {
+      const why = await res.json().catch(() => null);
+      if (why?.error === 'bad_seal') { key = null; return transport(url, init, true); }
+    }
+    return failed();
+  }
+  /** (the client has just read /health itself: no need to ask twice) */
+  transport.learn = (health) => { if (!pinned && typeof health?.relay === 'string') key = health.relay; };
+  return transport;
+}
+
+export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, timeoutMs = REQUEST_TIMEOUT_MS } = {}) {
+  // (`transport` replaces the wrapped one: tests use it to stand between the client and the server)
+  const rawFetch = transport ?? sealedTransport({ baseUrl, fetchImpl, relayKey });
   // Every request has a time limit. A request the server never answers would
   // otherwise leave its screen waiting for good, and hold up every request
   // queued behind it. Running out of time reads like any lost connection.
@@ -60,6 +126,7 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
     if (!data?.ok || !data.station) throw new ApiError(503, 'not_configured', 'This station is not open yet.');
     clockOffset = Date.parse(data.time) - Date.now();
     station = data.station;
+    rawFetch.learn?.(data);
     return data;
   }
 

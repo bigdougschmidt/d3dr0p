@@ -5,13 +5,14 @@ import assert from 'node:assert/strict';
 import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
 import { createVault } from '../server/vault.js';
-import { createClient, ApiError } from '../core/client.js';
+import { createRelay } from '../server/relay.js';
+import { createClient, sealedTransport, ApiError } from '../core/client.js';
 import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { scryptAsync } from '@noble/hashes/scrypt.js';
 import {
   deriveIdentity, deriveIdentityFromPasskeyAndStation, copyIdentity, wipeIdentity, pinProblem, signRotation, randomBytes, randomToken, parseEnvelope, openDrop, sealDrop,
-  signRequest, b64u, unb64u, publicIdentity, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY, isSoundKemPub, isSoundEncPub, isSoundSigPub, keyFingerprint,
+  signRequest, b64u, unb64u, publicIdentity, relaySeal, relayOpen, relayPublic, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY, isSoundKemPub, isSoundEncPub, isSoundSigPub, keyFingerprint,
 } from '../core/crypto.js';
 
 /** An identity with random keys of all three kinds, made without the slow hash. */
@@ -61,6 +62,10 @@ const raw = (identity, route, body = '{}', { ts = String(clock), nonce = randomT
 const client = remote
   ? createClient({ baseUrl: remote })
   : createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
+// Tests that stand between a client and the server (to lose an answer, to
+// listen in) do so above the wrapping: what they pass on still travels the
+// way every request does, wrapped for the server.
+const overWire = sealedTransport({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) });
 if (!remote) {
   // keep the client's clock in step with the fake server clock
   const realNow = Date.now;
@@ -344,7 +349,7 @@ test('a message is handed in once, by its sender, and is not there to read until
   await client.burnDrop(asset, longest.dropId);
   const failing = createClient({
     baseUrl: 'http://station.test',
-    fetchImpl: (url, init) => (String(url).endsWith('/drops/deposit') ? Promise.reject(new TypeError('offline')) : handler(new Request(url, init))),
+    transport: (url, init) => (String(url).endsWith('/drops/deposit') ? Promise.reject(new TypeError('offline')) : overWire(url, init)),
   });
   if (!remote) {
     const rowsBefore = new Set(backend._tables.drops.keys());
@@ -363,7 +368,7 @@ test('a message is handed in once, by its sender, and is not there to read until
       return createClient({
         baseUrl: 'http://station.test',
         timeoutMs: 80,
-        fetchImpl: (url, init) => (String(url).endsWith(route) && left-- > 0 ? new Promise(() => {}) : handler(new Request(url, init))),
+        transport: (url, init) => (String(url).endsWith(route) && left-- > 0 ? new Promise(() => {}) : overWire(url, init)),
       });
     };
     const afterSilence = await silentOnce('/drops/create').sendDrop(chief, { to: names.asset, plaintext: 'after a silence', contacts });
@@ -402,8 +407,8 @@ test('a message is handed in once, by its sender, and is not there to read until
     // again (the same text is the same answer), and the message is sent.
     const through = (after) => createClient({
       baseUrl: 'http://station.test',
-      fetchImpl: async (url, init) => {
-        const res = await handler(new Request(url, init));
+      transport: async (url, init) => {
+        const res = await overWire(url, init);
         await after(String(url), init);
         return res;
       },
@@ -426,9 +431,9 @@ test('a message is handed in once, by its sender, and is not there to read until
     // Lost, and the connection is gone for the taking back too: nobody knows, and the sender is told exactly that.
     const cutOff = createClient({
       baseUrl: 'http://station.test',
-      fetchImpl: async (url, init) => {
+      transport: async (url, init) => {
         if (String(url).endsWith('/drops/recall')) throw new TypeError('offline');
-        const res = await handler(new Request(url, init));
+        const res = await overWire(url, init);
         if (String(url).endsWith('/drops/deposit')) throw new TypeError('answer lost');
         return res;
       },
@@ -1147,7 +1152,7 @@ test('server-checked PIN: the station takes part in making the keys, counts ever
   // a stranger learns nothing: an unknown username, another passkey and the real thing all get the same kind of answer
   const probe = async (body) => {
     let seen;
-    const spy = createClient({ baseUrl: 'http://station.test', fetchImpl: async (url, init) => { const res = await handler(new Request(url, init)); if (String(url).endsWith('/pin/eval')) seen = { status: res.status, body: await res.clone().json() }; return res; } });
+    const spy = createClient({ baseUrl: 'http://station.test', transport: async (url, init) => { const res = await overWire(url, init); if (String(url).endsWith('/pin/eval')) seen = { status: res.status, body: await res.clone().json() }; return res; } });
     await spy.passkeyIdentity(body.target, body.secret, pin);
     return seen;
   };
@@ -1877,4 +1882,161 @@ test('the list in hand decides who a message is locked for, an out-of-date page 
     assert.equal(sound(respell(key)), false);
   }
   await purge('ria-zulu', 'rob-zulu');
+});
+
+test('the relay hands on nothing of the caller, and cannot read what it hands on', { skip: remote && 'local only' }, async () => {
+  // what the API receives from the relay, whatever the caller sent to the relay
+  const got = [];
+  const relay = createRelay({
+    upstream: 'http://api.internal/v1',
+    fetchImpl: async (url, init) => { got.push({ url, method: init.method, headers: { ...init.headers }, bytes: init.body?.length ?? 0 }); return handler(new Request(url, init)); },
+  });
+  const viaRelay = (url, init) => relay(new Request(url, {
+    ...init,
+    headers: {
+      ...init?.headers,
+      'x-forwarded-for': '203.0.113.7', 'x-real-ip': '203.0.113.7', forwarded: 'for=203.0.113.7', 'cf-connecting-ip': '203.0.113.7',
+      cookie: 'session=abc', authorization: 'Bearer abc', 'user-agent': 'SomeBrowser/1.0', referer: 'https://example.com/a', origin: 'https://example.com',
+      'accept-language': 'nl-NL', 'x-vercel-ip-city': 'Utrecht',
+    },
+  }));
+  const through = createClient({ baseUrl: 'http://site.test', fetchImpl: viaRelay });
+  const [rae, ron] = [freshKeys('rae-zulu'), freshKeys('ron-zulu')];
+  await through.enroll(rae, { invite: (await client.createInvite(chief)).code });
+  await through.enroll(ron, { invite: (await through.createInvite(rae)).code });
+  assert.equal((await through.whoami(rae)).codename, 'rae-zulu');
+  const sent = await through.sendDrop(rae, { to: 'ron-zulu', plaintext: 'through the relay' });
+  assert.equal((await through.readDrop(ron, sent.dropId)).plaintext, 'through the relay');
+  await through.burnDrop(ron, sent.dropId);
+  await purge('rae-zulu', 'ron-zulu');
+  assert.ok(got.length >= 6);
+  for (const seen of got) {
+    assert.ok(Object.keys(seen.headers).every((h) => ['content-type', 'x-d3-codename', 'x-d3-ts', 'x-d3-nonce', 'x-d3-sig', 'x-d3-ticket'].includes(h)), JSON.stringify(seen.headers));
+    assert.ok(!JSON.stringify(seen).includes('203.0.113.7'));
+  }
+  // every request after the first looks the same from where the relay stands: one address, no names, a whole number of kilobytes
+  const wrapped = got.filter((g) => g.method === 'POST');
+  assert.deepEqual([...new Set(wrapped.map((g) => g.url))], ['http://api.internal/v1/sealed']);
+  assert.deepEqual([...new Set(wrapped.map((g) => Object.keys(g.headers).join()))], ['content-type']);
+  assert.ok(wrapped.every((g) => (g.bytes - 48) % 1024 === 0), 'padded');
+  assert.deepEqual(got.filter((g) => g.method === 'GET').map((g) => g.url), ['http://api.internal/v1/health']);
+
+  // what the relay refuses by itself
+  const ask = (path, init) => relay(new Request(`http://site.test${path}`, init));
+  for (const path of ['/api/v1/', '/api/v1/../x', '/api/v1/sealed/../../other', '/api/v1/SEALED', '/api/v2/sealed', '/api/v1/a/b/c/d', '/api/relay?r=https://example.com', '/api/relay?r=%2e%2e/x', `/api/v1/${'a'.repeat(17)}`]) {
+    assert.equal((await ask(path, { method: 'POST', body: '{}' })).status, 404, path);
+  }
+  const before = got.length;
+  assert.equal((await ask('/api/v1/sealed', { method: 'GET' })).status, 405);
+  assert.equal((await ask('/api/v1/sealed', { method: 'PUT', body: 'x' })).status, 405);
+  assert.equal((await ask('/api/v1/sealed', { method: 'POST', body: new Uint8Array(24 * 1024 + 1) })).status, 413);
+  assert.equal(got.length, before, 'none of those reached the API');
+  assert.equal((await ask('/api/relay?r=health', { method: 'GET' })).status, 200, 'the route as the host passes it after its rewrite');
+  // the API being away is said plainly
+  const down = createRelay({ upstream: 'http://api.internal/v1', fetchImpl: async () => { throw new TypeError('fetch failed'); } });
+  const res = await down(new Request('http://site.test/api/v1/health'));
+  assert.deepEqual([res.status, (await res.json()).error], [502, 'relay_failed']);
+
+  // the wrapping itself
+  const priv = randomBytes(32);
+  const pub = relayPublic(priv);
+  const one = relaySeal(pub, { route: '/whoami', headers: { 'x-d3-ts': '1' }, body: '{"a":1}' });
+  const two = relaySeal(pub, { route: '/whoami', headers: { 'x-d3-ts': '1' }, body: '{"a":1}' });
+  assert.notDeepEqual(one.packet.slice(0, 32), two.packet.slice(0, 32), 'a new one-time key for every request');
+  const opened = relayOpen(priv, one.packet);
+  assert.deepEqual([opened.route, opened.headers, opened.body], ['/whoami', { 'x-d3-ts': '1' }, '{"a":1}']);
+  const back = opened.seal(401, '{"error":"unauthorized"}');
+  assert.deepEqual(one.open(back), { status: 401, text: '{"error":"unauthorized"}' });
+  assert.throws(() => two.open(back), 'an answer opens only for the request it answers');
+  // The same request answered twice (a relay can send it on twice): the two
+  // answers are locked differently, so laying one over the other shows nothing.
+  const again = relayOpen(priv, one.packet).seal(401, '{"error":"unauthorized"}');
+  assert.notDeepEqual(again, back);
+  assert.notDeepEqual(again.slice(0, 12), back.slice(0, 12), 'a new nonce for every answer');
+  const overlay = again.slice(12, 60).map((byte, i) => byte ^ back[12 + i]);
+  assert.ok(overlay.some((byte) => byte !== 0), 'the same answer twice does not come out as the same bytes');
+  assert.deepEqual(one.open(again), { status: 401, text: '{"error":"unauthorized"}' });
+  assert.throws(() => one.open(back.slice(0, 20)));
+  // (nothing that could not be put in an HTTP header gets through as one)
+  const sealWith = (headers) => relaySeal(pub, { route: '/whoami', headers }).packet;
+  for (const headers of [{ 'x-d3-ts': 'a\nb' }, { 'x-d3-ts': 'caf\u00e9' }, { 'x-d3-ts': 'x'.repeat(201) }, { 'X-D3-Ts': '1' }, { 'x-d3-ts': 1 }]) {
+    assert.throws(() => relayOpen(priv, sealWith(headers)), JSON.stringify(headers));
+  }
+  assert.throws(() => relayOpen(randomBytes(32), one.packet), 'and a request only for the server it was wrapped for');
+  const bent = Uint8Array.from(one.packet); bent[40] ^= 1;
+  assert.throws(() => relayOpen(priv, bent));
+  assert.throws(() => relayOpen(priv, one.packet.slice(0, -1)));
+  assert.throws(() => relaySeal(b64u(new Uint8Array(32)), { route: '/whoami' }), 'a key that is no key');
+  assert.throws(() => relaySeal(b64u(randomBytes(31)), { route: '/whoami' }));
+
+  // what the server does with a wrapped request that is not right
+  const post = (body, type = 'application/octet-stream') => handler(new Request('http://station.test/api/v1/sealed', { method: 'POST', headers: { 'content-type': type }, body }));
+  for (const body of [new Uint8Array(0), randomBytes(1072), bent, relaySeal(relayPublic(randomBytes(32)), { route: '/whoami' }).packet]) {
+    const refused = await post(body);
+    assert.deepEqual([refused.status, (await refused.json()).error], [400, 'bad_seal']);
+  }
+  assert.equal((await post(new Uint8Array(21 * 1024))).status, 413);
+  const health = await (await handler(new Request('http://station.test/api/v1/health'))).json();
+  // Only as the kind of request another website cannot make its visitors' browsers send.
+  for (const type of ['text/plain', 'application/json', 'application/x-www-form-urlencoded', 'multipart/form-data', '']) {
+    const refused = await post(relaySeal(health.relay, { route: '/whoami' }).packet, type);
+    assert.deepEqual([refused.status, (await refused.json()).error, type], [415, 'unsupported_media_type', type]);
+  }
+  // The same wrapped request is answered once.
+  const twice = relaySeal(health.relay, { route: '/invites/check', body: '{"invite":"nothing-like-an-invite"}' });
+  const first = await post(twice.packet);
+  assert.equal(twice.open(new Uint8Array(await first.arrayBuffer())).status, 403);
+  const second = await post(twice.packet);
+  assert.deepEqual([second.status, (await second.json()).error], [409, 'seal_used']);
+  const inside = async (request) => {
+    const sealed = relaySeal(health.relay, request);
+    const res = await post(sealed.packet);
+    assert.equal(res.status, 200, 'the status of the answer is inside, where the relay cannot see it');
+    return sealed.open(new Uint8Array(await res.arrayBuffer()));
+  };
+  // (a request cannot be wrapped twice, and only routes for requests can be reached this way)
+  for (const route of ['/sealed', '/health', '/sweep', '/nope', '', '__proto__', 'constructor', '/whoami/../enroll']) {
+    assert.deepEqual([(await inside({ route })).status, route], [404, route]);
+  }
+  assert.equal((await inside({ route: '/whoami' })).status, 401, 'a request with no signature is refused as always');
+  assert.equal((await inside({ route: '/whoami', body: 'x'.repeat(17 * 1024) })).status, 413);
+
+  // What comes back unwrapped is never taken for the server's answer.
+  const plain = (status, data, type = 'application/json') => new Response(data === null ? null : JSON.stringify(data), { status, headers: type ? { 'content-type': type } : {} });
+  const direct = (url, init) => handler(new Request(url, init));
+  const lying = (answer) => createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => (init?.method === 'POST' ? answer() : direct(url, init)) });
+  for (const answer of [
+    () => plain(200, { codename: 'chief', contacts: [], waiting: [] }),
+    () => plain(200, { stored: true }),
+    () => plain(201, { drop_id: '0123456789', fragment: 'x' }),
+    () => plain(401, { error: 'unauthorized', message: 'Unknown account or wrong credentials.' }),
+    () => plain(404, { error: 'not_found', message: 'gone' }),
+    () => plain(204, null, ''),
+    () => new Response('<html>hello</html>', { status: 200, headers: { 'content-type': 'text/html' } }),
+    () => new Response(randomBytes(1052), { status: 200, headers: { 'content-type': 'application/octet-stream' } }), // wrapped, but not by the server
+  ]) {
+    await assert.rejects(lying(answer).whoami(chief), (e) => !(e instanceof ApiError) || (e.status === 502 && e.code === 'relay_failed'));
+  }
+  // The key requests are wrapped for: learned from the site, unless the caller already has it.
+  const impostor = relayPublic(randomBytes(32));
+  let posted = 0;
+  const swapping = async (url, init) => {
+    if (String(url).endsWith('/health')) return plain(200, { ...health, relay: impostor });
+    posted++;
+    return direct(url, init);
+  };
+  await assert.rejects(createClient({ baseUrl: 'http://station.test', fetchImpl: swapping }).whoami(chief), 'a key that is not the server\'s gets no answer');
+  assert.equal((await createClient({ baseUrl: 'http://station.test', fetchImpl: swapping, relayKey: health.relay }).whoami(chief)).codename, chief.codename, 'a caller that already has the key never takes another');
+  // (and is not talked into asking for one by a made-up refusal)
+  posted = 0;
+  const nagging = async (url, init) => {
+    if (String(url).endsWith('/health')) return plain(200, { ...health, relay: impostor });
+    posted++;
+    return plain(400, { error: 'bad_seal', message: 'This request was not wrapped for this server.' });
+  };
+  await assert.rejects(createClient({ baseUrl: 'http://station.test', fetchImpl: nagging, relayKey: health.relay }).whoami(chief), (e) => e.code === 'relay_failed');
+  assert.equal(posted, 1, 'sent once, wrapped for the key it was given');
+  // an API that answers with a redirect is not the API
+  const redirected = createRelay({ upstream: 'http://api.internal/v1', fetchImpl: async () => new Response(null, { status: 302, headers: { location: 'https://example.com/' } }) });
+  assert.equal((await redirected(new Request('http://site.test/api/v1/health'))).status, 502);
 });

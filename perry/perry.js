@@ -64,6 +64,7 @@ const soundUrl = (url) => /^https:\/\/[a-z0-9.-]+(:\d+)?\/?$/i.test(url) || /^ht
 export function createPerry({
   home = process.env.PERRY_HOME || path.join(os.homedir(), '.perry'),
   stationFetch,
+  stationTransport, // (tests: stands between Perry and the server, above the wrapping every request travels in)
   webFetch = (...a) => globalThis.fetch(...a),
   exec = runLocal,
   now = () => Date.now(),
@@ -197,7 +198,14 @@ export function createPerry({
     write('secret', secret);
     config = { url: url.replace(/\/+$/, ''), codename, owner: null };
     saveConfig();
-    api = createClient({ baseUrl: config.url, fetchImpl: stationFetch });
+    api = createClient({ baseUrl: config.url, fetchImpl: stationFetch, transport: stationTransport });
+    // The key requests are wrapped for is asked for once, now, and remembered:
+    // from here on nothing between Perry and the server can hand out another.
+    const relay = (await api.health()).relay;
+    if (!KEY_RE.test(String(relay ?? ''))) throw new Error('The server did not say which key to wrap requests for. Try again in a moment.');
+    config.relay = relay;
+    saveConfig();
+    api = createClient({ baseUrl: config.url, fetchImpl: stationFetch, transport: stationTransport, relayKey: relay });
     me = await deriveIdentity(codename, secret);
     try {
       await api.enroll(me, { invite });
@@ -236,7 +244,18 @@ export function createPerry({
     if (!config?.owner || !secret) throw new Error(`Perry is not set up yet in ${home}. Run: node perry.mjs setup --invite CODE`);
     if (!soundUrl(config.url) || !CODENAME_RE.test(String(config.codename)) || !soundRemembered(config.owner)) throw new Error(`The settings in ${file('config.json')} are damaged.`);
     loadHandled();
-    api = createClient({ baseUrl: config.url, fetchImpl: stationFetch });
+    if (config.relay !== undefined && !KEY_RE.test(String(config.relay))) throw new Error(`The settings in ${file('config.json')} are damaged.`);
+    api = createClient({ baseUrl: config.url, fetchImpl: stationFetch, transport: stationTransport, relayKey: config.relay });
+    // (set up before requests were wrapped: the key is remembered from the first time it is seen)
+    if (config.relay === undefined) {
+      // (no connection right now: it is asked for again the next time Perry starts)
+      const relay = (await api.health().catch(() => null))?.relay;
+      if (KEY_RE.test(String(relay ?? ''))) {
+        config.relay = relay;
+        saveConfig();
+        api = createClient({ baseUrl: config.url, fetchImpl: stationFetch, transport: stationTransport, relayKey: relay });
+      }
+    }
     me = await deriveIdentity(config.codename, secret.trim());
     return config;
   }
@@ -408,7 +427,10 @@ export function createPerry({
           last = 'error';
           const throttled = e instanceof ApiError && e.code === 'too_many';
           wait = throttled ? THROTTLED_WAIT_MS : Math.min(MAX_BACKOFF_MS, Math.max(POLL_MS, wait) * 2);
-          note(`could not reach D3Dr0p (${why(e)}); trying again in ${Math.round(wait / 1000)} s`);
+          // (an answer that was not the server's own: the connection, or the key Perry wraps its requests for is no longer the server's)
+          const unwrapped = e instanceof ApiError && e.code === 'relay_failed' && config?.relay
+            ? `. If this goes on while D3Dr0p works in a browser, the server's key may have been replaced: delete the "relay" line from ${file('config.json')} and start Perry again` : '';
+          note(`could not reach D3Dr0p (${why(e)}); trying again in ${Math.round(wait / 1000)} s${unwrapped}`);
         }
         for (let waited = 0; waited < wait && !over(); waited += 500) await sleep(Math.min(500, wait - waited));
       }
