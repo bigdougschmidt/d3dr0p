@@ -7,7 +7,7 @@
   "cleanUrls": true,
   "trailingSlash": false,
   "rewrites": [
-    { "source": "/api/:path*", "destination": "https://oimwabxttqbbxvsujssd.supabase.co/functions/v1/api/:path*" }
+    { "source": "/api/v1/:route*", "destination": "/api/relay?r=:route*" }
   ],
   "headers": [
     {

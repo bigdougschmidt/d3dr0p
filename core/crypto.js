@@ -480,4 +480,115 @@ export function openDrop({ envelope, fragmentB64, recipient, sender }) {
   }
 }
 
+// ---- sealed requests (the relay) ---------------------------------------------
+//
+// Requests reach the server through a relay (the site's own host), which
+// passes them on without the caller's internet address. So that the relay in
+// turn learns nothing of what it passes on (which account, which mailbox,
+// which route, what answer), every request is encrypted to a key only the
+// server has, and the answer comes back under a key only the caller has:
+//
+//   request  = one-time X25519 public key (32) ‖ ChaCha20-Poly1305(frame)
+//   frame    = u16 header length ‖ u32 body length ‖ header (JSON: route and
+//              the request's own headers) ‖ body ‖ zeros up to a whole number
+//              of RELAY_PAD bytes
+//   response = nonce (12 random bytes) ‖ ChaCha20-Poly1305(u16 status ‖ u32
+//              length ‖ body ‖ zeros)
+//
+// Both keys come from one X25519 exchange between a key made for this one
+// request and the server's key (HKDF-SHA256, bound to both public keys). A
+// new one-time key per request means two requests cannot be told to come
+// from the same device by it. The answer's nonce is picked by the server for
+// each answer: a relay that sends the same request on twice gets two answers
+// that share nothing (with a fixed nonce it could have laid a known answer
+// over an unknown one and read it). This layer hides a request from the
+// relay; it is not what keeps messages secret (they are encrypted before
+// they get here), it is X25519 only, and whoever later gets the server's key
+// can open requests that were kept (the server's key does not change per
+// request).
+const RELAY_PAD = 1024;
+const RELAY_OVERHEAD = 32 + 16;
+function relayKeys(shared, onePub, serverPub) {
+  const okm = hkdf(sha256, shared, concat(onePub, serverPub), utf8(`${PROTOCOL}/relay`), 76);
+  shared.fill(0);
+  const keys = { reqKey: okm.slice(0, 32), reqNonce: okm.slice(32, 44), resKey: okm.slice(44, 76) };
+  okm.fill(0);
+  return keys;
+}
+function relayFrame(head, body) {
+  const out = new Uint8Array(Math.ceil((6 + head.length + body.length) / RELAY_PAD) * RELAY_PAD);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, head.length);
+  view.setUint32(2, body.length);
+  out.set(head, 6);
+  out.set(body, 6 + head.length);
+  return out;
+}
+function relayUnframe(frame) {
+  if (frame.length < 6 || frame.length % RELAY_PAD !== 0) throw new Error('bad frame');
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const [h, b] = [view.getUint16(0), view.getUint32(2)];
+  if (6 + h + b > frame.length) throw new Error('bad frame');
+  return { head: frame.subarray(6, 6 + h), body: frame.subarray(6 + h, 6 + h + b) };
+}
+const relayStatus = (n) => new Uint8Array([n >> 8, n & 0xff]);
+
+/** The public half of the server's relay key, as /health gives it out. */
+export function relayPublic(serverPriv) {
+  return b64u(x25519.getPublicKey(serverPriv));
+}
+
+/**
+ * Wrap one request for the server. `request` is { route, headers, body }
+ * (body a string). Returns the bytes to send and `open`, which turns the
+ * bytes that come back into { status, text }.
+ */
+export function relaySeal(serverPubB64, { route, headers = {}, body = '' }) {
+  const serverPub = unb64u(serverPubB64);
+  if (serverPub.length !== 32) throw new Error('bad relay key');
+  const onePriv = randomBytes(32);
+  const onePub = x25519.getPublicKey(onePriv);
+  const keys = relayKeys(x25519.getSharedSecret(onePriv, serverPub), onePub, serverPub); // (throws on a key that is no key)
+  onePriv.fill(0);
+  const frame = relayFrame(utf8(JSON.stringify({ route, headers })), utf8(body));
+  const packet = concat(onePub, chacha20poly1305(keys.reqKey, keys.reqNonce).encrypt(frame));
+  return {
+    packet,
+    open(bytes) {
+      if (!(bytes instanceof Uint8Array) || bytes.length < 12 + 16 + RELAY_PAD) throw new Error('bad answer');
+      const { head, body: text } = relayUnframe(chacha20poly1305(keys.resKey, bytes.subarray(0, 12)).decrypt(bytes.subarray(12)));
+      if (head.length !== 2) throw new Error('bad frame');
+      return { status: (head[0] << 8) | head[1], text: dec.decode(text) };
+    },
+  };
+}
+
+/**
+ * The server's side: unwrap a request. Returns { route, headers, body },
+ * `once` (the request's one-time key as text: a server can remember it and
+ * refuse the same request a second time) and `seal(status, text)`, which
+ * wraps the answer for whoever sent it. Throws on anything that was not
+ * sealed to this key.
+ */
+export function relayOpen(serverPriv, packet) {
+  if (!(packet instanceof Uint8Array) || packet.length < RELAY_OVERHEAD + RELAY_PAD || (packet.length - RELAY_OVERHEAD) % RELAY_PAD !== 0) throw new Error('bad packet');
+  const onePub = packet.subarray(0, 32);
+  const keys = relayKeys(x25519.getSharedSecret(serverPriv, onePub), onePub, x25519.getPublicKey(serverPriv));
+  const { head, body } = relayUnframe(chacha20poly1305(keys.reqKey, keys.reqNonce).decrypt(packet.subarray(32)));
+  const { route, headers } = JSON.parse(dec.decode(head));
+  if (typeof route !== 'string' || headers === null || typeof headers !== 'object' || Array.isArray(headers)) throw new Error('bad frame');
+  // (names and values that are safe to hand to anything that takes HTTP headers)
+  for (const [k, v] of Object.entries(headers)) if (typeof v !== 'string' || !/^[a-z0-9-]{1,40}$/.test(k) || !/^[\x20-\x7e]{0,200}$/.test(v)) throw new Error('bad frame');
+  return {
+    route,
+    headers,
+    body: dec.decode(body),
+    once: b64u(onePub),
+    seal(status, text) {
+      const nonce = randomBytes(12); // a new one for every answer, also for the same request answered twice
+      return concat(nonce, chacha20poly1305(keys.resKey, nonce).encrypt(relayFrame(relayStatus(status), utf8(text))));
+    },
+  };
+}
+
 export { randomBytes, sha256 };

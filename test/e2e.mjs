@@ -28,6 +28,14 @@ async function phone(name) {
   page.on('console', (m) => { if (['error', 'warning'].includes(m.type())) problems.push(`${name} console ${m.type()}: ${m.text()}`); });
   page.on('pageerror', (e) => problems.push(`${name} pageerror: ${e.message}`));
   page.on('requestfailed', (r) => problems.push(`${name} request failed: ${r.url()}`));
+  // every call to the station is a wrapped one: the relay sees no route, name or body
+  page.on('request', (r) => {
+    const { pathname } = new URL(r.url());
+    if (!pathname.startsWith('/api/')) return;
+    if (r.method() === 'GET' && pathname === '/api/v1/health') return;
+    if (r.method() === 'POST' && pathname === '/api/v1/sealed' && r.headers()['content-type'] === 'application/octet-stream') return;
+    problems.push(`${name} sent an unwrapped request: ${r.method()} ${pathname}`);
+  });
   // A stand-in for the phone's passkey store and Face ID sensor.
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('WebAuthn.enable');
@@ -739,13 +747,10 @@ try {
     else assert.match(left.body, /^D3D2\.[A-Z0-9]{10}\.[A-Za-z0-9_-]{2198,4843}$/);
   }
   assert.equal(new Set([...backend._tables.drops.values()].map((row) => row.sealed.length)).size, 1);
-  // the browser logs the refusals this test provokes on purpose: two wrong
-  // logins on each of two phones and one on a third, two messages sealed for a stale key, one
-  // message that was gone when it was tapped, and one used invitation
-  const expected = [/(chief|asset|handler) console error: .* 401 /, /asset console error: .* 4(03|04|09|10) /, /chief console error: .* 409 /];
-  const unexpected = problems.filter((p) => !expected.some((re) => re.test(p)));
-  assert.deepEqual(unexpected, [], 'no console errors, CSP violations or failed requests');
-  assert.equal(problems.length, 9);
+  // refusals this test provokes on purpose (wrong sign-ins, a stale key, a
+  // message that was gone) come back inside wrapped answers, so the browser
+  // logs nothing for them
+  assert.deepEqual(problems, [], 'no console errors, CSP violations or failed requests');
   console.log('e2e: all checks passed');
 } catch (e) {
   for (const [name, page] of pages) await snap(page, `failed-${name}`).catch(() => {});

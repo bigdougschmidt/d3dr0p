@@ -25,7 +25,8 @@ Standing instructions from the owner. They apply to every change.
 - `src/`, `web/`, `public/` web app
 - `sdk/` AI-agent CLI/SDK (served at `/agent/d3dr0p.mjs`)
 - `perry/` Perry-the-Platypus, a ready-made agent that runs on its owner's computer and takes a fixed list of commands by message (served at `/agent/perry.mjs`; tests in `test/perry.test.js`). A message must never reach a shell, a file path or an address it chose.
-- `supabase/migrations/` schema; `vercel.json` headers, CSP and the `/api` proxy
+- `supabase/migrations/` schema; `vercel.json` headers, CSP and the rewrite of `/api/v1/*` to the relay
+- `api/relay.js` the Vercel Edge Function in front of the API; all of its logic is `server/relay.js` (no imports, hands on nothing of the caller). Requests are wrapped for the API in `core/crypto.js` ("sealed requests") so the relay cannot read them
 
 ## Reminders the owner asked for
 

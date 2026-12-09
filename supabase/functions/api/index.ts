@@ -3947,6 +3947,11 @@ function hchacha(s, k, i, out) {
     clean2(s2, k2, i2);
   clean2(t);
 }
+var chacha20 = /* @__PURE__ */ createCipher(chachaCore, {
+  counterRight: false,
+  counterLength: 4,
+  allowShortKeys: false
+});
 var xchacha20 = /* @__PURE__ */ createCipher(chachaCore, {
   counterRight: false,
   counterLength: 8,
@@ -4005,6 +4010,10 @@ var _poly1305_aead = (xorStream) => (key, nonce, AAD) => {
     }
   };
 };
+var chacha20poly1305 = /* @__PURE__ */ wrapCipher(
+  { blockSize: 64, nonceLength: 12, tagLength: 16, withAAD: true },
+  /* @__PURE__ */ _poly1305_aead(chacha20)
+);
 var xchacha20poly1305 = /* @__PURE__ */ wrapCipher(
   { blockSize: 64, nonceLength: 24, tagLength: 16, withAAD: true },
   /* @__PURE__ */ _poly1305_aead(xchacha20)
@@ -5002,6 +5011,54 @@ var b64Len = (bytes) => Math.ceil(bytes * 4 / 3);
 var MIN_ENVELOPE_BODY = b64Len(ENVELOPE_FIXED_BYTES + PAD_BLOCK);
 var MAX_ENVELOPE_BODY = b64Len(ENVELOPE_FIXED_BYTES + Math.ceil((MAX_MESSAGE_BYTES + 2) / PAD_BLOCK) * PAD_BLOCK);
 var ENVELOPE_RE = new RegExp(`^${ENVELOPE_PREFIX}\\.([0-9A-HJKMNP-TV-Z]{10})\\.([A-Za-z0-9_-]{${MIN_ENVELOPE_BODY},${MAX_ENVELOPE_BODY}})$`);
+var RELAY_PAD = 1024;
+var RELAY_OVERHEAD = 32 + 16;
+function relayKeys(shared, onePub, serverPub) {
+  const okm = hkdf(sha256, shared, concat(onePub, serverPub), utf8(`${PROTOCOL}/relay`), 76);
+  shared.fill(0);
+  const keys = { reqKey: okm.slice(0, 32), reqNonce: okm.slice(32, 44), resKey: okm.slice(44, 76) };
+  okm.fill(0);
+  return keys;
+}
+function relayFrame(head, body) {
+  const out = new Uint8Array(Math.ceil((6 + head.length + body.length) / RELAY_PAD) * RELAY_PAD);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, head.length);
+  view.setUint32(2, body.length);
+  out.set(head, 6);
+  out.set(body, 6 + head.length);
+  return out;
+}
+function relayUnframe(frame) {
+  if (frame.length < 6 || frame.length % RELAY_PAD !== 0) throw new Error("bad frame");
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const [h, b] = [view.getUint16(0), view.getUint32(2)];
+  if (6 + h + b > frame.length) throw new Error("bad frame");
+  return { head: frame.subarray(6, 6 + h), body: frame.subarray(6 + h, 6 + h + b) };
+}
+var relayStatus = (n) => new Uint8Array([n >> 8, n & 255]);
+function relayPublic(serverPriv) {
+  return b64u(x25519.getPublicKey(serverPriv));
+}
+function relayOpen(serverPriv, packet) {
+  if (!(packet instanceof Uint8Array) || packet.length < RELAY_OVERHEAD + RELAY_PAD || (packet.length - RELAY_OVERHEAD) % RELAY_PAD !== 0) throw new Error("bad packet");
+  const onePub = packet.subarray(0, 32);
+  const keys = relayKeys(x25519.getSharedSecret(serverPriv, onePub), onePub, x25519.getPublicKey(serverPriv));
+  const { head, body } = relayUnframe(chacha20poly1305(keys.reqKey, keys.reqNonce).decrypt(packet.subarray(32)));
+  const { route, headers } = JSON.parse(dec.decode(head));
+  if (typeof route !== "string" || headers === null || typeof headers !== "object" || Array.isArray(headers)) throw new Error("bad frame");
+  for (const [k, v] of Object.entries(headers)) if (typeof v !== "string" || !/^[a-z0-9-]{1,40}$/.test(k) || !/^[\x20-\x7e]{0,200}$/.test(v)) throw new Error("bad frame");
+  return {
+    route,
+    headers,
+    body: dec.decode(body),
+    once: b64u(onePub),
+    seal(status, text) {
+      const nonce = randomBytes(12);
+      return concat(nonce, chacha20poly1305(keys.resKey, nonce).encrypt(relayFrame(relayStatus(status), utf8(text))));
+    }
+  };
+}
 
 // server/vault.js
 var MIN_MASTER_SECRET = 32;
@@ -5091,6 +5148,8 @@ function getTransport(name) {
 
 // server/handler.js
 var MAX_BODY = 16 * 1024;
+var MAX_SEALED = MAX_BODY + 4096;
+var MAX_SEEN_SEALS = 2e4;
 var CLOCK_PAST_MS = 60 * 1e3;
 var CLOCK_FUTURE_MS = 15 * 1e3;
 var BURN_AFTER_OPEN_MS = 10 * 60 * 1e3;
@@ -5145,8 +5204,8 @@ var json = (status, data) => new Response(JSON.stringify(data), {
   }
 });
 var iso = (t) => t == null ? null : new Date(t).toISOString();
-async function readBody(req) {
-  if (!req.body) return "";
+async function readBytes(req, limit) {
+  if (!req.body) return new Uint8Array(0);
   const reader = req.body.getReader();
   const chunks = [];
   let size = 0;
@@ -5154,15 +5213,16 @@ async function readBody(req) {
     const { done, value } = await reader.read();
     if (done) break;
     size += value.length;
-    if (size > MAX_BODY) {
+    if (size > limit) {
       await reader.cancel().catch(() => {
       });
       throw new HttpError(413, "too_large", "Request body too large.");
     }
     chunks.push(value);
   }
-  return new TextDecoder().decode(concat(...chunks));
+  return concat(...chunks);
 }
+var readBody = async (req) => new TextDecoder().decode(await readBytes(req, MAX_BODY));
 function sameSecret(a, b) {
   const x = sha256hex(String(a));
   const y = sha256hex(String(b));
@@ -5187,9 +5247,12 @@ function createHandler({
   }
   const founder = typeof founderInvite === "string" && founderInvite.trim().length >= MIN_FOUNDER_INVITE ? founderInvite.trim() : null;
   const stationId = vault ? vault.index("station", "id").slice(0, 16) : null;
+  const relayPriv = vault ? vault.secret("relay", "x25519") : null;
+  const relayKey = relayPriv ? relayPublic(relayPriv) : null;
   const founderId = vault ? vault.rowId("operative", "founder") : null;
   const accountIdFor = (inviteIx) => vault.rowId("operative-invited", inviteIx);
   const seenNonces = /* @__PURE__ */ new Map();
+  const seenSeals = /* @__PURE__ */ new Map();
   let lastSweep = 0;
   const openOperative = (row) => row ? { id: row.id, ...vault.open("operative", row.id, row.sealed) } : null;
   const sealOperative = (id, record) => vault.seal("operative", id, record, "", OPERATIVE_RECORD_BYTES);
@@ -6131,30 +6194,10 @@ ${inviteIx}`;
       fingerprint: drop.fingerprint
     });
   }
-  return async function handle(req) {
+  async function answer(req, route) {
     try {
-      const { pathname } = new URL(req.url);
-      const at = pathname.lastIndexOf("/v1/");
-      const route = at === -1 ? "" : pathname.slice(at + 3);
-      if (route === "/health") {
-        return json(200, {
-          ok: Boolean(vault),
-          service: "d3dr0p",
-          api: "v1",
-          station: stationId,
-          transport: carrier.name,
-          time: iso(now())
-        });
-      }
       if (!vault) throw new HttpError(503, "not_configured", "This service has no master key yet.");
       if (req.method !== "POST") throw new HttpError(405, "method_not_allowed", "Use POST.");
-      if (route === "/sweep") {
-        if (now() - lastSweep >= SWEEP_MIN_INTERVAL_MS) {
-          lastSweep = now();
-          await sweepAll();
-        }
-        return json(200, { ok: true });
-      }
       const fn = Object.hasOwn(routes, route) ? routes[route] : null;
       if (!fn) throw new HttpError(404, "no_route", "Unknown endpoint.");
       if (Number(req.headers.get("content-length") ?? 0) > MAX_BODY) throw new HttpError(413, "too_large", "Request body too large.");
@@ -6169,6 +6212,63 @@ ${inviteIx}`;
         throw new HttpError(400, "bad_request", "Body must be a JSON object.");
       }
       return await fn(req, route, bodyText, body);
+    } catch (e) {
+      if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...e.extra });
+      console.error("d3dr0p internal error:", e?.message ?? e);
+      return json(500, { error: "internal", message: "The station is having trouble. Try again." });
+    }
+  }
+  return async function handle(req) {
+    try {
+      const { pathname } = new URL(req.url);
+      const at = pathname.lastIndexOf("/v1/");
+      const route = at === -1 ? "" : pathname.slice(at + 3);
+      if (route === "/health") {
+        return json(200, {
+          ok: Boolean(vault),
+          service: "d3dr0p",
+          api: "v1",
+          station: stationId,
+          relay: relayKey,
+          transport: carrier.name,
+          time: iso(now())
+        });
+      }
+      if (!vault) throw new HttpError(503, "not_configured", "This service has no master key yet.");
+      if (req.method !== "POST") throw new HttpError(405, "method_not_allowed", "Use POST.");
+      if (route === "/sweep") {
+        if (now() - lastSweep >= SWEEP_MIN_INTERVAL_MS) {
+          lastSweep = now();
+          await sweepAll();
+        }
+        return json(200, { ok: true });
+      }
+      if (route === "/sealed") {
+        if (!/^application\/octet-stream\s*(;|$)/i.test(req.headers.get("content-type") ?? "")) {
+          throw new HttpError(415, "unsupported_media_type", "Wrapped requests are sent as application/octet-stream.");
+        }
+        if (Number(req.headers.get("content-length") ?? 0) > MAX_SEALED) throw new HttpError(413, "too_large", "Request body too large.");
+        let inner;
+        try {
+          inner = relayOpen(relayPriv, await readBytes(req, MAX_SEALED));
+        } catch (e) {
+          if (e instanceof HttpError) throw e;
+          throw new HttpError(400, "bad_seal", "This request was not wrapped for this server.");
+        }
+        for (const [k, exp] of seenSeals) if (exp <= now()) seenSeals.delete(k);
+        if (seenSeals.has(inner.once)) throw new HttpError(409, "seal_used", "This request was already answered.");
+        if (seenSeals.size < MAX_SEEN_SEALS) seenSeals.set(inner.once, now() + CLOCK_PAST_MS + CLOCK_FUTURE_MS);
+        const res = await answer(new Request("http://sealed.invalid/v1/", {
+          method: "POST",
+          headers: { ...inner.headers, "content-type": "application/json" },
+          body: inner.body
+        }), inner.route);
+        return new Response(inner.seal(res.status, await res.text()), {
+          status: 200,
+          headers: { "content-type": "application/octet-stream", "cache-control": "no-store", "x-content-type-options": "nosniff" }
+        });
+      }
+      return await answer(req, route);
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...e.extra });
       console.error("d3dr0p internal error:", e?.message ?? e);

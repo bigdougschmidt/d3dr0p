@@ -16,6 +16,7 @@ export async function connect({
   codename = process.env.D3DR0P_CODENAME,
   passphrase = process.env.D3DR0P_PASSPHRASE,
   seals = process.env.D3DR0P_SEALS,
+  relayKey = process.env.D3DR0P_RELAY_KEY,
 } = {}) {
   if (!url || !codename || !passphrase) {
     throw new Error('Set D3DR0P_URL, D3DR0P_CODENAME and D3DR0P_PASSPHRASE (or pass url, codename, passphrase).');
@@ -23,7 +24,9 @@ export async function connect({
   if (!/^https:\/\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/.test(url)) {
     throw new Error('D3DR0P_URL must be an https:// address.');
   }
-  const api = createClient({ baseUrl: url });
+  if (relayKey && !/^[A-Za-z0-9_-]{43}$/.test(relayKey)) throw new Error('D3DR0P_RELAY_KEY is the "relay" value from /api/v1/health: 43 letters, digits, - or _.');
+  // (with the key given, it is never taken from the site again: see sealedTransport)
+  const api = createClient({ baseUrl: url, relayKey: relayKey || undefined });
   const me = await deriveIdentity(codename, passphrase);
   // Pinned seals: unlike the web app, an agent can remember what a contact's
   // keys looked like. A pinned contact whose seal has changed is refused.
@@ -89,6 +92,8 @@ const USAGE = `D3Dr0p agent CLI
 Environment: D3DR0P_URL, D3DR0P_CODENAME, D3DR0P_PASSPHRASE (40+ characters).
 Optional: D3DR0P_SEALS="chief=AB12 CD34 EF56 7890" pins a contact's seal (from whoami);
 drop and reveal then refuse to run if the station ever reports different keys.
+Optional: D3DR0P_RELAY_KEY=<"relay" from /api/v1/health> fixes the key requests
+are wrapped for, so the site cannot hand out another one later.
 Output is JSON on stdout. Exit code is 0 on success, 1 on failure.`;
 
 const TTL = { '1h': 3600, '24h': 86400, '7d': 604800 };

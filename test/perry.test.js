@@ -10,7 +10,7 @@ import { ed25519, x25519 } from '@noble/curves/ed25519.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
-import { createClient } from '../core/client.js';
+import { createClient, sealedTransport } from '../core/client.js';
 import { deriveIdentity, keyFingerprint, randomBytes, randomToken } from '../core/crypto.js';
 import { createPerry, plistText } from '../perry/perry.js';
 import { COMMANDS, REPLY_LIMIT_BYTES, fit, handle, plain } from '../perry/commands.js';
@@ -64,12 +64,13 @@ const home = fs.mkdtempSync(path.join(os.tmpdir(), 'perry-test-'));
 let perryClock = Date.now();
 // The server as Perry sees it. `twist` lets a test stand in for a server that lies or refuses.
 let twist = null;
+const overWire = sealedTransport({ baseUrl: 'http://localhost', fetchImpl: stationFetch });
 const perryFetch = async (url, init) => {
-  const res = await stationFetch(url, init);
+  const res = await overWire(url, init);
   return twist ? twist(String(url), init, res) : res;
 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
-const make = () => createPerry({ home, stationFetch: perryFetch, webFetch, exec, now: () => perryClock, platform: 'darwin' });
+const make = () => createPerry({ home, stationTransport: perryFetch, webFetch, exec, now: () => perryClock, platform: 'darwin' });
 let perry = make();
 let chief;
 
@@ -121,6 +122,24 @@ test('setup: an invitation that is no good says what to do; a good one makes the
   assert.equal(made.ownerCode, me.fingerprint);
   await assert.rejects(perry.setup({ invite: code, url: 'http://localhost' }), /already set up/);
   perry.close();
+  // The key requests are wrapped for was remembered at setup. A site that
+  // later hands out another one (to read what Perry sends) is not believed.
+  const health = await (await stationFetch('http://localhost/api/v1/health')).json();
+  assert.equal(perry.readConfig().relay, health.relay);
+  const other = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  const swapped = (url, init) => (String(url).endsWith('/health') ? Promise.resolve(json({ ...health, relay: other })) : stationFetch(url, init));
+  const wary = createPerry({ home, stationFetch: swapped, webFetch, exec, now: () => perryClock, platform: 'darwin' });
+  await wary.open();
+  assert.equal(await wary.cycle(), 'ok');
+  wary.close();
+  // (one that had not remembered it would have wrapped its requests for the other key, and got nowhere)
+  const saved = fs.readFileSync(path.join(home, 'config.json'), 'utf8');
+  fs.writeFileSync(path.join(home, 'config.json'), JSON.stringify({ ...JSON.parse(saved), relay: other }));
+  const fooled = createPerry({ home, stationFetch, webFetch, exec, now: () => perryClock, platform: 'darwin' });
+  await fooled.open();
+  await assert.rejects(fooled.cycle(), (e) => e.code === 'relay_failed');
+  fooled.close();
+  fs.writeFileSync(path.join(home, 'config.json'), saved);
   perry = make();
   await perry.open();
 });
