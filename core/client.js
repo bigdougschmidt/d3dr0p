@@ -274,11 +274,11 @@ export function createClient({ baseUrl = '', fetchImpl, timeoutMs = REQUEST_TIME
           let back = null;
           let gone = false;
           try { back = await takeBack(); } catch (e) { gone = e instanceof ApiError && e.status === 404; }
-          // Nothing there to take back: the server deleted it (the connection was deleted, or an account deactivated, meanwhile).
+          // Nothing there to take back: the server removed it (the connection was deleted, an account deactivated, or the hand-in came too late).
           // Only a refusal of the first hand-in says for certain that it never arrived.
           if (gone) {
             throw new Error(first instanceof ApiError && first.status < 500
-              ? 'The message was not sent: this contact is no longer connected with you.'
+              ? 'The message was not sent. Try again; if it keeps failing, this contact is no longer connected with you.'
               : 'This contact is no longer connected with you. The message is deleted; it is not certain whether it was read first.');
           }
           if (!back) {

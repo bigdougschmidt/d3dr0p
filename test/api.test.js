@@ -353,6 +353,21 @@ test('a message is handed in once, by its sender, and is not there to read until
     assert.equal(await stuck, 'TypeError');
     assert.equal((await next).codename, names.chief);
 
+    // A message that was started and never handed in (the answer to its first
+    // step was lost, say) is removed after five minutes: not listed, not
+    // counted against the sender, and nothing can be put into it any more.
+    const sentIds = async () => (await client.call(chief, '/receipts')).sent.map((d) => d.drop_id);
+    const empty = await client.call(chief, '/drops/create', { to: names.asset });
+    const inTime = await client.sendDrop(chief, { to: names.asset, plaintext: 'handed in at once', contacts });
+    assert.ok((await sentIds()).includes(empty.drop_id));
+    tick(5 * 60e3 + 1000);
+    assert.deepEqual((await sentIds()).filter((id) => [empty.drop_id, inTime.dropId].includes(id)), [inTime.dropId]);
+    assert.equal(backend._tables.drops.has(vault.index('drop', empty.drop_id)), false);
+    await rejects(client.call(chief, '/drops/deposit', { drop_id: empty.drop_id, envelope: sealFor(empty, 'too late') }), 404, 'not_found');
+    await rejects(client.call(chief, '/drops/recall', { drop_id: empty.drop_id }), 404, 'not_found');
+    assert.equal((await client.readDrop(asset, inTime.dropId)).plaintext, 'handed in at once');
+    await client.burnDrop(asset, inTime.dropId);
+
     // The answer to the hand-in is lost, though the message arrived. Asked
     // again (the same text is the same answer), and the message is sent.
     const through = (after) => createClient({

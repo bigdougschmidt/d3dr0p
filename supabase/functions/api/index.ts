@@ -4105,6 +4105,7 @@ var MIN_TTL_S = 5 * 60;
 var MAX_TTL_S = 7 * 24 * 3600;
 var DEFAULT_TTL_S = 24 * 3600;
 var MAX_LIVE_DROPS = 20;
+var HAND_IN_WINDOW_MS = 5 * 60 * 1e3;
 var MAX_ENVELOPE_BODY = Math.ceil((32 + Math.ceil((MAX_MESSAGE_BYTES + 2) / 32) * 32 + 16) * 4 / 3);
 var MIN_ENVELOPE_BODY = Math.ceil((32 + 32 + 16) * 4 / 3);
 var DROP_RECORD_BYTES = 4096;
@@ -4271,7 +4272,8 @@ function createHandler({
     }
     return d;
   }
-  const purgeable = (d) => Boolean(d.burned_at) && Date.parse(d.burned_at) < now() - RECEIPT_RETENTION_MS;
+  const abandoned = (d) => !d.burned_at && !d.opened_at && !d.body && Date.parse(d.created_at) < now() - HAND_IN_WINDOW_MS;
+  const purgeable = (d) => abandoned(d) || Boolean(d.burned_at) && Date.parse(d.burned_at) < now() - RECEIPT_RETENTION_MS;
   async function mutateDrop(ix, action) {
     for (let attempt = 0; attempt < 5; attempt++) {
       const row = await backend.getDrop(ix);

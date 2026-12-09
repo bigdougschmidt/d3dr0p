@@ -23,6 +23,10 @@ const MIN_TTL_S = 5 * 60;
 const MAX_TTL_S = 7 * 24 * 3600;
 const DEFAULT_TTL_S = 24 * 3600;
 const MAX_LIVE_DROPS = 20; // per sender, not yet burned
+// How long a message that was started (/drops/create) may wait to be handed in
+// (/drops/deposit). The app does both within seconds; one still empty after
+// this was abandoned (its answer never reached the sender, say) and is removed.
+const HAND_IN_WINDOW_MS = 5 * 60 * 1000;
 // A message waits here, encrypted for its reader, until it is read or
 // expires. The largest one: 32 bytes of one-time public key, the padded text
 // and its 16-byte seal, in base64url.
@@ -243,7 +247,10 @@ export function createHandler({
     }
     return d;
   }
-  const purgeable = (d) => Boolean(d.burned_at) && Date.parse(d.burned_at) < now() - RECEIPT_RETENTION_MS;
+  // An empty reservation nobody handed a message in to: it holds nothing, so
+  // it leaves no receipt either. It stops counting and being listed.
+  const abandoned = (d) => !d.burned_at && !d.opened_at && !d.body && Date.parse(d.created_at) < now() - HAND_IN_WINDOW_MS;
+  const purgeable = (d) => abandoned(d) || (Boolean(d.burned_at) && Date.parse(d.burned_at) < now() - RECEIPT_RETENTION_MS);
 
   /**
    * Read-modify-write a drop under optimistic locking. Deadlines are always
