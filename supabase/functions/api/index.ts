@@ -4880,7 +4880,7 @@ var ml_kem1024 = /* @__PURE__ */ (() => mk(PARAMS[1024]))();
 // core/crypto.js
 var PROTOCOL = "d3dr0p/v1";
 var ENVELOPE_PREFIX = "D3D2";
-var GENERATION = 3;
+var GENERATION = 4;
 var KEM_PUB_BYTES = 1568;
 var KEM_CT_BYTES = 1568;
 var MAX_MESSAGE_BYTES = 2e3;
@@ -5063,11 +5063,31 @@ function relayOpen(serverPriv, packet) {
 var isSoundBox = (b64) => isSoundSigPub(b64);
 var HANDOVER_ID = "HAND0VER00";
 var HANDOVER_FRAGMENT = b64u(sha256(utf8(`${PROTOCOL}/handover`)));
-var BOOK_BYTES = 12288;
-var BOOK_BLOB_CHARS = Math.ceil((24 + BOOK_BYTES + 16) * 4 / 3);
+var CARD_RE = /^[A-Za-z0-9_-]{22}$/;
+var isSoundCard = (b64) => typeof b64 === "string" && CARD_RE.test(b64) && b64u(unb64u(b64)) === b64;
+var KEEP_RE = /^[A-Za-z0-9_-]{22}$/;
+var INVITE_REFUND_RE = /^[A-Za-z0-9_-]{43}$/;
+var keepMark = (label, keep) => {
+  if (typeof keep !== "string" || !KEEP_RE.test(keep) || b64u(unb64u(keep)) !== keep) throw new Error("That is not an invitation of this account.");
+  return b64u(sha256(concat(utf8(`${PROTOCOL}/${label}
+`), unb64u(keep))));
+};
+var inviteRefund = (keep) => keepMark("invite-refund", keep);
+var inviteMade = (keep) => keepMark("invite-made", keep);
+var HELLO_WHO_BYTES = 96;
+var HELLO_WHO_CHARS = b64Len(24 + HELLO_WHO_BYTES + 16);
+function isSoundHello(hello) {
+  if (typeof hello !== "string" || hello[HELLO_WHO_CHARS] !== ".") return false;
+  return /^[A-Za-z0-9_-]+$/.test(hello.slice(0, HELLO_WHO_CHARS)) && isSoundHandover(hello.slice(HELLO_WHO_CHARS + 1));
+}
+var BOOK_BYTES = 24576;
+var OLD_BOOK_BYTES = 12288;
+var blobChars = (bytes) => Math.ceil((24 + bytes + 16) * 4 / 3);
+var BOOK_BLOB_CHARS = blobChars(BOOK_BYTES);
 var BOOK_KEY_CHARS = Math.ceil((24 + 32 + 16) * 4 / 3);
 var b64Exactly = (n) => new RegExp(`^[A-Za-z0-9_-]{${n}}$`);
 var BOOK_BLOB_RE = b64Exactly(BOOK_BLOB_CHARS);
+var OLD_BOOK_BLOB_RE = b64Exactly(blobChars(OLD_BOOK_BYTES));
 var BOOK_KEY_RE = b64Exactly(BOOK_KEY_CHARS);
 var isSoundBookBlob = (b64) => typeof b64 === "string" && BOOK_BLOB_RE.test(b64);
 var isSoundBookKey = (b64) => typeof b64 === "string" && BOOK_KEY_RE.test(b64);
@@ -5196,7 +5216,7 @@ function getTransport(name) {
 }
 
 // server/handler.js
-var MAX_BODY = 20 * 1024;
+var MAX_BODY = 40 * 1024;
 var MAX_SEALED = MAX_BODY + 4096;
 var MAX_SEEN_SEALS = 2e4;
 var MAX_SEEN_NONCES = 2e4;
@@ -5213,19 +5233,27 @@ var HAND_IN_WINDOW_MS = 5 * 60 * 1e3;
 var DROP_RECORD_BYTES = 6400;
 var OUT_OF_DATE = "This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs or perry.mjs again), then retry.";
 var OPERATIVE_RECORD_BYTES = 3072;
+var NOTE_RECORD_BYTES = 3072;
 var MAX_TRACKED_DROPS = 60;
 var STAMP_PERIOD_MS = 24 * 3600 * 1e3;
 var MAX_STAMPS_PER_PERIOD = 240;
 var BOX_CLOSED_MS = 90 * 24 * 3600 * 1e3;
 var MAX_BOXES_PER_CLEAR = 8;
 var CLOSE_ROUNDS_PER_PERIOD = 6;
-var HANDOVER_SWAPS_PER_PERIOD = 6;
-var HANDOVER_HOLD_MS = 60 * 1e3;
+var MEET_SWAPS_PER_PERIOD = 12;
+var MEET_MS = 365 * 24 * 3600 * 1e3;
 var CHANNEL_RECORD_BYTES = 3072;
+var MAX_INVITES_PER_PERIOD = 30;
 var MAX_PENDING_INVITES = 10;
 var MAX_HANDLER_CIRCLE = 3;
+var INVITE_SHUT_MS = 24 * 3600 * 1e3;
+var COUNTS_UNTIL = Date.UTC(2100, 0, 1);
+var COUNTS_KEPT_MS = 20 * 365 * 24 * 3600 * 1e3;
 var MAX_CONTACTS = 50;
 var MAX_BOXES_AT_ONCE = 2 * MAX_CONTACTS + 8;
+var MAX_CARDS_AT_ONCE = MAX_CONTACTS + 14;
+var MAX_INVITES_AT_ONCE = 2 * MAX_PENDING_INVITES;
+var INVITE_CODE_RE = /^[A-Za-z0-9_-]{24}$/;
 var MAX_DEPTH = 5;
 var MIN_FOUNDER_INVITE = 20;
 var SWEEP_MIN_INTERVAL_MS = 15 * 1e3;
@@ -5236,16 +5264,6 @@ var TAG_RE = /^[A-Za-z0-9_-]{43}$/;
 var EPOCH_RE = /^[A-Za-z0-9_-]{16}$/;
 var PIN_TAG_KEPT = 22;
 var UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-function cleanHint(value) {
-  if (typeof value !== "string") return null;
-  let out = "";
-  for (const ch of value.slice(0, 400).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").trim()) {
-    if (ch.length === 1 && /[\ud800-\udfff]/.test(ch)) continue;
-    if (out.length + ch.length > 40) break;
-    out += ch;
-  }
-  return out.trim() || null;
-}
 var HttpError = class extends Error {
   constructor(status, code, message, extra) {
     super(message);
@@ -5310,7 +5328,8 @@ function createHandler({
   const relayPriv = vault ? vault.secret("relay", "x25519") : null;
   const relayKey = relayPriv ? relayPublic(relayPriv) : null;
   const founderId = vault ? vault.rowId("operative", "founder") : null;
-  const accountIdFor = (inviteIx) => vault.rowId("operative-invited", inviteIx);
+  const accountIdFor = (inviteIx, salt) => vault.rowId("operative-invited", `${inviteIx}
+${salt}`);
   const seenNonces = /* @__PURE__ */ new Map();
   const seenSeals = /* @__PURE__ */ new Map();
   let lastSweep = 0;
@@ -5321,6 +5340,7 @@ function createHandler({
     return op && op.codename === codename ? op : null;
   }
   const operativeById = async (id) => openOperative((await backend.operativesByIds([id]))[0]);
+  const cardIx = (card) => vault.index("card", card);
   const channelKey = (a, b) => [a, b].sort().join("|");
   function channelInfo(row) {
     try {
@@ -5329,7 +5349,6 @@ function createHandler({
       return null;
     }
   }
-  const channelIsGenuine = (row) => channelInfo(row)?.linked === true;
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
   const dormant = (op) => op?.off === true;
   const depthOf = (op) => Number.isInteger(op?.depth) ? op.depth : op?.role === "admin" ? 0 : op?.role === "handler" ? 1 : 2;
@@ -5345,8 +5364,9 @@ function createHandler({
     if (ry === "operative" && rx !== "operative") return x.id;
     return null;
   }
-  async function circleOf(me) {
+  async function legacyOf(me, all = false) {
     const rows = await backend.channelsOf(me.id);
+    if (rows.length === 0) return { contacts: [], members: [] };
     const otherId = (r) => r.a === me.id ? r.b : r.a;
     const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
     const contacts = [];
@@ -5354,18 +5374,17 @@ function createHandler({
     for (const r of rows) {
       const other = ops.get(otherId(r));
       const info = channelInfo(r);
-      if (!other || !info || dormant(other)) continue;
+      if (!other || !info || other.role === "retired" || dormant(other) || !all && info.done?.[me.id] === true) continue;
       const hint = typeof info.hint === "string" ? info.hint : void 0;
       if (info.linked === true) {
         const mine = inviterOf(r, me, other) === me.id;
         const h = info.handover;
         const handover = h && (h.from === me.id || h.from === other.id) ? { from: h.from === me.id ? me.codename : other.codename, mark: h.mark, sealed: h.sealed } : null;
-        contacts.push({ ...other, mine, hint: mine ? hint : void 0, handover });
-      } else if (info.sponsor === me.id) members.push({ ...other, hint });
+        contacts.push({ id: other.id, codename: other.codename, kind: other.kind, card: other.card ?? null, enc_pub: other.enc_pub, sig_pub: other.sig_pub, kem_pub: other.kem_pub ?? null, mine, hint: mine ? hint : void 0, handover });
+      } else if (info.sponsor === me.id) members.push({ id: other.id, codename: other.codename, card: other.card ?? null, hint });
     }
     return { contacts: contacts.sort(byCodename), members: members.sort(byCodename) };
   }
-  const contactsOf = async (me) => (await circleOf(me)).contacts;
   const dropIx = (dropId) => vault.index("drop", dropId);
   const boxIx = (box) => vault.index("box", box);
   const dropBind = (row) => `box|${row.box}`;
@@ -5392,10 +5411,30 @@ function createHandler({
     }
   };
   const sealMark = (ix, record) => vault.seal("mark", ix, record);
+  const sealNote = (ix, record) => vault.seal("mark", ix, record, "", NOTE_RECORD_BYTES);
   const sealDropRow = (row, record) => vault.seal("drop", row.id_ix, record, dropBind(row), DROP_RECORD_BYTES);
   const ash = (d, at, method) => ({ ...d, fragment: null, body: null, burned_at: at, burn_method: method });
-  const inviteBind = (owner, codeIx) => `${owner}|${codeIx}`;
-  const inviteOf = (row) => vault.open("invite", row.id, row.sealed, inviteBind(row.owner, row.code_ix));
+  const inviteIxOf = (code) => vault.index("invite", code);
+  const inviteAt = async (ix) => {
+    const row = await backend.getMark(ix);
+    const inv = row ? openMark(row) : null;
+    return inv && typeof inv.refund === "string" && inv.until > now() ? { row, inv } : null;
+  };
+  const inviteLive = (inv) => !inv.used && !inv.closed && !inv.pending && typeof inv.salt === "string" && Date.parse(inv.expires_at) > now();
+  const madeCheck = (made) => vault.index("invite-check", made).slice(0, 22);
+  const inviteOf = (inv, refund, check) => sameSecret(inv.refund, refund) && typeof inv.check === "string" && sameSecret(inv.check, check);
+  const shutNote = (refund, check, joined = false) => ({ refund, check, closed: true, shut: true, ...joined ? { joined: true } : {}, until: joined ? COUNTS_UNTIL : now() + INVITE_SHUT_MS });
+  async function putNote(ix, sealed) {
+    try {
+      await backend.insertMark({ ix, sealed });
+      return true;
+    } catch (e) {
+      if (e.code !== "conflict") throw e;
+    }
+    const row = await backend.getMark(ix);
+    const old = row ? openMark(row) : null;
+    return Boolean(row) && !(old?.until > now()) && backend.updateMark(ix, sealed, row.sealed);
+  }
   function settle(d) {
     if (d.burned_at) return d;
     if (!d.opened_at && Date.parse(d.expires_at) <= now()) {
@@ -5445,35 +5484,41 @@ function createHandler({
   }
   async function sweepAll() {
     await settleRows(await backend.allDrops());
-    for (const row of await backend.allInvites()) {
-      let expired = true;
-      try {
-        expired = Date.parse(inviteOf(row).expires_at) <= now();
-      } catch {
-      }
-      if (expired) await backend.removeInvite(row.id, row.owner);
-    }
     for (const row of await backend.allStrikes()) {
       if (strikeAge(row) >= THROTTLE_WINDOW_MS) await backend.removeStrike(row.id);
     }
     for (const row of await backend.allMarks()) {
       const mark = openMark(row);
-      if (!mark || !(mark.until > now())) await backend.removeMark(row.ix);
+      if (!mark || !(mark.until > now())) await backend.removeMark(row.ix, row.sealed);
     }
   }
-  const circleSize = async (op) => (await contactsOf(op)).filter((c) => c.mine).length + (await pendingInvites(op)).length;
-  async function pendingInvites(me) {
-    const out = [];
-    for (const row of await backend.invitesByOwner(me.id)) {
-      let inv = null;
-      try {
-        inv = inviteOf(row);
-      } catch {
-      }
-      if (!inv || Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
-      else out.push({ id: row.id, ...inv });
+  const countsIx = (id) => vault.index("invite-count", id);
+  const countedAs = (made, ix) => vault.index("invite-counted", `${made}
+${ix}`).slice(0, 22);
+  const agentGone = (id) => vault.index("agent-gone", id).slice(0, 22);
+  const placesUsed = (c) => Math.max(0, c.places + c.made.filter((m) => !m.startsWith("m:")).length);
+  async function countsOf(me) {
+    const row = await backend.getMark(countsIx(me.id));
+    const c = row ? openMark(row) : null;
+    const list = (v) => Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+    if (c && Number.isInteger(c.places)) return { row, places: c.places, made: list(c.made), gone: list(c.gone) };
+    const places = row ? MAX_HANDLER_CIRCLE : (await legacyOf(me, true)).contacts.filter((c2) => c2.mine).length;
+    return { row, places, made: [], gone: [] };
+  }
+  async function changeCounts(me, change, always = false) {
+    const ix = countsIx(me.id);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const have = await countsOf(me);
+      const next = change(have);
+      if (next === have && (have.row || !always)) return have;
+      const sealed = sealNote(ix, { places: next.places, made: next.made.slice(-MAX_INVITES_AT_ONCE), gone: next.gone.slice(-MAX_INVITES_AT_ONCE), until: COUNTS_UNTIL });
+      const filed = have.row ? await backend.updateMark(ix, sealed, have.row.sealed) : await backend.insertMark({ ix, sealed }).then(() => true, (e) => {
+        if (e.code === "conflict") return false;
+        throw e;
+      });
+      if (filed) return next;
     }
-    return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    throw new HttpError(503, "busy", "The service is busy. Try again.");
   }
   async function removeAccount(op) {
     if (!op || op.role === "admin") return;
@@ -5485,23 +5530,13 @@ function createHandler({
         op = current;
         break;
       }
-      const { id, codename, kind, role, depth, enc_pub, sig_pub, kem_pub } = current;
-      const retired = { codename, kind, role: "retired", retired_from: role, depth, enc_pub, sig_pub, kem_pub };
+      const { id, codename, kind, role, depth, enc_pub, sig_pub, kem_pub, card, owner, claim } = current;
+      const retired = { codename, kind, role: "retired", retired_from: role, depth, enc_pub, sig_pub, kem_pub, card, owner, ...claim ? { claim } : {} };
       if (await backend.updateOperative(id, sealOperative(id, retired), row.sealed)) {
         op = { id, ...retired };
         break;
       }
       if (attempt >= 4) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
-    }
-    for (const inv of await backend.invitesByOwner(op.id)) await backend.removeInvite(inv.id, op.id);
-    if (op.kind !== "agent") {
-      const rows = await backend.channelsOf(op.id);
-      const otherId = (r) => r.a === op.id ? r.b : r.a;
-      const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
-      for (const r of rows) {
-        const other = ops.get(otherId(r));
-        if (other?.kind === "agent" && channelIsGenuine(r) && inviterOf(r, op, other) === op.id) await removeAccount(other);
-      }
     }
     await backend.removeOperative(op.id);
   }
@@ -5581,40 +5616,113 @@ function createHandler({
     }
   }
   async function clearOut(me) {
-    for (const inv of await backend.invitesByOwner(me.id)) await backend.removeInvite(inv.id, me.id);
     const rows = await backend.channelsOf(me.id);
+    if (rows.length === 0) return;
     const otherId = (r) => r.a === me.id ? r.b : r.a;
     const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
     for (const r of rows) {
       const other = ops.get(otherId(r));
-      if (other?.kind === "agent" && channelIsGenuine(r) && inviterOf(r, me, other) === me.id) await removeAccount(other);
+      if (other?.kind === "agent" && channelInfo(r)?.linked === true && inviterOf(r, me, other) === me.id) await removeAccount(other);
     }
     await backend.removeChannelsOf(me.id);
   }
-  async function inviteForMember(me, body) {
-    const bad = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
-    if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent talks only to the person who set it up.");
-    const { invite } = body;
-    if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw bad;
-    if (founder && sameSecret(invite, founder)) throw bad;
-    const ix = vault.index("invite", invite);
-    const row = await backend.inviteByIndex(ix);
-    let inv = null;
+  function ownInviteEntry(entry) {
+    const code = text(entry?.code);
+    if (!INVITE_CODE_RE.test(code)) throw new HttpError(400, "bad_request", "Malformed invitation.");
     try {
-      inv = row ? inviteOf(row) : null;
+      return { ix: inviteIxOf(code), refund: inviteRefund(entry.keep), made: inviteMade(entry.keep) };
     } catch {
+      throw new HttpError(400, "bad_request", "Malformed invitation.");
     }
-    if (!inv || Date.parse(inv.expires_at) <= now()) throw bad;
-    if (row.owner === me.id) throw new HttpError(409, "own_invite", "That is your own invitation. Send it to the person you want to connect with.");
-    if (inv.kind === "agent" || inv.grant === "handler") {
-      throw new HttpError(409, "wrong_invite", "That invitation sets up a new account. It cannot connect an account that already exists.");
+  }
+  const closeInvite = (me, entry, how = "ask") => shutInvite(me, ownInviteEntry(entry), how, entry.collected === true);
+  async function shutInvite(me, { ix, refund, made }, how, collected = false) {
+    const counted = countedAs(made, ix);
+    const check = madeCheck(made);
+    const uncount = (joined) => changeCounts(me, (c) => {
+      const [plain, member] = [c.made.includes(counted), c.made.includes(`m:${counted}`)];
+      if (!plain && !member) return c;
+      return { ...c, places: c.places + (joined && plain ? 1 : 0), made: c.made.filter((m) => m !== counted && m !== `m:${counted}`) };
+    });
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const found = await inviteAt(ix);
+      if (!found) {
+        const c = await countsOf(me);
+        if (!c.made.includes(counted) && !c.made.includes(`m:${counted}`)) return { closed: false, used: placesUsed(c) };
+        if (!await putNote(ix, sealNote(ix, shutNote(refund, check)))) continue;
+        return { closed: false, used: placesUsed(await uncount(false)) };
+      }
+      const { row, inv } = found;
+      if (!inviteOf(inv, refund, check)) return { closed: false, used: placesUsed(await countsOf(me)) };
+      if (inv.shut) return { closed: false, used: placesUsed(await uncount(inv.joined === true)) };
+      if (how === "draft" && !inv.pending && !inv.closed) return { closed: false, open: inv };
+      const joined = inv.used?.how === "enroll";
+      const unseen = !inv.closed && typeof inv.used?.hello === "string" && !collected;
+      if (unseen && how === "unused") return { closed: false, used: placesUsed(await countsOf(me)) };
+      if (unseen && how === "ask") throw new HttpError(409, "invite_used", "That invitation has just been used. Look at your contacts again.");
+      let held = row.sealed;
+      if (!inv.closed) {
+        held = sealNote(ix, { ...inv, closed: true, until: Math.max(inv.until, now() + INVITE_SHUT_MS) });
+        if (!await backend.updateMark(ix, held, row.sealed)) continue;
+      }
+      let counts = await uncount(joined);
+      if (how === "all" && joined && inv.kind === "agent" && !collected) {
+        const [stored] = await backend.operativesByIds([accountIdFor(ix, inv.salt)]);
+        const agent = stored ? openOperative(stored) : null;
+        if (agent && agent.kind === "agent" && typeof agent.owner === "string" && sameSecret(agent.owner, refund)) counts = await dropAgent(me, agent) ?? counts;
+      }
+      await backend.updateMark(ix, sealNote(ix, shutNote(refund, check, joined)), held);
+      return { closed: true, joined, used: placesUsed(counts) };
     }
-    const owner = await operativeById(row.owner);
-    if (!recruits(owner)) throw bad;
-    if (await backend.getChannel(me.id, owner.id)) {
-      throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
+    throw new HttpError(503, "busy", "The service is busy. Try again.");
+  }
+  async function removeAgent(me, entry, first = async () => {
+  }) {
+    const name = text(entry?.codename).toLowerCase();
+    let refund;
+    try {
+      refund = inviteRefund(entry?.keep);
+    } catch {
+      throw new HttpError(400, "bad_request", "Malformed request.");
     }
-    return { ix, inv, owner, bad };
+    const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
+    const agent = Boolean(target) && target.id !== me.id && target.kind === "agent";
+    let theirs = agent && typeof target.owner === "string" && sameSecret(target.owner, refund);
+    if (!theirs && agent && target.owner == null) {
+      const row = (await backend.channelsOf(me.id)).find((r) => (r.a === me.id ? r.b : r.a) === target.id);
+      if (row && channelInfo(row)?.linked === true && inviterOf(row, me, target) === me.id) {
+        const [stored] = await backend.operativesByIds([target.id]);
+        const current = openOperative(stored);
+        if (current && current.owner == null) {
+          const { id, phone_e164, created_at, ...record } = current;
+          theirs = await backend.updateOperative(id, sealOperative(id, { ...record, owner: refund }), stored.sealed);
+        }
+        if (!theirs) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
+      }
+    }
+    if (!theirs) return false;
+    await first();
+    return await dropAgent(me, target) !== null;
+  }
+  async function dropAgent(me, agent) {
+    const claim = vault.index("agent-claim", `${me.id}
+${agent.id}`).slice(0, 22);
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await backend.operativesByIds([agent.id]);
+      const current = openOperative(row);
+      if (!current) return countsOf(me);
+      if (typeof current.claim === "string") {
+        if (!sameSecret(current.claim, claim)) return null;
+        break;
+      }
+      const { id, phone_e164, created_at, ...record } = current;
+      if (await backend.updateOperative(id, sealOperative(id, { ...record, claim }), row.sealed)) break;
+      if (attempt >= 4) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
+    }
+    const gone = agentGone(agent.id);
+    const counts = await changeCounts(me, (c) => c.gone.includes(gone) ? c : { ...c, places: c.places - 1, gone: [...c.gone, gone] });
+    await removeAccount(agent);
+    return counts;
   }
   const pinTicket = (strikeId, codename) => `${strikeId}.${vault.index("pin-ticket", `${strikeId}
 ${codename}`)}`;
@@ -5671,13 +5779,14 @@ ${vault.index("codename", codename)}`, tag, device ? mine.epoch : "", blinded);
     if (!DROP_ID_RE.test(id)) throw new HttpError(400, "bad_request", "Malformed drop id.");
     return id;
   };
-  function requireBox(req, route, bodyText) {
+  function requireKey(req, route, bodyText) {
     const { codename: box, sig, fields } = readAuth(req, route, bodyText, "x-d3-box", isSoundBox);
     if (!verifyRequest(box, fields, sig)) throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     useOnce(sig);
-    return boxIx(box);
+    return box;
   }
-  function requireBoxes(route, list, what = "", most = MAX_BOXES_AT_ONCE) {
+  const requireBox = (req, route, bodyText) => boxIx(requireKey(req, route, bodyText));
+  function requireBoxes(route, list, what = "", most = MAX_BOXES_AT_ONCE, index = boxIx) {
     if (list === null || typeof list !== "object") throw new HttpError(400, "bad_request", "Malformed list of mailboxes.");
     const { boxes, sigs } = list;
     const ts = typeof list.ts === "string" ? list.ts : "";
@@ -5696,12 +5805,12 @@ ${vault.index("codename", codename)}`, tag, device ? mine.epoch : "", blinded);
       }
     }
     useOnce(sigs[0]);
-    return boxes.map(boxIx);
+    return boxes.map(index);
   }
   const boxesToClose = (route, body) => body.close == null ? [] : requireBoxes(route, body.close, "close\n");
   async function emptyBoxes(ixs, how) {
     let destroyed = 0;
-    for (const box of ixs) await closeBox(box);
+    for (const box of ixs) await closeBox(box, how);
     for (const box of ixs) {
       if (how === "gone") {
         await backend.removeDropsOfBox(box);
@@ -5721,13 +5830,21 @@ ${vault.index("codename", codename)}`, tag, device ? mine.epoch : "", blinded);
   const closedIx = (box) => vault.index("box-closed", box);
   const boxClosed = async (box) => Boolean(await backend.getMark(closedIx(box)));
   const closedError = () => new HttpError(410, "box_closed", "This contact has changed keys, or is no longer connected with you. Look at your contacts again.");
-  async function closeBox(box) {
+  async function closeBox(box, how) {
     const ix = closedIx(box);
     try {
-      await backend.insertMark({ ix, sealed: sealMark(ix, { until: now() + BOX_CLOSED_MS }) });
+      await backend.insertMark({ ix, sealed: sealMark(ix, { how, until: now() + BOX_CLOSED_MS }) });
     } catch (e) {
       if (e.code !== "conflict") throw e;
     }
+  }
+  async function closedHow(ixs) {
+    const rows = new Map((await backend.marksByIndexes(ixs.map(closedIx))).map((r) => [r.ix, r]));
+    return ixs.map((box) => {
+      const row = rows.get(closedIx(box));
+      if (!row) return null;
+      return openMark(row)?.how === "gone" ? "gone" : "keys_changed";
+    });
   }
   const stampPeriod = () => Math.floor(now() / STAMP_PERIOD_MS);
   const stampKeys = /* @__PURE__ */ new Map();
@@ -5764,7 +5881,7 @@ ${parts.id}`);
   async function countUp(kind, me, period, n, most, over) {
     const ix = vault.index(kind, `${period}
 ${me.id}`);
-    for (let attempt = 0; attempt < 5; attempt++) {
+    for (let attempt = 0; attempt < 10; attempt++) {
       const row = await backend.getMark(ix);
       const taken = row ? openMark(row)?.n : 0;
       if (!Number.isInteger(taken) || taken + n > most) throw over();
@@ -5780,31 +5897,15 @@ ${me.id}`);
   const countStamps = (me, period, n) => countUp("stamp-count", me, period, n, MAX_STAMPS_PER_PERIOD, tooManyStamps);
   async function countCloses(me, ixs) {
     if (ixs.length === 0) return;
-    const most = 2 * (await contactsOf(me)).length + 8;
-    if (ixs.length > most) throw new HttpError(400, "bad_request", "More mailboxes than this account shares.");
     await countUp(
       "close-count",
       me,
       stampPeriod(),
       ixs.length,
-      CLOSE_ROUNDS_PER_PERIOD * most,
+      CLOSE_ROUNDS_PER_PERIOD * MAX_BOXES_AT_ONCE,
       () => new HttpError(429, "too_many", "That was done too often today. Try again tomorrow.")
     );
   }
-  const holdIx = (id) => vault.index("handover-hold", id);
-  async function holdHandovers(id) {
-    const ix = holdIx(id);
-    const sealed = sealMark(ix, { until: now() + HANDOVER_HOLD_MS });
-    const row = await backend.getMark(ix);
-    if (row) await backend.updateMark(ix, sealed, row.sealed);
-    else await backend.insertMark({ ix, sealed }).catch((e) => {
-      if (e.code !== "conflict") throw e;
-    });
-  }
-  const handoversHeld = async (id) => {
-    const row = await backend.getMark(holdIx(id));
-    return Boolean(row && openMark(row)?.until > now());
-  };
   const dropSummary = (d) => ({
     drop_id: d.id,
     status: dropStatus(d),
@@ -5834,74 +5935,66 @@ ${me.id}`);
       const badInvite = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
       const taken = new HttpError(409, "codename_taken", "That username is already in use.");
       if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw badInvite;
+      const { card } = body;
+      if (!isSoundCard(card)) throw new HttpError(400, "needs_update", OUT_OF_DATE);
+      const { book } = body;
+      if (book != null && !isSoundBookBlob(book)) throw new HttpError(400, "bad_request", "Malformed contact list.");
       const codenameIx = vault.index("codename", codename);
-      const record = (kind, role, depth2) => ({ codename, kind, role, depth: depth2, enc_pub, sig_pub, kem_pub, pin, book_key });
+      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin, book_key, card });
+      const file = async (id2, rec2) => {
+        try {
+          await backend.insertOperative({ id: id2, codename_ix: codenameIx, card_ix: cardIx(card), sealed: sealOperative(id2, rec2) });
+        } catch (e) {
+          if (e.code !== "conflict") throw e;
+          if (await backend.operativeByIndex(codenameIx)) throw taken;
+          throw new HttpError(409, "conflict", "That did not work. Open the invitation again and start over.");
+        }
+        if (book == null) return false;
+        const put = () => backend.putBook(id2, 0, vault.seal("book", id2, { blob: book }, "1"));
+        return put().catch(put).then(Boolean, () => false);
+      };
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
         if (await backend.operativeByIndex(codenameIx)) throw badInvite;
         const rec2 = record("human", "admin", 0);
+        let stored2;
         try {
-          await backend.insertOperative({ id: founderId, codename_ix: codenameIx, sealed: sealOperative(founderId, rec2) });
+          stored2 = await file(founderId, rec2);
         } catch (e) {
-          if (e.code === "conflict") throw badInvite;
+          if (e === taken || e.code === "conflict") throw badInvite;
           throw e;
         }
-        return json(201, { codename, role: rec2.role, kind: rec2.kind });
+        return json(201, { codename, role: rec2.role, kind: rec2.kind, book: stored2 });
       }
-      const inviteIx = vault.index("invite", invite);
-      const peek = await backend.inviteByIndex(inviteIx);
-      if (!peek) throw badInvite;
-      let inv;
-      try {
-        inv = inviteOf(peek);
-      } catch {
-        throw badInvite;
-      }
-      if (Date.parse(inv.expires_at) <= now()) throw badInvite;
+      const { hello } = body;
+      if (hello === void 0) throw badInvite;
+      if (!isSoundHello(hello)) throw new HttpError(400, "bad_request", "Malformed hello.");
+      const inviteIx = inviteIxOf(invite);
+      const peek = await inviteAt(inviteIx);
+      if (!peek || !inviteLive(peek.inv)) throw badInvite;
+      if (peek.inv.only === "member") throw new HttpError(403, "wrong_invite", "That invitation is for someone who already has an account. Sign in to connect.");
       useOnce(sig);
-      const probe = await charge(vault.index("strike-invite", peek.owner));
+      const probe = await charge(vault.index("strike-invite", inviteIx));
       const exists = Boolean(await backend.operativeByIndex(codenameIx));
       if (!exists || probe.locked) await backend.removeStrike(probe.id).catch(() => {
       });
       if (probe.locked) throw badInvite;
       if (exists) throw taken;
-      const row = await backend.takeInvite(inviteIx);
-      if (!row) throw badInvite;
+      const { row, inv } = peek;
+      const used = sealNote(inviteIx, { ...inv, used: { how: "enroll", hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+      if (!await backend.updateMark(inviteIx, used, row.sealed)) throw badInvite;
+      const id = accountIdFor(inviteIx, inv.salt);
+      const rec = inv.grant === "handler" ? record("human", "handler", inv.depth) : { ...record(inv.kind === "agent" ? "agent" : "human", "operative", inv.depth), ...inv.kind === "agent" ? { owner: inv.refund } : {} };
+      let stored;
       try {
-        inv = inviteOf(row);
-      } catch {
-        throw badInvite;
-      }
-      if (Date.parse(inv.expires_at) <= now()) throw badInvite;
-      const id = accountIdFor(inviteIx);
-      const owner = await operativeById(row.owner);
-      if (!recruits(owner)) throw badInvite;
-      const commission = inv.grant === "handler" && owner.role === "admin";
-      const depth = depthOf(owner) + 1;
-      const rec = commission ? record("human", "handler", depth) : record(inv.kind === "agent" ? "agent" : "human", "operative", depth);
-      try {
-        await backend.insertOperative({ id, codename_ix: codenameIx, sealed: sealOperative(id, rec) });
+        stored = await file(id, rec);
       } catch (e) {
-        if (e.code === "conflict") throw taken;
+        const failed = sealNote(inviteIx, { ...inv, used: { how: "failed", at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+        await backend.updateMark(inviteIx, failed, used).catch(() => {
+        });
         throw e;
       }
-      try {
-        const kept = cleanHint(inv.label);
-        const hint = kept ? { hint: kept } : {};
-        await backend.insertChannel(row.owner, id, sealChannel(
-          row.owner,
-          id,
-          commission ? { linked: false, sponsor: row.owner, ...hint } : { linked: true, by: row.owner, ...hint }
-        ));
-        const still = await operativeById(row.owner);
-        if (!recruits(still) || !await backend.getChannel(row.owner, id)) throw badInvite;
-        if (still.role !== "admin" && await circleSize(still) > MAX_HANDLER_CIRCLE) throw badInvite;
-      } catch (e) {
-        await removeAccount({ id, ...rec }).catch(() => backend.removeOperative(id).catch(() => {
-        }));
-        throw e;
-      }
-      return json(201, { codename, role: rec.role, kind: rec.kind });
+      return json(201, { codename, role: rec.role, kind: rec.kind, book: stored });
     },
     // The station's part in a server-checked PIN. Not signed: whoever asks
     // has no keys yet. Body: `blinded` (the hidden PIN), `tag` (from the
@@ -5923,13 +6016,8 @@ ${inviteIx}`;
         if (founder && sameSecret(invite, founder)) {
           if ((await backend.operativesByIds([founderId])).length === 0) ref = founderId;
         } else {
-          const row = await backend.inviteByIndex(inviteIx);
-          let live = false;
-          try {
-            live = Boolean(row) && Date.parse(inviteOf(row).expires_at) > now();
-          } catch {
-          }
-          if (live) ref = accountIdFor(inviteIx);
+          const found2 = await inviteAt(inviteIx);
+          if (found2 && inviteLive(found2.inv) && found2.inv.only !== "member") ref = accountIdFor(inviteIx, found2.inv.salt);
         }
         return json(200, { evaluated: pinAnswer(ref, tag, epoch, blinded) });
       }
@@ -5958,7 +6046,8 @@ ${inviteIx}`;
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (body.gen !== GENERATION) throw new HttpError(409, "needs_update", OUT_OF_DATE);
       if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
-      const [{ contacts, members }, bookRow] = await Promise.all([circleOf(me), backend.getBook(me.id)]);
+      const [legacy, bookRow, had] = await Promise.all([legacyOf(me), backend.getBook(me.id), countsOf(me)]);
+      const counts = had.row ? had : await changeCounts(me, (c) => c, true);
       const inviter = recruits(me);
       const blob = bookRow ? openBookRow(me.id, bookRow) : null;
       return json(200, {
@@ -5968,27 +6057,81 @@ ${inviteIx}`;
         // the post-quantum key on file for this account (null: none yet, see /identity/kem); the app checks it against its own
         kem_pub: me.kem_pub ?? null,
         // The account's contact list and its key, both locked on its own
-        // devices: the station keeps them and cannot read them. What is
-        // waiting to be read is not listed here: the station does not know
-        // which messages are this account's (see /box/list).
+        // devices: the station keeps them and cannot read them. Who its
+        // contacts are and what is waiting to be read is not listed here: the
+        // station knows neither (see /cards and /box/list).
         book_key: me.book_key ?? null,
         book: bookRow ? { rev: bookRow.rev, blob } : null,
+        // the address its public keys are handed out under (null: an account from before 2026-12-11 that has not picked one yet, see /card/set)
+        card: me.card ?? null,
         can_invite: inviter,
-        contacts: contacts.map((c) => ({
-          codename: c.codename,
-          kind: c.kind,
-          enc_pub: c.enc_pub,
-          sig_pub: c.sig_pub,
-          kem_pub: c.kem_pub ?? null,
-          invited_by_me: c.mine,
-          ...c.hint ? { hint: c.hint } : {},
-          handover: c.handover
-        })),
-        // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
-        ...me.role === "admin" ? { members: members.map((m) => ({ codename: m.codename, ...m.hint ? { hint: m.hint } : {} })) } : {},
-        ...inviter && me.role !== "admin" ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {},
+        ...inviter && me.role !== "admin" ? { circle: { max: MAX_HANDLER_CIRCLE, used: placesUsed(counts) } } : {},
+        // Connections from before 2026-12-11 that this account's device has
+        // not taken into its own list yet (see /legacy/done).
+        ...legacy.contacts.length + legacy.members.length > 0 ? {
+          legacy: {
+            // (with their public keys, for as long as they have no card to look them up by)
+            contacts: legacy.contacts.map((c) => ({ codename: c.codename, kind: c.kind, card: c.card, enc_pub: c.enc_pub, sig_pub: c.sig_pub, kem_pub: c.kem_pub, invited_by_me: c.mine, ...c.hint ? { hint: c.hint } : {}, handover: c.handover })),
+            // (with their card, once they have one: the admin's device keeps it, and only then is the record here done with)
+            members: legacy.members.map((m) => ({ codename: m.codename, card: m.card, ...m.hint ? { hint: m.hint } : {} }))
+          }
+        } : {},
         transport: carrier.name,
         server_time: iso(now())
+      });
+    },
+    // An account from before 2026-12-11 picks its card (see "connections" in
+    // core/crypto.js), once. A new account has one from the start.
+    async "/card/set"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { card } = body;
+      if (!isSoundCard(card)) throw new HttpError(400, "bad_request", "Malformed card.");
+      const busy = new HttpError(409, "conflict", "Your account changed while this request was in progress. Sign in again.");
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
+      if (current.role === "retired") throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
+      if (current.card != null) {
+        if (current.card === card) return json(200, { codename: me.codename, stored: true });
+        throw new HttpError(409, "conflict", "This account already has a card.");
+      }
+      const { id, phone_e164, created_at, ...record } = current;
+      try {
+        if (!await backend.updateOperative(id, sealOperative(id, { ...record, card }), row.sealed, cardIx(card))) throw busy;
+      } catch (e) {
+        if (e.code === "conflict") throw new HttpError(409, "conflict", "Pick another card.");
+        throw e;
+      }
+      return json(200, { codename: me.codename, stored: true });
+    },
+    // The public keys behind a set of cards. Not signed, and nobody is asked
+    // who they are: this is how an account reads its contacts' keys (and
+    // sees that one changed them, deactivated or is gone) without the station
+    // learning whose contacts they are. Only someone who was given a card
+    // can ask about it (it is 128 random bits), so this cannot be used to
+    // find out which usernames exist.
+    async "/cards"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
+      const { cards } = body;
+      if (!Array.isArray(cards) || cards.length < 1 || cards.length > MAX_CARDS_AT_ONCE || !cards.every(isSoundCard) || new Set(cards).size !== cards.length) {
+        throw new HttpError(400, "bad_request", "Malformed list of cards.");
+      }
+      const found = /* @__PURE__ */ new Map();
+      for (const row of await backend.operativesByCards(cards.map(cardIx))) {
+        let op = null;
+        try {
+          op = openOperative(row);
+        } catch {
+        }
+        if (op && typeof op.card === "string" && op.role !== "retired") found.set(op.card, op);
+      }
+      return json(200, {
+        cards: cards.map((card) => {
+          const op = found.get(card);
+          if (!op) return null;
+          if (dormant(op)) return { codename: op.codename, kind: op.kind, off: true };
+          return { codename: op.codename, kind: op.kind, enc_pub: op.enc_pub, sig_pub: op.sig_pub, kem_pub: op.kem_pub ?? null };
+        })
       });
     },
     // Nothing but a signature check. A device that was charged a try at the
@@ -6002,8 +6145,8 @@ ${inviteIx}`;
     // locked for its own keys (the station cannot use it). Once: after that
     // it changes hands only with the account's keys (/identity/rotate).
     // `replace` starts over with an empty list, for an account whose key on
-    // file will not open with its keys any more (its contacts are still
-    // tied to it here, and their ties are handed over again).
+    // file will not open with its keys any more (its contacts are lost with
+    // the list: nobody else has it).
     async "/book/key"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { book_key } = body;
@@ -6032,40 +6175,51 @@ ${inviteIx}`;
       }
       return json(200, { rev: rev + 1 });
     },
-    // One of two contacts makes the secret their mailboxes come from (a
-    // "tie") and leaves it here for the other, locked like a message for the
-    // other's keys: the station passes it on and cannot open it. `mark` is a
-    // short name for the tie (it says nothing about the tie or its
+    // The meeting place of two contacts (see "connections" in core/crypto.js):
+    // signed with a key only the two of them can make, so the station sees
+    // that someone who holds this place is asking, and not who. One of them
+    // leaves the secret their mailboxes will come from, locked like a message
+    // for the other's keys: the station keeps it and cannot open it. `mark`
+    // is a short name for the secret (it says nothing about it or its
     // mailboxes) by which each side sees whether it already holds this one.
-    // Either may leave a new one in place of the one they saw here; of two
-    // left at once, the first stays and the other device takes it over.
-    async "/contacts/handover"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const name = text(body.to).toLowerCase();
-      const to = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      const gone = new HttpError(404, "no_such_contact", "You have no contact with that username.");
-      if (!to || to.id === me.id || to.role === "retired" || dormant(to)) throw gone;
+    // Either may leave a new one in place of the one they saw here (`over`:
+    // its mark; null: none); of two left at once the first stays, and the
+    // other device is shown it and takes it over. It costs a stamp, like
+    // anything else that makes the station keep something for nobody it knows.
+    async "/meet/leave"(req, route, bodyText, body) {
+      const ix = vault.index("meet", requireKey(req, route, bodyText));
       const { sealed, mark } = body;
-      if (!isSoundHandover(sealed) || typeof mark !== "string" || !TIE_MARK_RE.test(mark)) throw new HttpError(400, "bad_request", "Malformed tie.");
-      const row = await backend.getChannel(me.id, to.id);
-      const info = channelInfo(row);
-      if (info?.linked !== true) throw gone;
-      const changed = new HttpError(409, "conflict", "That connection changed while this was in progress. Try again.");
       const over = body.over ?? null;
-      if (over !== null && (typeof over !== "string" || !TIE_MARK_RE.test(over))) throw new HttpError(400, "bad_request", "Malformed tie.");
-      if ((info.handover?.mark ?? null) !== over) throw changed;
-      if (await handoversHeld(to.id)) throw changed;
+      if (!isSoundHandover(sealed) || typeof mark !== "string" || !TIE_MARK_RE.test(mark) || over !== null && (typeof over !== "string" || !TIE_MARK_RE.test(over))) throw new HttpError(400, "bad_request", "Malformed shared secret.");
+      const stamp = stampOf(body);
+      const row = await backend.getMark(ix);
+      const held = row ? openMark(row) : null;
+      const current = held && held.until > now() && typeof held.sealed === "string" ? held : null;
+      const changed = () => new HttpError(409, "conflict", "The other side left a new shared secret first.", { current: current ? { mark: current.mark, sealed: current.sealed } : null });
+      if ((current?.mark ?? null) !== over) throw changed();
       const period = stampPeriod();
-      const counted = Object.fromEntries(Object.entries(info.swaps ?? {}).filter(([id, v]) => (id === me.id || id === to.id) && Array.isArray(v) && v[0] === period && Number.isInteger(v[1])));
-      if (info.handover) {
-        const mine = counted[me.id]?.[1] ?? 0;
-        if (mine >= HANDOVER_SWAPS_PER_PERIOD) throw new HttpError(429, "too_many", "The secret you share with this contact was renewed too often today. Try again tomorrow.");
-        counted[me.id] = [period, mine + 1];
-      }
-      const { swaps: _old, ...rest } = info;
-      const next = sealChannel(me.id, to.id, { ...rest, handover: { from: me.id, mark, sealed }, ...Object.keys(counted).length ? { swaps: counted } : {} });
-      if (!await backend.updateChannel(me.id, to.id, next, row.sealed)) throw changed;
-      return json(200, { to: to.codename, stored: true });
+      const swaps = current && Array.isArray(current.swaps) && current.swaps[0] === period && Number.isInteger(current.swaps[1]) ? current.swaps[1] : 0;
+      if (current && swaps >= MEET_SWAPS_PER_PERIOD) throw new HttpError(429, "too_many", "The secret you share with this contact was renewed too often today. Try again tomorrow.");
+      await spendStamp(stamp);
+      const next = sealNote(ix, { sealed, mark, swaps: [period, current ? swaps + 1 : 0], until: now() + MEET_MS });
+      const filed = row ? await backend.updateMark(ix, next, row.sealed) : await backend.insertMark({ ix, sealed: next }).then(() => true, (e) => {
+        if (e.code === "conflict") return false;
+        throw e;
+      });
+      if (!filed) throw new HttpError(409, "conflict", "That connection changed while this was in progress. Try again.");
+      return json(200, { stored: true });
+    },
+    // What is waiting at a set of meeting places, each proved with its own
+    // key, as mailboxes are looked into (see /box/list).
+    async "/meet/get"(req, route, bodyText, body) {
+      const ixs = requireBoxes(route, body, "meet\n", MAX_CONTACTS, (addr) => vault.index("meet", addr));
+      const rows = new Map((await backend.marksByIndexes(ixs)).map((r) => [r.ix, r]));
+      return json(200, {
+        places: ixs.map((ix) => {
+          const held = rows.has(ix) ? openMark(rows.get(ix)) : null;
+          return held && held.until > now() && typeof held.sealed === "string" ? { mark: held.mark, sealed: held.sealed } : null;
+        })
+      });
     },
     // Collect stamps (see "stamps" in core/crypto.js). The account is known
     // here, and counted; what it is given is worked out on hidden values, so
@@ -6085,44 +6239,94 @@ ${me.id}`));
       await countStamps(me, period, answer2.evaluated.length);
       return json(200, { period, ...answer2 });
     },
+    // ---- invitations ----
+    //
+    // An invitation is made on its inviter's device (see "connections" in
+    // core/crypto.js). The station is told the code it will be asked about,
+    // what kind of account it makes, and two values that mean something only
+    // together with what the device keeps to itself. It checks that the
+    // account may invite and counts the invitation against it; the note it
+    // files says nothing about who made it.
     async "/invites/create"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (!recruits(me)) throw new HttpError(403, "forbidden", "This account cannot invite people.");
       const grant = body.grant === "handler" ? "handler" : "contact";
       if (grant === "handler" && me.role !== "admin") throw new HttpError(403, "forbidden", "Only the admin can invite an organizer.");
       const kind = grant === "contact" && body.kind === "agent" ? "agent" : "human";
-      const label = cleanHint(body.label);
-      const full = async (extra) => {
-        const open = (await pendingInvites(me)).length + extra;
-        if (open > MAX_PENDING_INVITES) return new HttpError(429, "too_many", "Too many open invitations. Cancel one first.");
-        if (grant === "contact" && open + (await contactsOf(me)).length > MAX_CONTACTS) {
-          return new HttpError(429, "contacts_full", `An account can have ${MAX_CONTACTS} contacts. Delete a connection first.`);
-        }
-        if (me.role !== "admin" && open + (await contactsOf(me)).filter((c) => c.mine).length > MAX_HANDLER_CIRCLE) {
-          return new HttpError(429, "circle_full", `This account can invite ${MAX_HANDLER_CIRCLE} people, open invitations included.`);
-        }
-        return null;
+      const { code, refund, made } = body;
+      if (typeof code !== "string" || !INVITE_CODE_RE.test(code) || typeof refund !== "string" || !INVITE_REFUND_RE.test(refund) || typeof made !== "string" || !INVITE_REFUND_RE.test(made) || made === refund) throw new HttpError(400, "bad_request", "Malformed invitation.");
+      const ix = inviteIxOf(code);
+      const own = { ix, refund, made };
+      const counted = countedAs(made, ix);
+      const check = madeCheck(made);
+      const answer2 = (i) => json(201, { kind: i.kind, grant: i.grant, expires_at: i.expires_at, ...i.only === "member" ? { only: "member" } : {} });
+      const refused = () => new HttpError(409, "conflict", "That invitation could not be made. Make a new one.");
+      let inv = {
+        kind,
+        grant,
+        depth: depthOf(me) + 1,
+        created_at: iso(now()),
+        expires_at: iso(now() + INVITE_TTL_MS),
+        refund,
+        check,
+        salt: randomToken(16),
+        pending: true,
+        until: now() + COUNTS_KEPT_MS
       };
-      const before = await full(1);
-      if (before) throw before;
-      const code = randomToken(18);
-      const id = crypto.randomUUID();
-      const inv = { kind, grant, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
-      const codeIx = vault.index("invite", code);
-      await backend.insertInvite({ id, code_ix: codeIx, owner: me.id, sealed: vault.seal("invite", id, inv, inviteBind(me.id, codeIx)) });
-      const after = await full(0);
-      if (after) {
-        await backend.removeInvite(id, me.id);
-        throw after;
+      const place = (c) => {
+        if (c.made.includes(`m:${counted}`)) return { have: true, memberOnly: true };
+        if (c.made.includes(counted)) return { have: true, memberOnly: false };
+        if (c.made.length >= MAX_PENDING_INVITES) throw new HttpError(429, "too_many", "Too many open invitations. Cancel one first.");
+        if (me.role !== "admin" && placesUsed(c) >= MAX_HANDLER_CIRCLE) {
+          if (inv.grant !== "contact" || inv.kind !== "human") {
+            throw new HttpError(429, "circle_full", `This account has brought in ${MAX_HANDLER_CIRCLE} new people or AI agents, which is all one account can. It can still invite someone who already has an account.`);
+          }
+          return { have: false, memberOnly: true };
+        }
+        return { have: false, memberOnly: false };
+      };
+      if (!place(await countsOf(me)).have) {
+        await countUp(
+          "invite-day",
+          me,
+          stampPeriod(),
+          1,
+          MAX_INVITES_PER_PERIOD,
+          () => new HttpError(429, "too_many", "This account has made as many invitations as it can in one day. Try again tomorrow.")
+        );
       }
-      return json(201, { id, code, kind, grant, label, expires_at: inv.expires_at });
+      let sealed = sealNote(ix, inv);
+      if (!await putNote(ix, sealed)) {
+        const there = await inviteAt(ix);
+        if (!there || !inviteOf(there.inv, refund, check) || there.inv.closed) throw refused();
+        if (!there.inv.pending) return answer2(there.inv);
+        ({ inv } = there);
+        sealed = there.row.sealed;
+      }
+      let memberOnly = false;
+      try {
+        await changeCounts(me, (c) => {
+          const at = place(c);
+          ({ memberOnly } = at);
+          return at.have ? c : { ...c, made: [...c.made, memberOnly ? `m:${counted}` : counted] };
+        });
+      } catch (e) {
+        await shutInvite(me, own, "draft").catch(() => {
+        });
+        throw e;
+      }
+      const { pending, ...open } = { ...inv, ...memberOnly ? { only: "member" } : {} };
+      if (await backend.updateMark(ix, sealNote(ix, open), sealed)) return answer2(open);
+      const gone = await shutInvite(me, own, "draft");
+      if (gone.open) return answer2(gone.open);
+      throw refused();
     },
-    // Whether an invitation can still be used: asked by the sign-up screen as
-    // soon as it opens, so nobody fills in a form for a link that is dead.
-    // Not signed (whoever asks has no account yet). Only someone who holds
-    // the code can ask about it (it is 144 random bits). Nothing is counted,
-    // changed or stored, so whoever has seen the link can watch for free
-    // whether it was used yet; they could as well use it themselves.
+    // Whether an invitation can still be used, and what for: asked by the
+    // sign-up screen as soon as it opens, so nobody fills in a form for a
+    // link that is dead. Not signed (whoever asks has no account yet). Only
+    // someone who holds the link can ask about it (144 random bits). Nothing
+    // is counted, changed or stored, so whoever has seen the link can watch
+    // for free whether it was used yet; they could as well use it themselves.
     async "/invites/check"(req, route, bodyText, body) {
       if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
       const dead = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
@@ -6130,107 +6334,90 @@ ${me.id}`));
       if (typeof invite !== "string" || invite.length < 16 || invite.length > 128) throw dead;
       if (founder && sameSecret(invite, founder)) {
         if ((await backend.operativesByIds([founderId])).length > 0) throw dead;
-        return json(200, { valid: true });
+        return json(200, { valid: true, kind: "human", grant: "founder" });
       }
-      const row = await backend.inviteByIndex(vault.index("invite", invite));
-      let inv = null;
-      try {
-        inv = row ? inviteOf(row) : null;
-      } catch {
-      }
-      if (!inv || Date.parse(inv.expires_at) <= now()) throw dead;
-      return json(200, { valid: true, expires_at: inv.expires_at });
+      const found = INVITE_CODE_RE.test(invite) ? await inviteAt(inviteIxOf(invite)) : null;
+      if (!found || !inviteLive(found.inv)) throw dead;
+      return json(200, { valid: true, kind: found.inv.kind, grant: found.inv.grant, expires_at: found.inv.expires_at, ...found.inv.only === "member" ? { only: "member" } : {} });
     },
-    async "/invites/list"(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText);
-      return json(200, { invites: await pendingInvites(me) });
-    },
-    async "/invites/revoke"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const id = text(body.id);
-      if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new HttpError(400, "bad_request", "Malformed invitation id.");
-      return json(200, { revoked: await backend.removeInvite(id, me.id) });
-    },
-    // Delete your connection with one contact. Either of the two may do it,
-    // whoever invited whom. Both accounts stay, and so do everyone else's
-    // connections: only the tie between these two goes, with every message
-    // that went either way between them. An AI agent talks only to whoever
-    // set it up, so deleting that connection deletes the agent's account.
-    // To connect again, one of the two sends the other a new invitation.
-    async "/contacts/remove"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot delete its connection. The person who set it up can.");
-      const name = text(body.codename).toLowerCase();
-      const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      const tie = target && target.id !== me.id ? await backend.getChannel(me.id, target.id) : null;
-      const info = channelInfo(tie);
-      const gone = new HttpError(404, "no_such_contact", "You have no contact with that username.");
-      if (!info || info.linked !== true && info.sponsor !== me.id) throw gone;
-      const close = boxesToClose(route, body);
-      await countCloses(me, close);
-      await emptyBoxes(close, "gone");
-      let deleted = false;
-      if (info.linked === true) {
-        if (target.kind === "agent" || target.role === "retired") {
-          await removeAccount(target);
-          deleted = true;
-        } else {
-          await backend.removeChannel(me.id, target.id);
-        }
-      } else {
-        await backend.removeChannel(me.id, target.id);
-      }
-      return json(200, { removed: target.codename, account_deleted: deleted });
-    },
-    // Who an invitation is from, asked by an account that already exists
-    // before it connects (see /invites/accept). Changes nothing.
-    async "/invites/open"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const { inv, owner } = await inviteForMember(me, body);
-      return json(200, { from: owner.codename, expires_at: inv.expires_at });
+    // How a set of invitations are doing, asked by the device that made them
+    // (it knows their codes; nobody is asked who they are). One that was used
+    // comes with the hello its user left: only the inviter's device can read
+    // it. Changes nothing: the device closes each invitation once it has
+    // what it needs (/invites/close).
+    async "/invites/look"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
+      const { codes } = body;
+      if (!Array.isArray(codes) || codes.length < 1 || codes.length > MAX_INVITES_AT_ONCE || new Set(codes).size !== codes.length || codes.some((c) => typeof c !== "string" || !INVITE_CODE_RE.test(c))) throw new HttpError(400, "bad_request", "Malformed list of invitations.");
+      const ixs = codes.map(inviteIxOf);
+      const rows = new Map((await backend.marksByIndexes(ixs)).map((r) => [r.ix, r]));
+      return json(200, {
+        invites: ixs.map((ix) => {
+          const inv = rows.has(ix) ? openMark(rows.get(ix)) : null;
+          if (!inv || typeof inv.refund !== "string" || !(inv.until > now()) || inv.closed || inv.pending) return null;
+          const about = { kind: inv.kind, grant: inv.grant, expires_at: inv.expires_at, ...inv.only === "member" ? { only: "member" } : {} };
+          if (inv.used) return { ...about, state: "used", how: inv.used.how, at: inv.used.at, ...typeof inv.used.hello === "string" ? { hello: inv.used.hello } : {} };
+          return { ...about, state: Date.parse(inv.expires_at) > now() ? "open" : "expired" };
+        }),
+        server_time: iso(now())
+      });
     },
     // An account that already exists uses an invitation to connect with
     // whoever sent it: this is how two people find each other again after a
-    // connection was deleted or an account was deactivated. The invitation is
-    // spent exactly as when a new account is made with it.
-    async "/invites/accept"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const { ix, owner, bad } = await inviteForMember(me, body);
-      if ((await contactsOf(me)).length + (await pendingInvites(me)).filter((i) => i.grant !== "handler").length >= MAX_CONTACTS) {
-        throw new HttpError(429, "contacts_full", `An account can have ${MAX_CONTACTS} contacts, counting its open invitations. Delete a connection or an invitation first.`);
-      }
-      const row = await backend.takeInvite(ix);
-      if (!row || row.owner !== owner.id) throw bad;
-      let inv;
-      try {
-        inv = inviteOf(row);
-      } catch {
-        throw bad;
-      }
-      if (Date.parse(inv.expires_at) <= now() || inv.kind === "agent" || inv.grant === "handler") throw bad;
-      const kept = cleanHint(inv.label);
-      if (await backend.getChannel(owner.id, me.id)) throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
-      try {
-        await backend.insertChannel(owner.id, me.id, sealChannel(
-          owner.id,
-          me.id,
-          { linked: true, by: owner.id, ...kept ? { hint: kept } : {} }
-        ));
-      } catch (e) {
-        if (e.code === "conflict") throw new HttpError(409, "already_connected", `You and ${owner.codename} are already connected.`);
-        throw e;
-      }
-      const [still, meNow] = await Promise.all([operativeById(owner.id), operativeById(me.id)]);
-      const sound = recruits(still) && meNow && meNow.role !== "retired" && !dormant(meNow) && (still.role === "admin" || await circleSize(still) <= MAX_HANDLER_CIRCLE);
-      if (!sound) {
-        await backend.removeChannel(owner.id, me.id);
-        throw bad;
-      }
-      return json(200, { connected: owner.codename });
+    // connection was deleted or an account was deactivated. It leaves its
+    // hello, exactly as a new account does when it signs up with one. Not
+    // signed: the station is not told which account this is, and whoever
+    // holds the link may use it. No account is made, so the inviter's place
+    // comes back when their device collects the hello.
+    async "/invites/use"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
+      const bad = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
+      const { invite, hello } = body;
+      if (typeof invite !== "string" || !INVITE_CODE_RE.test(invite)) throw bad;
+      if (!isSoundHello(hello)) throw new HttpError(400, "bad_request", "Malformed hello.");
+      const ix = inviteIxOf(invite);
+      const found = await inviteAt(ix);
+      if (!found) throw bad;
+      const { row, inv } = found;
+      if (inv.used?.how === "accept" && !inv.closed && sameSecret(inv.used.hello, hello)) return json(200, { used: true });
+      if (!inviteLive(inv)) throw bad;
+      if (inv.kind === "agent" || inv.grant === "handler") throw new HttpError(403, "wrong_invite", "That invitation is for making a new account. It cannot connect an account that already exists.");
+      const used = sealNote(ix, { ...inv, used: { how: "accept", hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+      if (!await backend.updateMark(ix, used, row.sealed)) throw bad;
+      return json(200, { used: true });
     },
-    // Deactivate your own account. It disappears from every contact list, its
-    // open invitations, the AI agents it set up and every message to or from
-    // it are deleted, and nobody else's account or connections are touched.
+    // Take one of your own invitations off the books: cancel it while it is
+    // open, give up one that expired, or clear one that was used once the
+    // hello is safely in your contact list. `keep` is what only the device
+    // that made the invitation has. The place it took comes back, unless a
+    // new account joined with it.
+    async "/invites/close"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      return json(200, await closeInvite(me, body));
+    },
+    // Delete an AI agent you set up: its account goes, with the mailboxes
+    // the two of you share (named by your device: the station cannot tell
+    // which they are; closed and emptied in this same step) and it gives
+    // its place back. Nobody else can do this, and it can be done to nobody
+    // but an AI agent. (A person's connection is deleted by their two
+    // devices alone: see /box/clear. The station is not told.)
+    async "/agents/remove"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot delete accounts.");
+      const close = boxesToClose(route, body);
+      const emptied = async () => {
+        await countCloses(me, close);
+        await emptyBoxes(close, "gone");
+      };
+      if (!await removeAgent(me, body, emptied)) throw new HttpError(404, "no_such_contact", "You have no AI agent with that username.");
+      return json(200, { removed: text(body.codename).toLowerCase(), account_deleted: true });
+    },
+    // Deactivate your own account. Its device names what goes with it (the
+    // station has no list of it): the mailboxes it shares with its contacts,
+    // which are closed and emptied, so each contact's device sees that the
+    // connection is over; its open invitations; and the AI agents it set
+    // up, which are deleted. All of it in this same step, and its contact
+    // list is deleted. Nobody else's account or connections are touched.
     // The username and keys stay, so the same person can sign in later and
     // reactivate; they then need new invitations to connect with anyone.
     // (Asking again finishes a deactivation that failed half way.)
@@ -6238,21 +6425,86 @@ ${me.id}`));
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot deactivate itself. The person who set it up can delete it.");
       const close = boxesToClose(route, body);
+      const invites = body.invites ?? [];
+      const agents = body.agents ?? [];
+      if (!Array.isArray(invites) || invites.length > MAX_INVITES_AT_ONCE || !Array.isArray(agents) || agents.length > MAX_CONTACTS) throw new HttpError(400, "bad_request", "Malformed request.");
+      for (const entry of invites) ownInviteEntry(entry);
+      for (const entry of agents) {
+        try {
+          inviteRefund(entry?.keep);
+        } catch {
+          throw new HttpError(400, "bad_request", "Malformed request.");
+        }
+      }
       await countCloses(me, close);
       await emptyBoxes(close, "gone");
+      for (const entry of invites) await closeInvite(me, entry, "all");
+      for (const entry of agents) await removeAgent(me, entry);
       await setDormant(me.id, true);
       await clearOut(me);
+      await backend.removeBook(me.id);
       return json(200, { codename: me.codename, deactivated: true });
     },
     async "/account/reactivate"(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (dormant(me)) {
         await clearOut(me);
+        await backend.removeBook(me.id);
         await setDormant(me.id, false);
       }
       return json(200, { codename: me.codename, reactivated: true });
     },
-    // Replace this operative's keys (moving to a passkey, changing a PIN).
+    // An account's device has taken connections from before 2026-12-11 into
+    // its own contact list (`contacts`: their usernames), or its owner
+    // deleted them (`gone`). A record is deleted here once both of its
+    // devices have it, or as soon as either deletes the connection. `agents`:
+    // for each AI agent this account set up back then, what its deletion will
+    // be checked against from now on (see /agents/remove).
+    async "/legacy/done"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const names = (v) => Array.isArray(v) && v.length <= 2 * MAX_CONTACTS && v.every((n) => typeof n === "string" && CODENAME_RE.test(n)) ? new Set(v) : null;
+      const kept = names(body.contacts ?? []);
+      const gone = names(body.gone ?? []);
+      const agents = body.agents ?? {};
+      if (!kept || !gone || agents === null || typeof agents !== "object" || Array.isArray(agents)) throw new HttpError(400, "bad_request", "Malformed request.");
+      if (gone.size > 0 && me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot delete its connection. The person who set it up can.");
+      await changeCounts(me, (c) => c, true);
+      const rows = await backend.channelsOf(me.id);
+      const otherId = (r) => r.a === me.id ? r.b : r.a;
+      const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
+      const deleteAgent = (agent) => dropAgent(me, agent);
+      for (const r of rows) {
+        const other = ops.get(otherId(r));
+        const info = channelInfo(r);
+        if (!other || !info || other.role === "retired" || dormant(other)) {
+          if (other?.role === "retired" && other.kind === "agent" && inviterOf(r, me, other) === me.id) await deleteAgent(other);
+          await backend.removeChannel(me.id, otherId(r));
+          continue;
+        }
+        if (gone.has(other.codename) && (info.linked === true || info.sponsor === me.id) || info.linked !== true && info.sponsor === me.id && kept.has(other.codename)) {
+          if (info.linked === true && other.kind === "agent" && inviterOf(r, me, other) === me.id) await deleteAgent(other);
+          await backend.removeChannel(me.id, other.id);
+          continue;
+        }
+        if (info.linked !== true || !kept.has(other.codename) || info.done?.[me.id] === true) continue;
+        if (other.kind === "agent" && inviterOf(r, me, other) === me.id) {
+          const refund = Object.hasOwn(agents, other.codename) ? agents[other.codename] : null;
+          if (typeof refund !== "string" || !INVITE_REFUND_RE.test(refund)) throw new HttpError(400, "bad_request", "Malformed request.");
+          const [row] = await backend.operativesByIds([other.id]);
+          const current = openOperative(row);
+          if (current && current.role !== "retired" && current.owner == null) {
+            const { id, phone_e164, created_at, ...record } = current;
+            if (!await backend.updateOperative(id, sealOperative(id, { ...record, owner: refund }), row.sealed)) throw new HttpError(409, "conflict", "That account changed while this was in progress. Try again.");
+          }
+        }
+        if (info.done?.[other.id] === true) await backend.removeChannel(me.id, other.id);
+        else if (!await backend.updateChannel(me.id, other.id, sealChannel(me.id, other.id, { ...info, done: { ...info.done, [me.id]: true } }), r.sealed)) {
+          throw new HttpError(409, "conflict", "That connection changed while this was in progress. Try again.");
+        }
+      }
+      return json(200, { done: true });
+    },
+    // Replace this account's keys (moving to a passkey, changing a PIN).
     // Signed with the current key like any request, and carrying a proof made
     // with the new one, and the key of the contact list locked again for the
     // new keys (it goes on file in the same step as they do, so the list is
@@ -6263,10 +6515,9 @@ ${me.id}`));
     // (`close`, each proved with its own key: the station cannot tell which
     // they are), and they are closed here before the keys change: what was
     // waiting in them was encrypted for the old keys and is destroyed, and
-    // nothing can be put in them again. `ties` lists the marks of the shared
-    // secrets the device knows. If a contact has left one here that is not
-    // among them, its mailboxes would stay open: the change is refused and
-    // the device looks again first.
+    // nothing can be put in them again. The account and each contact then
+    // agree on a new secret at their meeting place, which follows from the
+    // new keys (see /meet/leave).
     async "/identity/rotate"(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { enc_pub, sig_pub, kem_pub, proof } = body;
@@ -6277,8 +6528,6 @@ ${me.id}`));
       if (!isSoundBookKey(book_key)) throw new HttpError(400, "needs_update", OUT_OF_DATE);
       const pin = pinMark(body);
       if (enc_pub === me.enc_pub || sig_pub === me.sig_pub || kem_pub === me.kem_pub) throw new HttpError(400, "bad_request", "The new keys must differ from the current ones.");
-      const held = body.ties ?? [];
-      if (!Array.isArray(held) || held.length > 2 * MAX_CONTACTS || held.some((m) => typeof m !== "string" || !TIE_MARK_RE.test(m))) throw new HttpError(400, "bad_request", "Malformed list of ties.");
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
       if (!fresh || typeof proof !== "string" || !/^[A-Za-z0-9_-]{86}$/.test(proof) || !verifyRotation({ station: stationId, codename: me.codename, enc_pub, sig_pub, kem_pub, ts }, proof)) {
@@ -6291,14 +6540,12 @@ ${me.id}`));
       if (pin !== void 0 && current.pin === pin) throw new HttpError(400, "bad_request", "New keys need a new epoch.");
       if (current.role === "retired") throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
       const close = boxesToClose(route, body);
-      for (const c of await contactsOf(me)) {
-        if (c.handover && c.role !== "retired" && !held.includes(c.handover.mark)) {
-          await holdHandovers(me.id);
-          throw new HttpError(409, "ties_changed", `${c.codename} left a new shared secret while this was in progress. Try again.`, { contact: c.codename });
-        }
-      }
+      const invites = body.invites ?? [];
+      if (!Array.isArray(invites) || invites.length > MAX_INVITES_AT_ONCE) throw new HttpError(400, "bad_request", "Malformed request.");
+      for (const entry of invites) ownInviteEntry(entry);
       await countCloses(me, close);
       const destroyed = await emptyBoxes(close, "keys_changed");
+      for (const entry of invites) await closeInvite(me, entry, "unused");
       const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
       if (!await backend.updateOperative(id, sealOperative(id, { ...record, enc_pub, sig_pub, kem_pub, pin, book_key }), row.sealed)) throw busy;
       return json(200, { codename: me.codename, rotated: true, destroyed });
@@ -6441,10 +6688,12 @@ ${me.id}`));
     // body carries them (a request has room for one signature in its headers).
     async "/box/list"(req, route, bodyText, body) {
       const ixs = requireBoxes(route, body);
-      const drops = await settleRows(await backend.dropsByBoxes(ixs));
+      const [drops, closed] = await Promise.all([backend.dropsByBoxes(ixs).then(settleRows), closedHow(ixs)]);
       return json(200, {
         // (in the order asked; a started message that was never handed in is not shown once its time is up)
         boxes: ixs.map((ix) => drops.filter((d) => d.box === ix).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(dropSummary)),
+        // for each: null, or how it was closed for good (`gone`: the connection was deleted; `keys_changed`: the two make a new one)
+        closed,
         server_time: iso(now())
       });
     },
@@ -6475,7 +6724,23 @@ ${me.id}`));
       return json(200, { cleared: true, ...body.how === "keys_changed" ? { destroyed } : {} });
     }
   };
-  for (const old of ["/drops/create", "/drops/deposit", "/drops/open", "/drops/burn", "/drops/recall", "/receipts", "/receipts/shred", "/transport/send"]) {
+  for (const old of [
+    "/drops/create",
+    "/drops/deposit",
+    "/drops/open",
+    "/drops/burn",
+    "/drops/recall",
+    "/receipts",
+    "/receipts/shred",
+    "/transport/send",
+    // (and from before connections moved to the devices, 2026-12-11)
+    "/contacts/handover",
+    "/contacts/remove",
+    "/invites/list",
+    "/invites/revoke",
+    "/invites/open",
+    "/invites/accept"
+  ]) {
     routes[old] = async () => {
       throw new HttpError(409, "needs_update", OUT_OF_DATE);
     };
@@ -6628,39 +6893,19 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       }
       return out;
     },
-    async updateOperative(id, sealed, expected) {
-      return (await rest("PATCH", `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, { sealed })).length > 0;
+    /** The accounts filed under these card indexes. */
+    async operativesByCards(ixs) {
+      return rest("POST", "/rpc/operatives_by_cards", { ixs });
+    },
+    // `cardIx`: file the account under this card index from now on (a conflict if another account is).
+    async updateOperative(id, sealed, expected, cardIx) {
+      const change = cardIx == null ? { sealed } : { sealed, card_ix: cardIx };
+      return (await rest("PATCH", `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, change)).length > 0;
     },
     async removeOperative(id) {
       await rest("DELETE", `/operatives?id=eq.${q(id)}`, void 0, { returning: false });
     },
-    async insertInvite(row) {
-      await rest("POST", "/invites", row, { returning: false });
-    },
-    async inviteByIndex(ix) {
-      return first(await rest("GET", `/invites?code_ix=eq.${q(ix)}&limit=1`));
-    },
-    // DELETE ... RETURNING: only one caller can ever get the row back.
-    async takeInvite(ix) {
-      return first(await rest("DELETE", `/invites?code_ix=eq.${q(ix)}`));
-    },
-    async invitesByOwner(owner) {
-      return readAll(`/invites?owner=eq.${q(owner)}`, "id");
-    },
-    async allInvites() {
-      return readAll("/invites", "id");
-    },
-    async removeInvite(id, owner) {
-      return (await rest("DELETE", `/invites?id=eq.${q(id)}&owner=eq.${q(owner)}`)).length > 0;
-    },
-    async insertChannel(a, b, sealed) {
-      const [x, y] = [a, b].sort();
-      await rest("POST", "/channels", { a: x, b: y, sealed }, { returning: false });
-    },
-    async getChannel(a, b) {
-      const [x, y] = [a, b].sort();
-      return first(await rest("GET", `/channels?a=eq.${q(x)}&b=eq.${q(y)}&limit=1`));
-    },
+    // Connections from before 2026-12-11, until each is in its two devices' own lists. Nothing new is written here.
     async channelsOf(id) {
       return readAll(`/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, "a.asc,b");
     },
@@ -6727,8 +6972,12 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       }
       return (await rest("PATCH", `/books?id=eq.${q(id)}&rev=eq.${Number(rev)}`, { sealed, rev: rev + 1 })).length > 0;
     },
-    // Small sealed notes filed under a keyed index: used stamps, and how many
-    // stamps an account has taken. Filing one that is already there fails.
+    async removeBook(id) {
+      await rest("DELETE", `/books?id=eq.${q(id)}`, void 0, { returning: false });
+    },
+    // Small sealed notes filed under a keyed index: used stamps, closed
+    // mailboxes, invitations, what waits at a meeting place, an account's
+    // counts. Filing one that is already there fails.
     async insertMark(row) {
       await rest("POST", "/marks", row, { returning: false });
     },
@@ -6738,11 +6987,18 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async updateMark(ix, sealed, expected) {
       return (await rest("POST", "/rpc/cas_mark", { ix, expected, sealed })).length > 0;
     },
+    async marksByIndexes(ixs) {
+      const out = [];
+      for (let i = 0; i < ixs.length; i += 60) out.push(...await rest("POST", "/rpc/marks_by_indexes", { ixs: ixs.slice(i, i + 60) }));
+      return out;
+    },
     async allMarks() {
       return readAll("/marks", "ix");
     },
-    async removeMark(ix) {
-      await rest("POST", "/rpc/remove_mark", { ix }, { returning: false });
+    /** `expected`: only if the note is still the one the caller read. */
+    async removeMark(ix, expected) {
+      if (expected === void 0) await rest("POST", "/rpc/remove_mark", { ix }, { returning: false });
+      else await rest("POST", "/rpc/remove_mark_if", { ix, expected }, { returning: false });
     },
     async insertStrike(row) {
       await rest("POST", "/strikes", row, { returning: false });
