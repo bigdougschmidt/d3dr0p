@@ -463,7 +463,7 @@ try {
   // a message that went away after the list was drawn (here: deleted behind the
   // app's back, as when its sender takes it back): tapping it says so, and the list catches up
   const waitingRows = () => [...backend._tables.drops.values()]
-    .map((row) => ({ row, bind: `${row.sender}|${row.recipient}` }))
+    .map((row) => ({ row, bind: `box|${row.box}` }))
     .map((r) => ({ ...r, drop: vault.open('drop', r.row.id_ix, r.row.sealed, r.bind) }))
     .filter((r) => r.drop.body && !r.drop.burned_at)
     .sort((a, b) => a.drop.created_at.localeCompare(b.drop.created_at));
@@ -500,7 +500,7 @@ try {
   await heronCard.getByText('1 new message for you').waitFor();
   assert.equal(waitingRows().length, 2);
   const notWanted = [...backend._tables.drops.values()]
-    .map((row) => vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`))
+    .map((row) => vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`))
     .filter((d) => d.burn_method === 'burned_by_recipient' && !d.opened_at);
   assert.equal(notWanted.length, 1, 'destroyed on the server, unopened');
   assert.equal(notWanted[0].body, null);
@@ -605,6 +605,8 @@ try {
   assert.equal(await fourth.page.getByRole('button', { name: /Account options/ }).count(), 0);
   await snap(fourth.page, '15o-deactivated');
   await asset.page.evaluate(() => document.dispatchEvent(new Event('visibilitychange'))); // as when the phone is picked up again
+  // (that look also empties the mailboxes the two shared, so the list takes a moment longer to settle)
+  await asset.page.waitForFunction(() => document.querySelectorAll('.contact').length === 0);
   await asset.page.getByRole('button', { name: 'New message to night-heron' }).waitFor();
   assert.equal(await asset.page.locator('.contact').count(), 0, 'gone from the list of the one it was connected with');
   // signing in again shows the same screen, and the way back
@@ -691,7 +693,7 @@ try {
   assert.equal(await asset.page.locator('.waiting').count(), 1, 'the message is still waiting');
   assert.equal(await asset.page.getByText('For the right face only.').count(), 0);
   const unread = [...backend._tables.drops.values()]
-    .map((row) => vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`))
+    .map((row) => vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`))
     .filter((d) => !d.burned_at);
   assert.equal(unread.length, 1);
   assert.equal(unread[0].opened_at, null, 'nothing was opened');
@@ -740,13 +742,24 @@ try {
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
 
   // --- only ash-free, encrypted rows are left on the server
-  assert.equal(backend._tables.drops.size, 9, 'one message still waiting (the wrong face did not open it), and receipts (they go a day after deletion): the first message, the reply, the one destroyed by a key change, two messages read and deleted, the one that was taken back, the one that would not open and the one deleted unread; the removed contact took theirs along');
+  // One message is still waiting (the wrong face did not open it). The rest
+  // are records of how messages ended, which go a day after deletion: those
+  // in mailboxes that a PIN change replaced are gone already on the side
+  // that read from them, and stay for that day on the side that wrote.
+  const left = [...backend._tables.drops.values()].map((row) => vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`));
+  assert.equal(left.filter((d) => !d.burned_at).length, 1, 'one message still waiting');
+  assert.ok(left.length >= 5 && left.length <= 9, `${left.length} records left`);
+  assert.ok(left.some((d) => d.burn_method === 'keys_changed'), 'the message a key change destroyed still says so to its sender');
   for (const row of backend._tables.drops.values()) {
-    const left = vault.open('drop', row.id_ix, row.sealed, `${row.sender}|${row.recipient}`);
+    const left = vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`);
     if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');
     else assert.match(left.body, /^D3D2\.[A-Z0-9]{10}\.[A-Za-z0-9_-]{2198,4843}$/);
   }
   assert.equal(new Set([...backend._tables.drops.values()].map((row) => row.sealed.length)).size, 1);
+  // a message's row says which mailbox it is in (a keyed index) and nothing about either account; every contact list is one sealed block of one size
+  for (const row of backend._tables.drops.values()) assert.deepEqual(Object.keys(row).sort(), ['box', 'id_ix', 'rev', 'sealed']);
+  assert.ok(backend._tables.books.size >= 3);
+  assert.equal(new Set([...backend._tables.books.values()].map((row) => row.sealed.length)).size, 1);
   // refusals this test provokes on purpose (wrong sign-ins, a stale key, a
   // message that was gone) come back inside wrapped answers, so the browser
   // logs nothing for them

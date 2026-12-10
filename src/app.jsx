@@ -147,7 +147,8 @@ export function App() {
     // A message left open is burned on the way out; the keys are zeroed only
     // once that request has gone (it may need to be signed twice).
     const burned = s && dropId ? api.burnDrop(s.identity, dropId, { keepalive: true }).catch(() => {}) : Promise.resolve();
-    burned.finally(() => wipeIdentity(s?.identity));
+    // (what the client keeps in memory about the account while signed in goes with the keys)
+    burned.finally(() => { if (s) api.forget(s.identity); wipeIdentity(s?.identity); });
     setSession(null);
     setFlash(reason);
     setJoining('');
@@ -1334,10 +1335,16 @@ function Contacts({ session, go, refreshMe, alive }) {
       }
       if (!alive(identity)) return;
       setAsking('');
-      setDone(organizer
-        ? `${c.codename} is off your list of organizers.`
-        : c.kind === 'agent' ? `${c.codename} was deleted.` : `Your connection with ${c.codename} is deleted.`);
-      await refreshMe();
+      // (the list is brought up to date before it says so)
+      try {
+        await refreshMe();
+      } finally {
+        if (alive(identity)) {
+          setDone(organizer
+            ? `${c.codename} is off your list of organizers.`
+            : c.kind === 'agent' ? `${c.codename} was deleted.` : `Your connection with ${c.codename} is deleted.`);
+        }
+      }
     }).finally(() => { working.current = false; });
   };
   const row = (c, organizer) => (

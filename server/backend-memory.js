@@ -7,12 +7,14 @@ export function createMemoryBackend() {
   const operatives = new Map(); // id -> { id, codename_ix, sealed }
   const invites = new Map(); // id -> { id, code_ix, owner, sealed }
   const channels = new Map(); // "a|b" (sorted) -> { a, b, sealed }
-  const drops = new Map(); // id_ix -> { id_ix, sender, recipient, rev, sealed }
+  const drops = new Map(); // id_ix -> { id_ix, box, rev, sealed }
   const strikes = new Map(); // id -> { id, key_ix, sealed }
+  const books = new Map(); // account id -> { id, rev, sealed }
+  const marks = new Map(); // ix -> { ix, sealed }
   const pair = (a, b) => [a, b].sort().join('|');
 
   return {
-    _tables: { operatives, invites, channels, drops, strikes },
+    _tables: { operatives, invites, channels, drops, strikes, books, marks },
 
     async insertOperative(row) {
       if (operatives.has(row.id)) throw conflict();
@@ -38,7 +40,7 @@ export function createMemoryBackend() {
       operatives.delete(id);
       for (const [k, i] of invites) if (i.owner === id) invites.delete(k);
       for (const [k, c] of channels) if (c.a === id || c.b === id) channels.delete(k);
-      for (const [k, d] of drops) if (d.sender === id || d.recipient === id) drops.delete(k);
+      books.delete(id);
     },
 
     async insertInvite(row) {
@@ -79,6 +81,13 @@ export function createMemoryBackend() {
     async channelsOf(id) {
       return [...channels.values()].filter((c) => c.a === id || c.b === id).map(copy);
     },
+    /** Replace a tie's sealed record only if it is still the one that was read. */
+    async updateChannel(a, b, sealed, expected) {
+      const c = channels.get(pair(a, b));
+      if (!c || c.sealed !== expected) return false;
+      c.sealed = sealed;
+      return true;
+    },
     /** Delete the tie between two accounts; says whether a row went away. */
     async removeChannel(a, b) {
       return channels.delete(pair(a, b));
@@ -102,11 +111,8 @@ export function createMemoryBackend() {
       d.rev = rev + 1;
       return true;
     },
-    async dropsBySender(id) {
-      return [...drops.values()].filter((d) => d.sender === id).map(copy);
-    },
-    async dropsByRecipient(id) {
-      return [...drops.values()].filter((d) => d.recipient === id).map(copy);
+    async dropsByBoxes(boxes) {
+      return [...drops.values()].filter((d) => boxes.includes(d.box)).map(copy);
     },
     async allDrops() {
       return [...drops.values()].map(copy);
@@ -117,12 +123,39 @@ export function createMemoryBackend() {
       drops.delete(ix);
       return true;
     },
-    /** Delete every message, read or not, that went either way between two accounts. */
-    async removeDropsBetween(a, b) {
-      for (const [k, d] of drops) if ((d.sender === a && d.recipient === b) || (d.sender === b && d.recipient === a)) drops.delete(k);
+    async removeDropsOfBox(box) {
+      for (const [k, d] of drops) if (d.box === box) drops.delete(k);
     },
-    async removeDropsOf(id) {
-      for (const [k, d] of drops) if (d.sender === id || d.recipient === id) drops.delete(k);
+
+    async getBook(id) {
+      return copy(books.get(id));
+    },
+    /** Replace the contact list only if `rev` is the version on file (0: none yet). */
+    async putBook(id, rev, sealed) {
+      const have = books.get(id);
+      if ((have?.rev ?? 0) !== rev) return false;
+      books.set(id, { id, rev: rev + 1, sealed });
+      return true;
+    },
+
+    async insertMark(row) {
+      if (marks.has(row.ix)) throw conflict();
+      marks.set(row.ix, { ...row });
+    },
+    async getMark(ix) {
+      return copy(marks.get(ix));
+    },
+    async updateMark(ix, sealed, expected) {
+      const m = marks.get(ix);
+      if (!m || m.sealed !== expected) return false;
+      m.sealed = sealed;
+      return true;
+    },
+    async allMarks() {
+      return [...marks.values()].map(copy);
+    },
+    async removeMark(ix) {
+      marks.delete(ix);
     },
 
     async insertStrike(row) {

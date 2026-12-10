@@ -2,6 +2,14 @@
 // It only ever handles opaque values: random row ids, keyed index digests,
 // revision counters and ciphertext produced by vault.js. Every value placed in
 // a query string is one of those (never raw user input) and is URL-encoded.
+//
+// The database host keeps a log of every request's address, query string
+// included. Nothing that names a mailbox, a message or a note therefore
+// goes into one: the same value asked for on behalf of two accounts would
+// show there that they are connected. Those lookups go through database
+// functions (supabase/migrations/0003_mailboxes.sql), which take the value
+// in the request body. (Accounts and their connections are still looked up
+// by address; taking connections off the server is a later step.)
 
 const PAGE = 500;
 
@@ -97,6 +105,10 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async channelsOf(id) {
       return readAll(`/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, 'a.asc,b');
     },
+    async updateChannel(a, b, sealed, expected) {
+      const [x, y] = [a, b].sort();
+      return (await rest('PATCH', `/channels?a=eq.${q(x)}&b=eq.${q(y)}&sealed=eq.${q(expected)}`, { sealed })).length > 0;
+    },
     async removeChannel(a, b) {
       const [x, y] = [a, b].sort();
       return (await rest('DELETE', `/channels?a=eq.${q(x)}&b=eq.${q(y)}`)).length > 0;
@@ -109,32 +121,70 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       await rest('POST', '/drops', row, { returning: false });
     },
     async getDrop(ix) {
-      return first(await rest('GET', `/drops?id_ix=eq.${q(ix)}&limit=1`));
+      return first(await rest('POST', '/rpc/drop_by_index', { ix }));
     },
     // One conditional UPDATE: atomic in Postgres, so concurrent open/burn/expire
     // cannot both win.
     async casDrop(ix, rev, sealed) {
-      const rows = await rest('PATCH', `/drops?id_ix=eq.${q(ix)}&rev=eq.${Number(rev)}`, { sealed, rev: rev + 1 });
+      const rows = await rest('POST', '/rpc/cas_drop', { ix, was: Number(rev), sealed });
       return rows.length > 0;
     },
-    async dropsBySender(id) {
-      return readAll(`/drops?sender=eq.${q(id)}`, 'id_ix');
-    },
-    async dropsByRecipient(id) {
-      return readAll(`/drops?recipient=eq.${q(id)}`, 'id_ix');
+    /** Every message filed under any of these mailboxes. */
+    async dropsByBoxes(boxes) {
+      const out = [];
+      for (let i = 0; i < boxes.length; i += 40) {
+        const some = { boxes: boxes.slice(i, i + 40) };
+        for (let got = 0; ;) {
+          const page = await rest('POST', `/rpc/drops_in_boxes?order=id_ix.asc&limit=${PAGE}&offset=${got}`, some);
+          if (page.length === 0) break;
+          out.push(...page);
+          got += page.length;
+        }
+      }
+      return out;
     },
     async allDrops() {
       return readAll('/drops', 'id_ix');
     },
     async removeDrop(ix, rev) {
-      return (await rest('DELETE', `/drops?id_ix=eq.${q(ix)}&rev=eq.${Number(rev)}`)).length > 0;
+      return (await rest('POST', '/rpc/remove_drop', { ix, was: Number(rev) })).length > 0;
     },
-    async removeDropsBetween(a, b) {
-      const way = (from, to) => `and(sender.eq.${q(from)},recipient.eq.${q(to)})`;
-      await rest('DELETE', `/drops?or=(${way(a, b)},${way(b, a)})`, undefined, { returning: false });
+    async removeDropsOfBox(box) {
+      await rest('POST', '/rpc/remove_drops_in_box', { box }, { returning: false });
     },
-    async removeDropsOf(id) {
-      await rest('DELETE', `/drops?or=(sender.eq.${q(id)},recipient.eq.${q(id)})`, undefined, { returning: false });
+
+    // An account's contact list: one block only its owner can read, replaced
+    // as a whole and only by whoever has seen the version it replaces.
+    async getBook(id) {
+      return first(await rest('GET', `/books?id=eq.${q(id)}&limit=1`));
+    },
+    async putBook(id, rev, sealed) {
+      if (rev === 0) {
+        try { await rest('POST', '/books', { id, rev: 1, sealed }, { returning: false }); } catch (e) {
+          if (e.code === 'conflict') return false;
+          throw e;
+        }
+        return true;
+      }
+      return (await rest('PATCH', `/books?id=eq.${q(id)}&rev=eq.${Number(rev)}`, { sealed, rev: rev + 1 })).length > 0;
+    },
+
+    // Small sealed notes filed under a keyed index: used stamps, and how many
+    // stamps an account has taken. Filing one that is already there fails.
+    async insertMark(row) {
+      await rest('POST', '/marks', row, { returning: false });
+    },
+    async getMark(ix) {
+      return first(await rest('POST', '/rpc/mark_by_index', { ix }));
+    },
+    async updateMark(ix, sealed, expected) {
+      return (await rest('POST', '/rpc/cas_mark', { ix, expected, sealed })).length > 0;
+    },
+    async allMarks() {
+      return readAll('/marks', 'ix');
+    },
+    async removeMark(ix) {
+      await rest('POST', '/rpc/remove_mark', { ix }, { returning: false });
     },
 
     async insertStrike(row) {

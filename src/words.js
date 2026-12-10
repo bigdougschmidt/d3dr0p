@@ -58,6 +58,7 @@ export function explain(e) {
       case 'bad_proof': return 'The new PIN could not be confirmed. Try again.';
       case 'too_many': return e.message;
       case 'replayed': return 'That request was sent twice. Try again.';
+      case 'bad_stamp': return 'The message could not be sent just now. Try again.';
       case 'not_configured': return 'This service is not set up yet.';
       case 'forbidden': return 'Your account is not allowed to do that.';
       case 'circle_full': return 'You can invite up to three people, counting open invitations. Delete a connection with someone you invited, or cancel an invitation, first.';

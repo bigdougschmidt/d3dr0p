@@ -11,7 +11,7 @@ import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 import { createHandler } from '../server/handler.js';
 import { createMemoryBackend } from '../server/backend-memory.js';
 import { createClient, sealedTransport } from '../core/client.js';
-import { deriveIdentity, keyFingerprint, randomBytes, randomToken } from '../core/crypto.js';
+import { boxKeys, deriveIdentity, keyFingerprint, newTie, publicIdentity, randomBytes, randomToken, sealTie, tieMark } from '../core/crypto.js';
 import { createPerry, plistText } from '../perry/perry.js';
 import { COMMANDS, REPLY_LIMIT_BYTES, fit, handle, plain } from '../perry/commands.js';
 
@@ -320,15 +320,19 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   // the server keeps a copy of a command and shows it again, in the same run and after a restart
   let kept = null;
   let entry = null;
-  twist = async (url, init, res) => {
-    if (url.endsWith('/whoami') && res.ok) {
+  // (what is waiting is what the server lists in the mailbox Perry shares with its owner: the one mailbox Perry asks about when it looks)
+  const lyingList = (change, also = () => null) => async (url, init, res) => {
+    if (url.endsWith('/box/list') && res.ok) {
       const body = await res.json();
-      entry ??= body.waiting.find((w) => w.from === 'quiet-compass') ?? null;
+      if (JSON.parse(init.body).boxes.length === 1) change(body.boxes[0]);
       return json(body);
     }
-    if (url.endsWith('/drops/open') && res.ok) { kept = await res.json(); return json(kept); }
-    return res;
+    return (await also(url, init, res)) ?? res;
   };
+  twist = lyingList(
+    (list) => { entry ??= list.find((d) => d.stored && d.status === 'live') ?? null; },
+    async (url, init, res) => { if (url.endsWith('/box/open') && res.ok) { kept = await res.json(); return json(kept); } return null; },
+  );
   perryClock += 61 * 1000;
   await tell('checkup');
   ran.length = 0;
@@ -336,15 +340,10 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   assert.equal(ran.length, 5);
   assert.equal((await replies()).length, 1);
   assert.ok(kept && entry);
-  twist = async (url, init, res) => {
-    if (url.endsWith('/whoami') && res.ok) {
-      const body = await res.json();
-      body.waiting.push({ ...entry, opened: false });
-      return json(body);
-    }
-    if (url.endsWith('/drops/open') && JSON.parse(init.body).drop_id === entry.drop_id) return json(kept);
-    return res;
-  };
+  twist = lyingList(
+    (list) => { list.push({ ...entry }); },
+    async (url, init) => (url.endsWith('/box/open') && JSON.parse(init.body).drop_id === entry.drop_id ? json(kept) : null),
+  );
   ran.length = 0;
   assert.equal(await perry.cycle(), 'ok');
   perry.close();
@@ -357,28 +356,39 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   assert.equal(fs.statSync(path.join(home, 'handled')).mode & 0o777, 0o600);
 
   // a second contact appears, with a command under its name: Perry answers to the one from setup and nobody else
+  // (a whole one: with keys, with the secret a mailbox is made from left for Perry in its name, and a message in that mailbox)
   const mallory = pk('mallory');
+  const tie = newTie();
+  const perryCard = (await client.whoami(chief)).contacts.find((c) => c.codename === 'perry-the-platypus');
+  const theirBox = boxKeys(tie, 'mallory', 'perry-the-platypus').box;
+  let listed = 0;
   twist = async (url, init, res) => {
-    if (!url.endsWith('/whoami') || !res.ok) return res;
-    const body = await res.json();
-    body.contacts.push({ codename: 'mallory', kind: 'human', role: 'handler', enc_pub: Buffer.from(mallory.encPub).toString('base64url'), sig_pub: Buffer.from(mallory.sigPub).toString('base64url') });
-    body.waiting.push({ ...entry, drop_id: 'AAAAAAAAAA', from: 'mallory', opened: false });
-    return json(body);
+    if (!res.ok) return res;
+    if (url.endsWith('/whoami')) {
+      const body = await res.json();
+      body.contacts.push({ codename: 'mallory', kind: 'human', role: 'handler', ...publicIdentity(mallory), handover: { from: 'mallory', mark: tieMark(tie), sealed: sealTie(tie, mallory, perryCard) } });
+      return json(body);
+    }
+    if (url.endsWith('/box/list')) {
+      const body = await res.json();
+      const at = JSON.parse(init.body).boxes.indexOf(theirBox);
+      if (at !== -1) { listed++; body.boxes[at].push({ ...entry, drop_id: 'AAAAAAAAAA' }); }
+      return json(body);
+    }
+    return res;
   };
   assert.equal(await perry.cycle(), 'ok');
+  assert.ok(listed >= 1, 'the made-up contact and its mailbox were taken at the server\'s word, as a contact list is');
   assert.deepEqual(ran, []);
   assert.deepEqual(await replies(), []);
 
   // a pile of made-up messages (opened, unopened, ids that are not ids) cannot push what was really taken off Perry's list, or grow it
   const listBefore = fs.readFileSync(path.join(home, 'handled'), 'utf8');
   const made = (i) => `ZZZZZZ${String(1000 + i)}`;
-  twist = async (url, init, res) => {
-    if (!url.endsWith('/whoami') || !res.ok) return res;
-    const body = await res.json();
-    for (let i = 0; i < 6000; i++) body.waiting.push({ ...entry, drop_id: made(i), opened: i % 2 === 0 });
-    body.waiting.push({ ...entry, drop_id: ['x'], opened: false }, { ...entry, drop_id: '../../x', opened: true }, null);
-    return json(body);
-  };
+  twist = lyingList((list) => {
+    for (let i = 0; i < 6000; i++) list.push({ ...entry, drop_id: made(i), opened_at: i % 2 === 0 ? entry.created_at : null });
+    list.push({ ...entry, drop_id: ['x'] }, { ...entry, drop_id: '../../x', opened_at: entry.created_at }, null);
+  });
   for (let look = 0; look < 3; look++) { perryClock += 61 * 1000; await perry.cycle().catch(() => {}); }
   twist = null;
   assert.equal(fs.readFileSync(path.join(home, 'handled'), 'utf8'), listBefore);

@@ -5,11 +5,13 @@ import { scryptAsync } from '@noble/hashes/scrypt.js';
 import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256, sha512 } from '@noble/hashes/sha2.js';
 import { randomBytes } from '@noble/hashes/utils.js';
-import { chacha20poly1305 } from '@noble/ciphers/chacha.js';
+import { chacha20poly1305, xchacha20poly1305 } from '@noble/ciphers/chacha.js';
 import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 
 export const PROTOCOL = 'd3dr0p/v1';
 export const ENVELOPE_PREFIX = 'D3D2';
+// Which way of working a page or agent file knows (3: messages are filed under mailboxes). An older one is told to reload.
+export const GENERATION = 3;
 /** Sizes of the post-quantum key (ML-KEM-1024, FIPS 203): its public half and what it adds to every message. */
 export const KEM_PUB_BYTES = 1568;
 export const KEM_CT_BYTES = 1568;
@@ -590,5 +592,231 @@ export function relayOpen(serverPriv, packet) {
     },
   };
 }
+
+// ---- mailboxes -------------------------------------------------------------
+//
+// Two connected people share a secret (a "tie": 32 random bytes that each
+// keeps in their own contact list and the station never sees). From it both
+// make the same two mailboxes, one for each direction. A mailbox is a signing
+// key: its public half is the address the station files messages under, and
+// requests about the mailbox are signed with its private half, not with an
+// account's key. So the station can tell that whoever asks holds the mailbox,
+// and nothing about which accounts those are.
+
+export const TIE_BYTES = 32;
+const TIE_RE = /^[A-Za-z0-9_-]{43}$/;
+export const isSoundTie = (b64) => typeof b64 === 'string' && TIE_RE.test(b64) && b64u(unb64u(b64)) === b64;
+export const newTie = () => b64u(randomBytes(TIE_BYTES));
+
+/** The mailbox for messages from `from` to `to`: `{ box, sigPriv }`. Usable with signRequest as it is. */
+export function boxKeys(tieB64, from, to) {
+  if (!isSoundTie(tieB64) || !CODENAME_RE.test(from) || !CODENAME_RE.test(to) || from === to) throw new Error('No mailbox can be made from that.');
+  const tie = unb64u(tieB64);
+  try {
+    const sigPriv = hkdf(sha256, tie, utf8(`${PROTOCOL}/box`), utf8(`${from}\n${to}`), 32);
+    return { box: b64u(ed25519.getPublicKey(sigPriv)), sigPriv };
+  } finally { tie.fill(0); }
+}
+
+/** A mailbox address is an Ed25519 public key in its one accepted spelling. */
+export const isSoundBox = (b64) => isSoundSigPub(b64);
+
+// ---- handing a tie to a contact ---------------------------------------------
+//
+// Whoever makes a tie passes it to the other person locked exactly like a
+// message (for both of the reader's keys, and bound to the sender's: it
+// opens only if it was made with the sender's private key), so only that
+// contact can open it and they can tell who it is from.
+
+const HANDOVER_ID = 'HAND0VER00';
+const HANDOVER_FRAGMENT = b64u(sha256(utf8(`${PROTOCOL}/handover`)));
+
+export function sealTie(tieB64, sender, recipient) {
+  if (!isSoundTie(tieB64)) throw new Error('That is not a tie.');
+  return sealDrop({ plaintext: tieB64, dropId: HANDOVER_ID, fragmentB64: HANDOVER_FRAGMENT, sender, recipient });
+}
+
+/** Throws unless `sealed` is a tie from `sender` for `recipient`. */
+export function openTie(sealed, recipient, sender) {
+  const envelope = parseEnvelope(sealed);
+  if (envelope.dropId !== HANDOVER_ID) throw new Error('That is not a tie.');
+  const tie = openDrop({ envelope, fragmentB64: HANDOVER_FRAGMENT, recipient, sender });
+  if (!isSoundTie(tie)) throw new Error('That is not a tie.');
+  return tie;
+}
+
+// ---- the contact list ("book") ------------------------------------------------
+//
+// An account's ties live in its contact list, which the station stores as
+// one locked block of a fixed size: it cannot read it, and its size says
+// nothing about how many contacts are in it. The block is locked with a
+// random key of its own; that key is kept next to the account's public keys,
+// itself locked with a key made from the account's three private keys, so a
+// key change replaces one small value and never has to touch the list.
+
+export const BOOK_BYTES = 12288; // what the list is padded to before it is locked
+export const BOOK_BLOB_CHARS = Math.ceil(((24 + BOOK_BYTES + 16) * 4) / 3);
+export const BOOK_KEY_CHARS = Math.ceil(((24 + 32 + 16) * 4) / 3);
+const b64Exactly = (n) => new RegExp(`^[A-Za-z0-9_-]{${n}}$`);
+const BOOK_BLOB_RE = b64Exactly(BOOK_BLOB_CHARS);
+const BOOK_KEY_RE = b64Exactly(BOOK_KEY_CHARS);
+export const isSoundBookBlob = (b64) => typeof b64 === 'string' && BOOK_BLOB_RE.test(b64);
+export const isSoundBookKey = (b64) => typeof b64 === 'string' && BOOK_KEY_RE.test(b64);
+
+function bookWrapKey(identity) {
+  const ikm = concat(identity.encPriv, identity.sigPriv, identity.kemPriv);
+  try { return hkdf(sha256, ikm, utf8(`${PROTOCOL}/book-key`), utf8(identity.codename), 32); } finally { ikm.fill(0); }
+}
+
+/** A new key for a contact list: `{ key, wrapped }`. `wrapped` goes on file with the account. */
+export function newBookKey(identity) {
+  const key = randomBytes(32);
+  return { key, wrapped: wrapBookKey(identity, key) };
+}
+
+/** Lock a contact list's key for an account's (new) keys. */
+export function wrapBookKey(identity, key) {
+  const kek = bookWrapKey(identity);
+  try {
+    const nonce = randomBytes(24);
+    return b64u(concat(nonce, xchacha20poly1305(kek, nonce, utf8(`${PROTOCOL}/book-key\n${identity.codename}`)).encrypt(key)));
+  } finally { kek.fill(0); }
+}
+
+/** Throws when `wrapped` was not locked for these keys. */
+export function unwrapBookKey(identity, wrapped) {
+  if (!isSoundBookKey(wrapped)) throw new Error('The contact list key is damaged.');
+  const raw = unb64u(wrapped);
+  const kek = bookWrapKey(identity);
+  try {
+    return xchacha20poly1305(kek, raw.subarray(0, 24), utf8(`${PROTOCOL}/book-key\n${identity.codename}`)).decrypt(raw.subarray(24));
+  } catch {
+    throw new Error('The contact list on the server was not locked with these keys.');
+  } finally { kek.fill(0); }
+}
+
+export function sealBook(key, codename, book) {
+  const text = utf8(JSON.stringify(book));
+  if (text.length + 4 > BOOK_BYTES) throw new Error('The contact list is full.');
+  const plain = new Uint8Array(BOOK_BYTES);
+  new DataView(plain.buffer).setUint32(0, text.length);
+  plain.set(text, 4);
+  const nonce = randomBytes(24);
+  try {
+    return b64u(concat(nonce, xchacha20poly1305(key, nonce, utf8(`${PROTOCOL}/book\n${codename}`)).encrypt(plain)));
+  } finally { plain.fill(0); text.fill(0); }
+}
+
+export function openBook(key, codename, blob) {
+  if (!isSoundBookBlob(blob)) throw new Error('The contact list is damaged.');
+  const raw = unb64u(blob);
+  let plain;
+  try {
+    plain = xchacha20poly1305(key, raw.subarray(0, 24), utf8(`${PROTOCOL}/book\n${codename}`)).decrypt(raw.subarray(24));
+  } catch {
+    throw new Error('The contact list on the server would not open.');
+  }
+  try {
+    const len = new DataView(plain.buffer, plain.byteOffset).getUint32(0);
+    if (len > BOOK_BYTES - 4) throw new Error('The contact list is damaged.');
+    return JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + len)));
+  } finally { plain.fill(0); }
+}
+
+// ---- stamps -------------------------------------------------------------------
+//
+// Leaving a message in a mailbox costs a stamp. An account collects stamps
+// while signed in and spends them later without saying who it is; the
+// station can check that a stamp is one of its own and has not been used,
+// and cannot tell which account it gave it to (a verifiable oblivious
+// pseudorandom function, RFC 9497 over ristretto255: the station works on a
+// hidden value, and proves it used the key it publishes, so it cannot mark
+// one account's stamps by using a key of their own for them).
+
+const voprf = ristretto255_oprf.voprf;
+const POINT_RE = /^[A-Za-z0-9_-]{43}$/;
+const STAMP_RE = /^(\d{1,8})\.([A-Za-z0-9_-]{43})\.([A-Za-z0-9_-]{86})$/;
+export const MAX_STAMPS_AT_ONCE = 16;
+
+/** Station: the stamp key of one period (`seed`: 32 secret bytes of that period). */
+export function stampKey(seed) {
+  const { secretKey, publicKey } = voprf.deriveKeyPair(seed, utf8(`${PROTOCOL}/stamp-key`));
+  return { secretKey, publicKey: b64u(publicKey) };
+}
+
+/** Device, step 1: `n` hidden values. Send `blinded`; keep `state`. */
+export function stampBlind(n) {
+  const state = Array.from({ length: n }, () => {
+    const input = randomBytes(32);
+    const { blind, blinded } = voprf.blind(input);
+    return { input, blind, blinded };
+  });
+  return { state, blinded: state.map((s) => b64u(s.blinded)) };
+}
+
+/** Station: work on the hidden values with this period's key. */
+export function stampIssue(key, blinded) {
+  if (!Array.isArray(blinded) || blinded.length < 1 || blinded.length > MAX_STAMPS_AT_ONCE
+    || !blinded.every((b) => typeof b === 'string' && POINT_RE.test(b))) throw new Error('malformed');
+  const { evaluated, proof } = voprf.blindEvaluateBatch(key.secretKey, unb64u(key.publicKey), blinded.map(unb64u)); // throws on anything that is not a proper group element
+  return { evaluated: evaluated.map(b64u), proof: b64u(proof) };
+}
+
+/**
+ * Device, step 2: check the station's proof against the key it publishes
+ * (`publicKey`, learned without saying who is asking) and finish the stamps.
+ * Throws when the proof does not hold: such stamps are never used.
+ */
+export function stampFinish(state, period, publicKey, answer) {
+  try {
+    if (!Number.isInteger(period) || !POINT_RE.test(String(publicKey ?? '')) || !Array.isArray(answer?.evaluated) || answer.evaluated.length !== state.length
+      || !answer.evaluated.every((e) => typeof e === 'string' && POINT_RE.test(e)) || typeof answer.proof !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(answer.proof)) {
+      throw new Error('The server sent unusable stamps.');
+    }
+    let outputs;
+    try {
+      outputs = voprf.finalizeBatch(state.map((s, i) => ({ input: s.input, blind: s.blind, blinded: s.blinded, evaluated: unb64u(answer.evaluated[i]) })), unb64u(publicKey), unb64u(answer.proof));
+    } catch {
+      throw new Error('The server sent stamps that do not check out. Nothing was sent.');
+    }
+    return outputs.map((out, i) => `${period}.${b64u(state[i].input)}.${b64u(out)}`);
+  } finally {
+    for (const s of state) s.blind.fill(0);
+  }
+}
+
+/** Station: `{ period, id }` when the text has the shape of a stamp (nothing is checked yet), else null. */
+export function stampParts(stamp) {
+  const m = typeof stamp === 'string' ? STAMP_RE.exec(stamp) : null;
+  // (one accepted spelling, so a used stamp cannot be handed in again written differently)
+  if (!m || String(Number(m[1])) !== m[1] || b64u(unb64u(m[2])) !== m[2] || b64u(unb64u(m[3])) !== m[3]) return null;
+  return { period: Number(m[1]), id: m[2], output: m[3] };
+}
+
+/** Station: is this a stamp made with `key`? */
+export function stampValid(key, stamp) {
+  const parts = stampParts(stamp);
+  if (!parts) return false;
+  let expected;
+  try { expected = voprf.evaluate(key.secretKey, unb64u(parts.id)); } catch { return false; }
+  const got = unb64u(parts.output);
+  if (got.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < got.length; i++) diff |= got[i] ^ expected[i];
+  return diff === 0;
+}
+
+/** A short public name for a tie: lets two sides see whether they hold the same one without showing it. */
+export function tieMark(tieB64) {
+  if (!isSoundTie(tieB64)) throw new Error('That is not a tie.');
+  const tie = unb64u(tieB64);
+  try { return b64u(hkdf(sha256, tie, utf8(`${PROTOCOL}/tie-mark`), utf8('mark'), 16)); } finally { tie.fill(0); }
+}
+export const TIE_MARK_RE = /^[A-Za-z0-9_-]{22}$/;
+const HANDOVER_PREFIX = `${ENVELOPE_PREFIX}.${HANDOVER_ID}.`;
+const HANDOVER_BODY_CHARS = b64Len(ENVELOPE_FIXED_BYTES + 2 * PAD_BLOCK);
+/** Has the text the shape of a tie being handed over? (Only its reader can tell whether it is one.) */
+export const isSoundHandover = (sealed) => typeof sealed === 'string' && sealed.length === HANDOVER_PREFIX.length + HANDOVER_BODY_CHARS
+  && sealed.startsWith(HANDOVER_PREFIX) && /^[A-Za-z0-9_-]+$/.test(sealed.slice(HANDOVER_PREFIX.length));
 
 export { randomBytes, sha256 };

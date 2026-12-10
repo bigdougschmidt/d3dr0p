@@ -13,8 +13,8 @@
 //
 // No imports, no state, no logging: it must stay small enough to read whole.
 
-/** The only request headers handed on. (The x-d3 ones are for pages opened before requests were wrapped.) */
-const PASS = ['content-type', 'x-d3-codename', 'x-d3-ts', 'x-d3-nonce', 'x-d3-sig', 'x-d3-ticket'];
+/** The only request header handed on. (Who signs a request, and with what, is inside the wrapping.) */
+const PASS = ['content-type'];
 const ROUTE_RE = /^[a-z]{2,16}(\/[a-z-]{2,16}){0,2}$/;
 const MAX_BYTES = 24 * 1024; // a wrapped request is at most about 20 KiB
 const UPSTREAM_WAIT_MS = 20 * 1000;

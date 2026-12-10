@@ -3,20 +3,23 @@
 //
 // What the server can know: codenames, public keys, who is linked to whom,
 // and, per live drop, a random key fragment and the message as its sender's
-// device encrypted it for its reader. It never receives a passphrase, a
+// device encrypted it for its reader, filed under a mailbox it cannot
+// connect with either of them (see "mailboxes" in core/crypto.js). It never receives a passphrase, a
 // private key or a plaintext, so it cannot read what it holds. Everything it
 // does keep is encrypted (again) by vault.js before it reaches the database.
 import {
   CODENAME_RE, DROP_ID_RE, DECOY_SIG_PUB, verifyRequest, verifyRotation, isSoundEncPub, isSoundSigPub, isSoundKemPub, b64u, randomBytes,
   ENVELOPE_PREFIX, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY,
   randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate, relayOpen, relayPublic,
+  GENERATION, isSoundBox, isSoundBookKey, isSoundBookBlob, isSoundHandover, TIE_MARK_RE, stampKey, stampIssue, stampParts, stampValid, MAX_STAMPS_AT_ONCE,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
 import { getTransport } from './transports.js';
 
-const MAX_BODY = 16 * 1024;
+const MAX_BODY = 20 * 1024; // (the largest requests: a contact list being saved, about 16.5 KiB, and a key change by an account with every contact it may have, about 18.5 KiB)
 const MAX_SEALED = MAX_BODY + 4096; // a request wrapped for the relay: its headers, padding and seal on top
 const MAX_SEEN_SEALS = 20000; // wrapped requests remembered at a time (each for 75 seconds)
+const MAX_SEEN_NONCES = 20000; // signatures remembered at a time, likewise
 const CLOCK_PAST_MS = 60 * 1000; // how old a signed request may be
 const CLOCK_FUTURE_MS = 15 * 1000; // how far ahead its clock may run
 const BURN_AFTER_OPEN_MS = 10 * 60 * 1000;
@@ -25,9 +28,9 @@ const INVITE_TTL_MS = 24 * 3600 * 1000; // short on purpose: the link sits in a 
 const MIN_TTL_S = 5 * 60;
 const MAX_TTL_S = 7 * 24 * 3600;
 const DEFAULT_TTL_S = 24 * 3600;
-const MAX_LIVE_DROPS = 20; // per sender, not yet burned
-// How long a message that was started (/drops/create) may wait to be handed in
-// (/drops/deposit). The app does both within seconds; one still empty after
+const MAX_LIVE_DROPS = 20; // per mailbox (one direction between two people), not yet burned
+// How long a message that was started (/box/create) may wait to be handed in
+// (/box/deposit). The app does both within seconds; one still empty after
 // this was abandoned (its answer never reached the sender, say) and is removed.
 const HAND_IN_WINDOW_MS = 5 * 60 * 1000;
 // A message waits here, encrypted for its reader, until it is read or
@@ -41,10 +44,23 @@ const OUT_OF_DATE = 'This copy of the app is out of date. Close the page and ope
 // Likewise every account: with its post-quantum key on file or not yet,
 // active, deactivated or being removed.
 const OPERATIVE_RECORD_BYTES = 3072;
-const MAX_TRACKED_DROPS = 60; // per sender, including burn receipts awaiting their 24h purge
+const MAX_TRACKED_DROPS = 60; // per mailbox, including burn receipts awaiting their 24h purge
+// Stamps (see "stamps" in core/crypto.js): the station's stamp key changes
+// every period, a stamp is good in its own period and the next, and an
+// account can collect this many per period.
+const STAMP_PERIOD_MS = 24 * 3600 * 1000;
+const MAX_STAMPS_PER_PERIOD = 240;
+const BOX_CLOSED_MS = 90 * 24 * 3600 * 1000; // how long a mailbox that was emptied for good stays closed (far longer than anything could wait in it, or a device could go without looking at its contacts)
+const MAX_BOXES_PER_CLEAR = 8; // mailboxes one stamp closes (/box/clear)
+const CLOSE_ROUNDS_PER_PERIOD = 6; // how many times a day an account may close all the mailboxes it shares along with a request of its own (a key change, say)
+const HANDOVER_SWAPS_PER_PERIOD = 6; // how many times a day one side of a connection may replace the secret the two share
+const HANDOVER_HOLD_MS = 60 * 1000; // after a key change was refused because a contact left a new secret: how long nobody may leave that account another
+// A tie's record is sealed at one length, whether a tie is being handed over in it or not.
+const CHANNEL_RECORD_BYTES = 3072;
 const MAX_PENDING_INVITES = 10;
 const MAX_HANDLER_CIRCLE = 3; // people one account (other than the admin) may invite, open invitations included
-const MAX_CONTACTS = 50; // contacts one account may have before it can accept no more invitations
+const MAX_CONTACTS = 50; // contacts one account may have, counting its open invitations, before it can make or accept no more
+const MAX_BOXES_AT_ONCE = 2 * MAX_CONTACTS + 8; // mailboxes one request may name: two per contact, and a few that were replaced lately
 const MAX_DEPTH = 5; // how many invitations deep the station goes: the admin is 0, the people the admin invites are 1, ...
 const MIN_FOUNDER_INVITE = 20;
 const SWEEP_MIN_INTERVAL_MS = 15 * 1000;
@@ -127,6 +143,9 @@ function sameSecret(a, b) {
 
 const dropStatus = (d) => (d.burned_at ? 'burned' : d.opened_at ? 'retrieved' : 'live');
 
+/** A value from a request as text: itself if it is text, otherwise nothing (never whatever an object says it is). */
+const text = (v) => (typeof v === 'string' ? v : '');
+
 export function createHandler({
   backend, masterSecret, founderInvite, transport = 'manual', env = {}, now = () => Date.now(),
 }) {
@@ -174,9 +193,6 @@ export function createHandler({
   }
   /** A link counts only if the station itself sealed it. */
   const channelIsGenuine = (row) => channelInfo(row)?.linked === true;
-  async function linked(a, b) {
-    return channelIsGenuine(await backend.getChannel(a, b));
-  }
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
   /**
    * An account its owner has deactivated: it keeps its username and keys, has
@@ -227,7 +243,10 @@ export function createHandler({
       const hint = typeof info.hint === 'string' ? info.hint : undefined;
       if (info.linked === true) {
         const mine = inviterOf(r, me, other) === me.id;
-        contacts.push({ ...other, mine, hint: mine ? hint : undefined });
+        // (a tie one of the two has made and left for the other, locked for them: see /contacts/handover)
+        const h = info.handover;
+        const handover = h && (h.from === me.id || h.from === other.id) ? { from: h.from === me.id ? me.codename : other.codename, mark: h.mark, sealed: h.sealed } : null;
+        contacts.push({ ...other, mine, hint: mine ? hint : undefined, handover });
       } else if (info.sponsor === me.id) members.push({ ...other, hint });
     }
     return { contacts: contacts.sort(byCodename), members: members.sort(byCodename) };
@@ -235,12 +254,19 @@ export function createHandler({
   const contactsOf = async (me) => (await circleOf(me)).contacts;
 
   const dropIx = (dropId) => vault.index('drop', dropId);
-  const dropBind = (row) => `${row.sender}|${row.recipient}`; // sender and recipient columns are authenticated
+  // A message is filed under a mailbox: the keyed index of the mailbox's
+  // address, which says nothing about whose it is (see "mailboxes" in core/crypto.js).
+  const boxIx = (box) => vault.index('box', box);
+  const dropBind = (row) => `box|${row.box}`; // the mailbox column is authenticated
   const openDropRow = (row) => ({
-    ix: row.id_ix, rev: row.rev, sender: row.sender, recipient: row.recipient,
+    ix: row.id_ix, rev: row.rev, box: row.box,
     ...vault.open('drop', row.id_ix, row.sealed, dropBind(row)),
   });
-  const dropRecord = ({ ix, rev, sender, recipient, ...record }) => record;
+  const dropRecord = ({ ix, rev, box, ...record }) => record;
+  const sealChannel = (a, b, info) => vault.seal('channel', channelKey(a, b), info, '', CHANNEL_RECORD_BYTES);
+  const openBookRow = (id, row) => { try { return vault.open('book', id, row.sealed, String(row.rev)).blob; } catch { return null; } };
+  const openMark = (row) => { try { return vault.open('mark', row.ix, row.sealed); } catch { return null; } };
+  const sealMark = (ix, record) => vault.seal('mark', ix, record);
   const sealDropRow = (row, record) => vault.seal('drop', row.id_ix, record, dropBind(row), DROP_RECORD_BYTES);
   /** What is left of a message once it is deleted: when and how, and nothing that could open it. */
   const ash = (d, at, method) => ({ ...d, fragment: null, body: null, burned_at: at, burn_method: method });
@@ -314,6 +340,10 @@ export function createHandler({
     for (const row of await backend.allStrikes()) {
       if (strikeAge(row) >= THROTTLE_WINDOW_MS) await backend.removeStrike(row.id);
     }
+    for (const row of await backend.allMarks()) {
+      const mark = openMark(row); // (one that cannot be read is removed too)
+      if (!mark || !(mark.until > now())) await backend.removeMark(row.ix);
+    }
   }
 
   /** How many places an account has used: people it invited plus invitations still open. */
@@ -372,13 +402,13 @@ export function createHandler({
         if (other?.kind === 'agent' && channelIsGenuine(r) && inviterOf(r, op, other) === op.id) await removeAccount(other);
       }
     }
-    await backend.removeOperative(op.id); // (its ties, messages and anything else of its own go with the row)
+    await backend.removeOperative(op.id); // (its ties, contact list and invitations go with the row; its messages are in mailboxes, which whoever asks for this names)
   }
 
   // ---- authentication ------------------------------------------------------
 
-  function readAuth(req, route, bodyText) {
-    const codename = req.headers.get('x-d3-codename') ?? '';
+  function readAuth(req, route, bodyText, header = 'x-d3-codename', sound = (name) => CODENAME_RE.test(name)) {
+    const codename = req.headers.get(header) ?? '';
     const ts = req.headers.get('x-d3-ts') ?? '';
     const nonce = req.headers.get('x-d3-nonce') ?? '';
     const sig = req.headers.get('x-d3-sig') ?? '';
@@ -386,7 +416,7 @@ export function createHandler({
     if (!/^\d{10,16}$/.test(ts) || age > CLOCK_PAST_MS || age < -CLOCK_FUTURE_MS) {
       throw new HttpError(401, 'clock_skew', 'Request timestamp is outside the accepted window.');
     }
-    if (!CODENAME_RE.test(codename) || !/^[A-Za-z0-9_-]{16,32}$/.test(nonce) || !/^[A-Za-z0-9_-]{86}$/.test(sig)) {
+    if (!sound(codename) || !/^[A-Za-z0-9_-]{16,32}$/.test(nonce) || !/^[A-Za-z0-9_-]{86}$/.test(sig)) {
       throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     }
     // One spelling per signature: used signatures are remembered as text
@@ -399,9 +429,16 @@ export function createHandler({
 
   /** Refuse a signature this instance has already accepted. */
   function useOnce(sig) {
-    for (const [k, exp] of seenNonces) if (exp <= now()) seenNonces.delete(k);
+    forgetOld(seenNonces);
     if (seenNonces.has(sig)) throw new HttpError(401, 'replayed', 'This request was already used.');
-    seenNonces.set(sig, now() + CLOCK_PAST_MS + CLOCK_FUTURE_MS);
+    // (mailbox requests can come from anyone, so what is remembered is capped; see /box/create for what a stranger can do with one: nothing)
+    if (seenNonces.size < MAX_SEEN_NONCES) seenNonces.set(sig, now() + CLOCK_PAST_MS + CLOCK_FUTURE_MS);
+  }
+  /** Drop what has run out from one of the two lists above, looking through it at most every few seconds. */
+  function forgetOld(seen) {
+    if ((seen.swept ?? 0) > now() - 5000 && (seen.swept ?? 0) <= now()) return;
+    seen.swept = now();
+    for (const [k, exp] of seen) if (exp <= now()) seen.delete(k);
   }
 
   /** Age of a strike in ms; unreadable (tampered) strikes count as expired. */
@@ -466,30 +503,6 @@ export function createHandler({
    * is now, and written only if nothing else changed it meanwhile (a key
    * change, say), so neither change can undo the other.
    */
-  /**
-   * Destroy every message on its way to or from an account whose keys just
-   * changed: each was encrypted for keys that are no longer the account's.
-   * Never throws (the key change itself is done); leftovers expire on their
-   * own timers. Resolves to how many were destroyed.
-   */
-  async function destroyInFlight(id) {
-    let destroyed = 0;
-    try {
-      const rows = [...await backend.dropsBySender(id), ...await backend.dropsByRecipient(id)];
-      for (const row of rows) {
-        let was = null;
-        const drop = await mutateDrop(row.id_ix, (d) => {
-          was = d.burned_at;
-          return d.burned_at ? d : ash(d, iso(now()), 'keys_changed');
-        }).catch(() => null);
-        if (drop && !was && drop.burn_method === 'keys_changed') destroyed++;
-      }
-    } catch (e) {
-      console.error('d3dr0p key change cleanup:', e?.message ?? e);
-    }
-    return destroyed;
-  }
-
   async function setDormant(id, on) {
     for (let attempt = 0; ; attempt++) {
       const [row] = await backend.operativesByIds([id]);
@@ -504,9 +517,12 @@ export function createHandler({
   }
 
   /**
-   * Take a deactivated account out of everything: its open invitations, the
-   * AI agents it set up (an agent talks to nobody else), its ties, and every
-   * message to or from it. Run only once the account is marked: from the mark
+   * Take a deactivated account out of everything the station can see of it:
+   * its open invitations, the AI agents it set up (an agent talks to nobody
+   * else) and its ties. Its messages are filed under mailboxes the station
+   * cannot connect with it: the account's own device empties those once
+   * this is done, a contact's device does on its next look, and whatever
+   * both miss expires by itself. Run only once the account is marked: from the mark
    * on, nothing new can be tied to it (whoever files a tie looks at the
    * account again afterwards and takes the tie back), so nothing is missed.
    * Nobody else's account, contacts or invitations are touched.
@@ -521,7 +537,6 @@ export function createHandler({
       if (other?.kind === 'agent' && channelIsGenuine(r) && inviterOf(r, me, other) === me.id) await removeAccount(other);
     }
     await backend.removeChannelsOf(me.id);
-    await backend.removeDropsOf(me.id);
   }
 
   /**
@@ -625,10 +640,186 @@ export function createHandler({
   }
 
   const requireDropId = (body) => {
-    const id = String(body.drop_id ?? '');
+    const id = text(body.drop_id);
     if (!DROP_ID_RE.test(id)) throw new HttpError(400, 'bad_request', 'Malformed drop id.');
     return id;
   };
+
+  // ---- mailboxes and stamps --------------------------------------------------
+
+  /**
+   * A request signed with a mailbox's key. No account is named or looked up:
+   * the address is the key, and whoever can sign with it holds the mailbox
+   * (the two people it connects, and nobody else). Resolves to the index the
+   * mailbox's messages are filed under.
+   */
+  function requireBox(req, route, bodyText) {
+    const { codename: box, sig, fields } = readAuth(req, route, bodyText, 'x-d3-box', isSoundBox);
+    if (!verifyRequest(box, fields, sig)) throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+    useOnce(sig);
+    return boxIx(box);
+  }
+
+  /**
+   * Several mailboxes named in one request, each proved by a signature made
+   * with its own key over the same words (the route, a time, a nonce, `what`
+   * and the list). Used to look into them, and to close them: on their own
+   * (/box/clear), or in the same step as the change that ends them (a key
+   * change, a deleted connection, a deactivation), where the list comes
+   * inside a request the account signed. Resolves to their indexes.
+   */
+  function requireBoxes(route, list, what = '', most = MAX_BOXES_AT_ONCE) {
+    if (list === null || typeof list !== 'object') throw new HttpError(400, 'bad_request', 'Malformed list of mailboxes.');
+    const { boxes, sigs } = list;
+    const ts = typeof list.ts === 'string' ? list.ts : '';
+    const nonce = typeof list.nonce === 'string' ? list.nonce : '';
+    const age = now() - Number(ts);
+    if (!/^\d{10,16}$/.test(ts) || age > CLOCK_PAST_MS || age < -CLOCK_FUTURE_MS) {
+      throw new HttpError(401, 'clock_skew', 'Request timestamp is outside the accepted window.');
+    }
+    if (!Array.isArray(boxes) || !Array.isArray(sigs) || boxes.length < 1 || boxes.length > most || sigs.length !== boxes.length
+      || boxes.some((b) => typeof b !== 'string') || new Set(boxes).size !== boxes.length || !/^[A-Za-z0-9_-]{16,32}$/.test(nonce)) {
+      throw new HttpError(400, 'bad_request', 'Malformed list of mailboxes.');
+    }
+    const fields = { station: stationId, route, ts, nonce, body: `${what}${boxes.join('\n')}` };
+    for (let i = 0; i < boxes.length; i++) {
+      if (!isSoundBox(boxes[i]) || typeof sigs[i] !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(sigs[i]) || !verifyRequest(boxes[i], fields, sigs[i])) {
+        throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      }
+    }
+    useOnce(sigs[0]);
+    return boxes.map(boxIx);
+  }
+  /** The mailboxes a request names for closing along with what it does (none, if it names none). Checked here; closed by `emptyBoxes` once the request is known to be good. */
+  const boxesToClose = (route, body) => (body.close == null ? [] : requireBoxes(route, body.close, 'close\n'));
+  /**
+   * Close mailboxes for good and deal with what is in them. `gone`: all of
+   * it is removed. `keys_changed`: what was waiting is destroyed and says
+   * so, for its sender to see. Resolves to how many waiting messages that
+   * destroyed. Closed first, so that nothing new comes in behind the
+   * clearing (see /box/create).
+   */
+  async function emptyBoxes(ixs, how) {
+    let destroyed = 0;
+    for (const box of ixs) await closeBox(box);
+    for (const box of ixs) {
+      if (how === 'gone') { await backend.removeDropsOfBox(box); continue; }
+      for (const row of await backend.dropsByBoxes([box])) {
+        let was = null;
+        const drop = await mutateDrop(row.id_ix, (d) => {
+          was = d.burned_at;
+          return d.burned_at ? d : ash(d, iso(now()), 'keys_changed');
+        }).catch(() => null);
+        if (drop && !was && drop.burn_method === 'keys_changed') destroyed++;
+      }
+    }
+    return destroyed;
+  }
+
+  // A mailbox that was emptied for good (one of the two changed keys, the
+  // connection was deleted, an account deactivated) is closed: nothing can be
+  // started in it again. The two make a new one from a new secret; someone
+  // who has not noticed yet is told, instead of leaving a message where
+  // nobody will look. The note says nothing but "closed", under a keyed index.
+  const closedIx = (box) => vault.index('box-closed', box);
+  const boxClosed = async (box) => Boolean(await backend.getMark(closedIx(box)));
+  const closedError = () => new HttpError(410, 'box_closed', 'This contact has changed keys, or is no longer connected with you. Look at your contacts again.');
+  async function closeBox(box) {
+    const ix = closedIx(box);
+    try {
+      await backend.insertMark({ ix, sealed: sealMark(ix, { until: now() + BOX_CLOSED_MS }) });
+    } catch (e) { if (e.code !== 'conflict') throw e; }
+  }
+
+  const stampPeriod = () => Math.floor(now() / STAMP_PERIOD_MS);
+  const stampKeys = new Map(); // period -> that period's key (made from the master key, never stored)
+  function stampKeyOf(period) {
+    let key = stampKeys.get(period);
+    if (!key) {
+      for (const p of stampKeys.keys()) if (p < period - 2) stampKeys.delete(p);
+      const seed = vault.secret('stamp', String(period));
+      key = stampKey(seed);
+      seed.fill(0);
+      stampKeys.set(period, key);
+    }
+    return key;
+  }
+  /** The stamp that came with a request, if it is one of this station's from this period or the last. Nothing is used up yet. */
+  function stampOf(body) {
+    const parts = stampParts(body.stamp);
+    const period = stampPeriod();
+    if (!parts || (parts.period !== period && parts.period !== period - 1) || !stampValid(stampKeyOf(parts.period), body.stamp)) {
+      throw new HttpError(403, 'bad_stamp', 'That stamp is not valid here.');
+    }
+    return parts;
+  }
+  /** Use a stamp up. Filing its note fails if the note is already there: a stamp works once, however many requests carry it at once. */
+  async function spendStamp(parts) {
+    const ix = vault.index('stamp', `${parts.period}\n${parts.id}`);
+    try {
+      await backend.insertMark({ ix, sealed: sealMark(ix, { until: (parts.period + 2) * STAMP_PERIOD_MS }) });
+    } catch (e) {
+      if (e.code === 'conflict') throw new HttpError(403, 'bad_stamp', 'That stamp was already used.');
+      throw e;
+    }
+  }
+  const tooManyStamps = () => new HttpError(429, 'too_many', 'You have sent as many messages as this app allows in a day. Try again tomorrow.');
+  /** Count `n` more of something against an account's allowance for this period, in a sealed note; `over` is thrown past `most`. */
+  async function countUp(kind, me, period, n, most, over) {
+    const ix = vault.index(kind, `${period}\n${me.id}`);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const row = await backend.getMark(ix);
+      const taken = row ? openMark(row)?.n : 0;
+      // (a note that cannot be read counts as a full one: tampering buys nothing)
+      if (!Number.isInteger(taken) || taken + n > most) throw over();
+      const sealed = sealMark(ix, { n: taken + n, until: (period + 1) * STAMP_PERIOD_MS });
+      const filed = row
+        ? await backend.updateMark(ix, sealed, row.sealed)
+        : await backend.insertMark({ ix, sealed }).then(() => true, (e) => { if (e.code === 'conflict') return false; throw e; });
+      if (filed) return;
+    }
+    throw new HttpError(503, 'busy', 'The service is busy. Try again.');
+  }
+  const countStamps = (me, period, n) => countUp('stamp-count', me, period, n, MAX_STAMPS_PER_PERIOD, tooManyStamps);
+  /**
+   * Closing a mailbox leaves a note, and a mailbox is only a key, so an
+   * account could name as many made-up ones as it liked along with its own
+   * requests. It may name as many as it has (two per contact, and a few
+   * that were replaced lately), a few times a day.
+   */
+  async function countCloses(me, ixs) {
+    if (ixs.length === 0) return;
+    const most = 2 * (await contactsOf(me)).length + 8;
+    if (ixs.length > most) throw new HttpError(400, 'bad_request', 'More mailboxes than this account shares.');
+    await countUp('close-count', me, stampPeriod(), ixs.length, CLOSE_ROUNDS_PER_PERIOD * most,
+      () => new HttpError(429, 'too_many', 'That was done too often today. Try again tomorrow.'));
+  }
+  // After a key change was refused because a contact had just left a new
+  // secret (see /identity/rotate), nobody may leave that account another for
+  // a minute: the device reads its list again and its next try goes through.
+  const holdIx = (id) => vault.index('handover-hold', id);
+  async function holdHandovers(id) {
+    const ix = holdIx(id);
+    const sealed = sealMark(ix, { until: now() + HANDOVER_HOLD_MS });
+    const row = await backend.getMark(ix);
+    if (row) await backend.updateMark(ix, sealed, row.sealed);
+    else await backend.insertMark({ ix, sealed }).catch((e) => { if (e.code !== 'conflict') throw e; });
+  }
+  const handoversHeld = async (id) => { const row = await backend.getMark(holdIx(id)); return Boolean(row && openMark(row)?.until > now()); };
+
+  /** What a mailbox's holder is told about one message in it. Never anything of what it says. */
+  const dropSummary = (d) => ({
+    drop_id: d.id,
+    status: dropStatus(d),
+    stored: Boolean(d.body), // (false: started, and not handed in yet)
+    created_at: d.created_at,
+    expires_at: d.expires_at,
+    opened_at: d.opened_at,
+    burn_deadline: d.burn_deadline,
+    burned_at: d.burned_at,
+    burn_method: d.burn_method,
+    fingerprint: d.fingerprint,
+  });
 
   // ---- routes --------------------------------------------------------------
 
@@ -643,6 +834,9 @@ export function createHandler({
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
       // Every account has a post-quantum key from the start. An app from before they existed sends none: it is told to reload.
       if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
+      // And the key of its contact list, locked for its own keys (see "the contact list" in core/crypto.js).
+      const { book_key } = body;
+      if (!isSoundBookKey(book_key)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
       // Proof of possession: the enrolment itself must be signed by the new key.
       if (!verifyRequest(sig_pub, fields, sig)) {
         throw new HttpError(401, 'unauthorized', 'Enrolment signature did not verify.');
@@ -653,7 +847,7 @@ export function createHandler({
       const taken = new HttpError(409, 'codename_taken', 'That username is already in use.');
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badInvite;
       const codenameIx = vault.index('codename', codename);
-      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin });
+      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin, book_key });
 
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
@@ -708,7 +902,7 @@ export function createHandler({
       try {
         const kept = cleanHint(inv.label); // (cleaned again: an invitation from before this rule may carry anything)
         const hint = kept ? { hint: kept } : {};
-        await backend.insertChannel(row.owner, id, vault.seal('channel', channelKey(row.owner, id),
+        await backend.insertChannel(row.owner, id, sealChannel(row.owner, id,
           commission ? { linked: false, sponsor: row.owner, ...hint } : { linked: true, by: row.owner, ...hint }));
         // Look again with the tie on file: if the recruiter was retired
         // meanwhile, or slipped past their number of places by racing
@@ -762,7 +956,7 @@ export function createHandler({
         return json(200, { evaluated: pinAnswer(ref, tag, epoch, blinded) });
       }
 
-      const codename = String(body.codename ?? '');
+      const codename = text(body.codename);
       if (!CODENAME_RE.test(codename)) throw badPin();
       const found = await operativeByCodename(codename);
       return pinTry(found && found.role !== 'retired' ? found : null, codename, tag, blinded);
@@ -785,44 +979,142 @@ export function createHandler({
       return json(200, { evaluated: pinAnswer(me.id, tag, epoch, blinded) });
     },
 
-    async '/whoami'(req, route, bodyText) {
+    async '/whoami'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      // A page or agent file from before messages moved to mailboxes would
+      // show an empty list and say nothing: it is told to reload instead.
+      if (body.gen !== GENERATION) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
       // A deactivated account is told that, and nothing else: it has no contacts and no messages.
       if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
-      const [{ contacts, members }, inbound] = await Promise.all([
-        circleOf(me),
-        backend.dropsByRecipient(me.id).then(settleRows),
-      ]);
-      const names = new Map(contacts.map((c) => [c.id, c.codename]));
-      // (a message counts once its sender has handed it in; one that never is expires on its own)
-      const live = inbound.filter((d) => !d.burned_at && d.body);
+      const [{ contacts, members }, bookRow] = await Promise.all([circleOf(me), backend.getBook(me.id)]);
       const inviter = recruits(me);
+      // (a contact list this station cannot open is one somebody else put there: the account starts a new one)
+      const blob = bookRow ? openBookRow(me.id, bookRow) : null;
       return json(200, {
         codename: me.codename,
         role: me.role,
         kind: me.kind,
         // the post-quantum key on file for this account (null: none yet, see /identity/kem); the app checks it against its own
         kem_pub: me.kem_pub ?? null,
+        // The account's contact list and its key, both locked on its own
+        // devices: the station keeps them and cannot read them. What is
+        // waiting to be read is not listed here: the station does not know
+        // which messages are this account's (see /box/list).
+        book_key: me.book_key ?? null,
+        book: bookRow ? { rev: bookRow.rev, blob } : null,
         can_invite: inviter,
         contacts: contacts.map((c) => ({
           codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, kem_pub: c.kem_pub ?? null, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}),
+          handover: c.handover,
         })),
         // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
         ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })) } : {}),
         ...(inviter && me.role !== 'admin' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {}),
-        inbound_live: live.filter((d) => names.has(d.sender)).length, // (only what the list below shows)
-        // What is waiting to be read, oldest first: who it is from, when it
-        // was sent, and the id that opens it. Never anything of what it says.
-        waiting: live
-          .filter((d) => names.has(d.sender))
-          .sort((a, b) => a.created_at.localeCompare(b.created_at))
-          .map((d) => ({
-            drop_id: d.id, from: names.get(d.sender), sent_at: d.created_at, expires_at: d.expires_at,
-            opened: Boolean(d.opened_at), ...(d.opened_at ? { burn_deadline: d.burn_deadline } : {}),
-          })),
         transport: carrier.name,
         server_time: iso(now()),
       });
+    },
+
+    // Nothing but a signature check. A device that was charged a try at the
+    // PIN to make its keys gets the try back by signing any request with them
+    // (see requireOperative); this is the one to send when no other is due.
+    async '/account/ping'(req, route, bodyText) {
+      await requireOperative(req, route, bodyText, { dormantOk: true });
+      return json(200, { ok: true });
+    },
+
+    // An account from before contact lists puts the key of its list on file,
+    // locked for its own keys (the station cannot use it). Once: after that
+    // it changes hands only with the account's keys (/identity/rotate).
+    // `replace` starts over with an empty list, for an account whose key on
+    // file will not open with its keys any more (its contacts are still
+    // tied to it here, and their ties are handed over again).
+    async '/book/key'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { book_key } = body;
+      if (!isSoundBookKey(book_key)) throw new HttpError(400, 'bad_request', 'Malformed contact list key.');
+      const replace = body.replace === true;
+      const busy = new HttpError(409, 'conflict', 'Your account changed while this request was in progress. Sign in again.');
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
+      if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      if (current.book_key != null && !replace) throw new HttpError(409, 'conflict', 'This account already has a contact list.');
+      const { id, phone_e164, created_at, ...record } = current;
+      if (!(await backend.updateOperative(id, sealOperative(id, { ...record, book_key }), row.sealed))) throw busy;
+      return json(200, { codename: me.codename, stored: true });
+    },
+
+    // Save the contact list: one block locked on the account's device, always
+    // the same size. It replaces the version the device last saw (`rev`; 0:
+    // none yet) and nothing else, so two devices cannot overwrite each other
+    // unnoticed.
+    async '/book/put'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { rev, blob } = body;
+      if (!Number.isInteger(rev) || rev < 0 || rev > 2 ** 31 - 2 || !isSoundBookBlob(blob)) throw new HttpError(400, 'bad_request', 'Malformed contact list.');
+      if (!(await backend.putBook(me.id, rev, vault.seal('book', me.id, { blob }, String(rev + 1))))) {
+        throw new HttpError(409, 'book_changed', 'Your contact list was changed from another device. Try again.');
+      }
+      return json(200, { rev: rev + 1 });
+    },
+
+    // One of two contacts makes the secret their mailboxes come from (a
+    // "tie") and leaves it here for the other, locked like a message for the
+    // other's keys: the station passes it on and cannot open it. `mark` is a
+    // short name for the tie (it says nothing about the tie or its
+    // mailboxes) by which each side sees whether it already holds this one.
+    // Either may leave a new one in place of the one they saw here; of two
+    // left at once, the first stays and the other device takes it over.
+    async '/contacts/handover'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const name = text(body.to).toLowerCase();
+      const to = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
+      const gone = new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
+      if (!to || to.id === me.id || to.role === 'retired' || dormant(to)) throw gone;
+      const { sealed, mark } = body;
+      if (!isSoundHandover(sealed) || typeof mark !== 'string' || !TIE_MARK_RE.test(mark)) throw new HttpError(400, 'bad_request', 'Malformed tie.');
+      const row = await backend.getChannel(me.id, to.id);
+      const info = channelInfo(row);
+      if (info?.linked !== true) throw gone;
+      // `over`: the mark of the tie this device saw held here (null: none).
+      // If the other of the two has left one since, this one is refused, so
+      // that both end up with the same tie whoever was first.
+      const changed = new HttpError(409, 'conflict', 'That connection changed while this was in progress. Try again.');
+      const over = body.over ?? null;
+      if (over !== null && (typeof over !== 'string' || !TIE_MARK_RE.test(over))) throw new HttpError(400, 'bad_request', 'Malformed tie.');
+      if ((info.handover?.mark ?? null) !== over) throw changed;
+      if (await handoversHeld(to.id)) throw changed;
+      // Leaving the first secret is free. Replacing the one that is held
+      // makes the other side's device do work (and may cost it a stamp), so
+      // each side may do it a few times a day.
+      const period = stampPeriod();
+      const counted = Object.fromEntries(Object.entries(info.swaps ?? {}).filter(([id, v]) => (id === me.id || id === to.id) && Array.isArray(v) && v[0] === period && Number.isInteger(v[1])));
+      if (info.handover) {
+        const mine = counted[me.id]?.[1] ?? 0;
+        if (mine >= HANDOVER_SWAPS_PER_PERIOD) throw new HttpError(429, 'too_many', 'The secret you share with this contact was renewed too often today. Try again tomorrow.');
+        counted[me.id] = [period, mine + 1];
+      }
+      const { swaps: _old, ...rest } = info;
+      const next = sealChannel(me.id, to.id, { ...rest, handover: { from: me.id, mark, sealed }, ...(Object.keys(counted).length ? { swaps: counted } : {}) });
+      if (!(await backend.updateChannel(me.id, to.id, next, row.sealed))) throw changed;
+      return json(200, { to: to.codename, stored: true });
+    },
+
+    // Collect stamps (see "stamps" in core/crypto.js). The account is known
+    // here, and counted; what it is given is worked out on hidden values, so
+    // a stamp handed in later cannot be traced to it.
+    async '/stamps/issue'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const period = stampPeriod();
+      // (an account that has had its day's stamps is told before any work is done for it)
+      const row = await backend.getMark(vault.index('stamp-count', `${period}\n${me.id}`));
+      if (row && !(openMark(row)?.n < MAX_STAMPS_PER_PERIOD)) throw tooManyStamps();
+      let answer;
+      // (worked out before it is counted: a malformed request costs no stamps)
+      try { answer = stampIssue(stampKeyOf(period), body.blinded); } catch { throw new HttpError(400, 'bad_request', 'Malformed stamp request.'); }
+      await countStamps(me, period, answer.evaluated.length);
+      return json(200, { period, ...answer });
     },
 
     async '/invites/create'(req, route, bodyText, body) {
@@ -838,6 +1130,10 @@ export function createHandler({
       const full = async (extra) => {
         const open = (await pendingInvites(me)).length + extra;
         if (open > MAX_PENDING_INVITES) return new HttpError(429, 'too_many', 'Too many open invitations. Cancel one first.');
+        // (an organizer invited by the admin is not a contact, and does not count)
+        if (grant === 'contact' && open + (await contactsOf(me)).length > MAX_CONTACTS) {
+          return new HttpError(429, 'contacts_full', `An account can have ${MAX_CONTACTS} contacts. Delete a connection first.`);
+        }
         if (me.role !== 'admin' && open + (await contactsOf(me)).filter((c) => c.mine).length > MAX_HANDLER_CIRCLE) {
           return new HttpError(429, 'circle_full', `This account can invite ${MAX_HANDLER_CIRCLE} people, open invitations included.`);
         }
@@ -889,7 +1185,7 @@ export function createHandler({
 
     async '/invites/revoke'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
-      const id = String(body.id ?? '');
+      const id = text(body.id);
       if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new HttpError(400, 'bad_request', 'Malformed invitation id.');
       // One conditional delete; the answer says whether an invitation really went away.
       return json(200, { revoked: await backend.removeInvite(id, me.id) });
@@ -904,12 +1200,18 @@ export function createHandler({
     async '/contacts/remove'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot delete its connection. The person who set it up can.');
-      const name = String(body.codename ?? '').toLowerCase();
+      const name = text(body.codename).toLowerCase();
       const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
       const tie = target && target.id !== me.id ? await backend.getChannel(me.id, target.id) : null;
       const info = channelInfo(tie);
       const gone = new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      if (!info) throw gone;
+      if (!info || (info.linked !== true && info.sponsor !== me.id)) throw gone;
+      // The mailboxes the two share, named by the device that asks (the
+      // station cannot tell which they are): closed and emptied in this same
+      // step, before the connection goes, so nothing can be left in them.
+      const close = boxesToClose(route, body);
+      await countCloses(me, close);
+      await emptyBoxes(close, 'gone');
       let deleted = false;
       if (info.linked === true) {
         if (target.kind === 'agent' || target.role === 'retired') {
@@ -917,16 +1219,14 @@ export function createHandler({
           await removeAccount(target);
           deleted = true;
         } else {
-          // The tie goes first: from then on no message can be sent either
-          // way (one being sent right now looks for the tie again once it is
-          // on file, and takes itself back).
+          // The tie goes, and with it the copy of the pair's secret that was
+          // waiting here for either of them.
           await backend.removeChannel(me.id, target.id);
-          await backend.removeDropsBetween(me.id, target.id);
         }
-      } else if (info.sponsor === me.id) {
+      } else {
         // The admin takes an organizer off their list. The organizer's account and contacts are untouched.
         await backend.removeChannel(me.id, target.id);
-      } else throw gone;
+      }
       return json(200, { removed: target.codename, account_deleted: deleted });
     },
 
@@ -945,8 +1245,9 @@ export function createHandler({
     async '/invites/accept'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { ix, owner, bad } = await inviteForMember(me, body);
-      if ((await contactsOf(me)).length >= MAX_CONTACTS) {
-        throw new HttpError(429, 'contacts_full', `An account can have ${MAX_CONTACTS} contacts. Delete a connection first.`);
+      // (its own open invitations count: each is a contact as soon as it is used)
+      if ((await contactsOf(me)).length + (await pendingInvites(me)).filter((i) => i.grant !== 'handler').length >= MAX_CONTACTS) {
+        throw new HttpError(429, 'contacts_full', `An account can have ${MAX_CONTACTS} contacts, counting its open invitations. Delete a connection or an invitation first.`);
       }
       const row = await backend.takeInvite(ix); // atomic: exactly one account can claim it
       if (!row || row.owner !== owner.id) throw bad;
@@ -954,15 +1255,11 @@ export function createHandler({
       try { inv = inviteOf(row); } catch { throw bad; }
       if (Date.parse(inv.expires_at) <= now() || inv.kind === 'agent' || inv.grant === 'handler') throw bad;
       const kept = cleanHint(inv.label);
-      // Two accounts with no tie have no messages between them. If deleting
-      // an earlier connection failed half way, some may be left: they go
-      // before the new tie is filed, so nothing old comes back with it.
       // (Looked at again first: if the other side used an invitation of ours
-      // in this same moment the tie is already there, and so may be a message.)
+      // in this same moment the tie is already there.)
       if (await backend.getChannel(owner.id, me.id)) throw new HttpError(409, 'already_connected', `You and ${owner.codename} are already connected.`);
-      await backend.removeDropsBetween(owner.id, me.id);
       try {
-        await backend.insertChannel(owner.id, me.id, vault.seal('channel', channelKey(owner.id, me.id),
+        await backend.insertChannel(owner.id, me.id, sealChannel(owner.id, me.id,
           { linked: true, by: owner.id, ...(kept ? { hint: kept } : {}) }));
       } catch (e) {
         if (e.code === 'conflict') throw new HttpError(409, 'already_connected', `You and ${owner.codename} are already connected.`);
@@ -987,9 +1284,13 @@ export function createHandler({
     // The username and keys stay, so the same person can sign in later and
     // reactivate; they then need new invitations to connect with anyone.
     // (Asking again finishes a deactivation that failed half way.)
-    async '/account/deactivate'(req, route, bodyText) {
+    async '/account/deactivate'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot deactivate itself. The person who set it up can delete it.');
+      // (the mailboxes shared with its contacts, named by the device: closed and emptied first, in this same step)
+      const close = boxesToClose(route, body);
+      await countCloses(me, close);
+      await emptyBoxes(close, 'gone');
       await setDormant(me.id, true);
       await clearOut(me);
       return json(200, { codename: me.codename, deactivated: true });
@@ -1006,17 +1307,32 @@ export function createHandler({
 
     // Replace this operative's keys (moving to a passkey, changing a PIN).
     // Signed with the current key like any request, and carrying a proof made
-    // with the new one. Every package still in flight to or from this
-    // operative was sealed for the old keys, so all of them are destroyed.
+    // with the new one, and the key of the contact list locked again for the
+    // new keys (it goes on file in the same step as they do, so the list is
+    // never left locked for keys the account no longer has).
+    //
+    // Whoever held the old keys could read the contact list, and with it work
+    // every mailbox the account shares. So the request names those mailboxes
+    // (`close`, each proved with its own key: the station cannot tell which
+    // they are), and they are closed here before the keys change: what was
+    // waiting in them was encrypted for the old keys and is destroyed, and
+    // nothing can be put in them again. `ties` lists the marks of the shared
+    // secrets the device knows. If a contact has left one here that is not
+    // among them, its mailboxes would stay open: the change is refused and
+    // the device looks again first.
     async '/identity/rotate'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { enc_pub, sig_pub, kem_pub, proof } = body;
-      const ts = String(body.ts ?? '');
+      const ts = text(body.ts);
       if (!isSoundEncPub(enc_pub) || !isSoundSigPub(sig_pub)) throw new HttpError(400, 'bad_request', 'Malformed public keys.');
       if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
+      const { book_key } = body;
+      if (!isSoundBookKey(book_key)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
       // New keys from a passkey and a server-checked PIN come with that passkey's tag and their epoch; any others come without.
       const pin = pinMark(body);
       if (enc_pub === me.enc_pub || sig_pub === me.sig_pub || kem_pub === me.kem_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
+      const held = body.ties ?? [];
+      if (!Array.isArray(held) || held.length > 2 * MAX_CONTACTS || held.some((m) => typeof m !== 'string' || !TIE_MARK_RE.test(m))) throw new HttpError(400, 'bad_request', 'Malformed list of ties.');
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
       if (!fresh || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(proof)
@@ -1033,26 +1349,31 @@ export function createHandler({
       if (pin !== undefined && current.pin === pin) throw new HttpError(400, 'bad_request', 'New keys need a new epoch.');
       // removed while this request was on its way: the record stays as removal left it
       if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      const close = boxesToClose(route, body);
+      for (const c of await contactsOf(me)) {
+        if (c.handover && c.role !== 'retired' && !held.includes(c.handover.mark)) {
+          await holdHandovers(me.id);
+          throw new HttpError(409, 'ties_changed', `${c.codename} left a new shared secret while this was in progress. Try again.`, { contact: c.codename });
+        }
+      }
+      await countCloses(me, close);
+      const destroyed = await emptyBoxes(close, 'keys_changed');
       // (fields from older records that nothing reads are dropped here, which keeps every record the same sealed length)
       const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
-      if (!(await backend.updateOperative(id, sealOperative(id, { ...record, enc_pub, sig_pub, kem_pub, pin }), row.sealed))) throw busy;
-      // The keys are changed; nothing below may make this request look failed.
-      const destroyed = await destroyInFlight(id);
+      if (!(await backend.updateOperative(id, sealOperative(id, { ...record, enc_pub, sig_pub, kem_pub, pin, book_key }), row.sealed))) throw busy;
       return json(200, { codename: me.codename, rotated: true, destroyed });
     },
 
     // An account from before post-quantum keys puts its own on file, once.
     // The key comes from the same PIN or passphrase as the account's other
     // two, which stay as they are; from then on it changes only together
-    // with them (/identity/rotate). Messages waiting at this moment were
-    // encrypted the old way, without it, so they are destroyed like at a key
-    // change: nothing encrypted the old way is ever opened again.
+    // with them (/identity/rotate).
     async '/identity/kem'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { kem_pub } = body;
       if (!isSoundKemPub(kem_pub)) throw new HttpError(400, 'bad_request', 'Malformed public key.');
       if (me.kem_pub != null) {
-        if (me.kem_pub === kem_pub) return json(200, { codename: me.codename, stored: true, destroyed: 0 }); // (asked twice: the same answer)
+        if (me.kem_pub === kem_pub) return json(200, { codename: me.codename, stored: true }); // (asked twice: the same answer)
         throw new HttpError(409, 'conflict', 'This account already has a post-quantum key. It changes only with the other keys.');
       }
       const busy = new HttpError(409, 'conflict', 'Your keys changed while this request was in progress. Sign in again.');
@@ -1062,42 +1383,41 @@ export function createHandler({
       if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
       const { id, phone_e164, created_at, ...record } = current;
       if (!(await backend.updateOperative(id, sealOperative(id, { ...record, kem_pub }), row.sealed))) throw busy;
-      const destroyed = await destroyInFlight(id);
-      return json(200, { codename: me.codename, stored: true, destroyed });
+      return json(200, { codename: me.codename, stored: true });
     },
 
-    async '/drops/create'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const toName = String(body.to ?? '').toLowerCase();
-      const to = CODENAME_RE.test(toName) ? await operativeByCodename(toName) : null;
-      // (an account that is being removed, or is deactivated, takes no more messages)
-      if (!to || to.id === me.id || to.role === 'retired' || dormant(to) || !(await linked(me.id, to.id))) {
-        throw new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      }
-      // The sender says which key it is about to encrypt to. If the contact
-      // has changed keys since the sender last looked, stop before a package
-      // is made that could never be opened.
-      if (body.to_enc_pub != null && body.to_enc_pub !== to.enc_pub) {
-        throw new HttpError(409, 'stale_contact', 'Your contact has changed keys since you last checked in.');
-      }
-      // Every message is also encrypted to the reader's post-quantum key, so both ends need one on file.
-      if (me.kem_pub == null) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
-      if (to.kem_pub == null) throw new HttpError(409, 'contact_needs_update', 'That contact has not opened D3Dr0p since its encryption was strengthened. They need to sign in once; after that you can write to them.');
+    // ---- messages ----
+    //
+    // Every route below is signed with a mailbox's key, not an account's
+    // (see requireBox): the station learns that the holder of a mailbox is
+    // asking, and files and finds messages under that mailbox alone. Who the
+    // two people are, it is not told and cannot work out from what it keeps.
+
+    // Start a message: the station makes its id and its half of the key. It
+    // costs a stamp, which says an account in good standing is sending and
+    // not which one.
+    async '/box/create'(req, route, bodyText, body) {
+      const box = requireBox(req, route, bodyText);
       const ttl = body.ttl_seconds == null ? DEFAULT_TTL_S : body.ttl_seconds;
       if (!Number.isInteger(ttl) || ttl < MIN_TTL_S || ttl > MAX_TTL_S) {
         throw new HttpError(400, 'bad_request', `ttl_seconds must be a whole number between ${MIN_TTL_S} and ${MAX_TTL_S}.`);
       }
-      const overCap = (mine, extra) => {
-        if (mine.filter((d) => !d.burned_at).length + extra > MAX_LIVE_DROPS) {
-          return new HttpError(429, 'too_many', 'Too many unread messages on their way. Wait until some have been read or have expired, then try again.');
+      const stamp = stampOf(body);
+      const overCap = (inBox, extra) => {
+        if (inBox.filter((d) => !d.burned_at).length + extra > MAX_LIVE_DROPS) {
+          return new HttpError(429, 'too_many', 'Too many unread messages on their way to this contact. Wait until some have been read or have expired, then try again.');
         }
-        if (mine.length + extra > MAX_TRACKED_DROPS) {
-          return new HttpError(429, 'too_many', 'You have sent as many messages as this app keeps track of in a day. Try again tomorrow.');
+        if (inBox.length + extra > MAX_TRACKED_DROPS) {
+          return new HttpError(429, 'too_many', 'You have sent this contact as many messages as this app keeps track of in a day. Try again tomorrow.');
         }
         return null;
       };
-      const before = overCap(await settleRows(await backend.dropsBySender(me.id)), 1);
+      const inBox = async () => settleRows(await backend.dropsByBoxes([box]));
+      // (looked at before the stamp is used up: a refusal costs nothing)
+      if (await boxClosed(box)) throw closedError();
+      const before = overCap(await inBox(), 1);
       if (before) throw before;
+      await spendStamp(stamp);
       const id = randomId(10);
       const fragment = b64u(randomBytes(32));
       const record = {
@@ -1105,48 +1425,32 @@ export function createHandler({
         created_at: iso(now()), expires_at: iso(now() + ttl * 1000),
         opened_at: null, burn_deadline: null, burned_at: null, burn_method: null,
       };
-      const row = { id_ix: dropIx(id), sender: me.id, recipient: to.id, rev: 0 };
+      const row = { id_ix: dropIx(id), box, rev: 0 };
       await backend.insertDrop({ ...row, sealed: sealDropRow(row, record) });
       // Count again with this drop on file: parallel requests cannot slip past the caps together.
-      const after = overCap(await settleRows(await backend.dropsBySender(me.id)), 0);
+      // ... and look again whether the mailbox was closed meanwhile: a
+      // message started while it was being emptied does not stay behind.
+      const after = (await boxClosed(box)) ? closedError() : overCap(await inBox(), 0);
       if (after) {
         await backend.removeDrop(row.id_ix, 0);
         throw after;
       }
-      // Look at both operatives again with the drop on file: a key change
-      // either sees this drop and destroys it, or is seen here.
-      const [meNow, toNow] = await Promise.all([operativeById(me.id), operativeById(to.id)]);
-      const mineChanged = !meNow || meNow.sig_pub !== me.sig_pub || meNow.enc_pub !== me.enc_pub || meNow.kem_pub !== me.kem_pub;
-      if (mineChanged || !toNow || toNow.enc_pub !== to.enc_pub || toNow.kem_pub !== to.kem_pub) {
-        await backend.removeDrop(row.id_ix, 0).catch(() => {}); // if the key change got to it first it is already ash
-        throw mineChanged
-          ? new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.')
-          : new HttpError(409, 'stale_contact', 'Your contact has changed keys since you last checked in.');
-      }
-      // And at the tie: a connection deleted meanwhile, or an account
-      // deactivated, either saw this drop and deleted it, or is seen here.
-      if (dormant(meNow) || dormant(toNow) || !(await linked(me.id, to.id))) {
-        await backend.removeDrop(row.id_ix, 0).catch(() => {});
-        throw new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      }
-      return json(201, { drop_id: id, fragment, expires_at: record.expires_at, to: to.codename });
+      return json(201, { drop_id: id, fragment, expires_at: record.expires_at });
     },
 
     // The sender hands in the encrypted message, made on their device with
-    // the fragment from /drops/create. It waits here for its reader. The
+    // the fragment from /box/create. It waits here for its reader. The
     // station cannot read it (it has no private key of either person) and
     // cannot check it: a message that is not what it claims fails to open on
     // the reader's device. Handed in once, never replaced.
-    async '/drops/deposit'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
+    async '/box/deposit'(req, route, bodyText, body) {
+      const box = requireBox(req, route, bodyText);
       const id = requireDropId(body);
       const ix = dropIx(id);
       const missing = new HttpError(404, 'not_found', 'No such unread message.');
       const row = await backend.getDrop(ix);
-      if (!row || row.sender !== me.id) throw missing;
+      if (!row || row.box !== box) throw missing;
       const { envelope } = body;
-      // (a page or agent file from before 2026-12-09 still hands in the older kind)
-      if (typeof envelope === 'string' && envelope.startsWith('D3D1.')) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
       const prefix = `${ENVELOPE_PREFIX}.${id}.`;
       if (typeof envelope !== 'string' || !envelope.startsWith(prefix)
         || envelope.length < prefix.length + MIN_ENVELOPE_BODY || envelope.length > prefix.length + MAX_ENVELOPE_BODY
@@ -1154,97 +1458,75 @@ export function createHandler({
         throw new HttpError(400, 'bad_request', 'Malformed message.');
       }
       const drop = await mutateDrop(ix, (d) => (d.burned_at || d.opened_at || d.body ? d : { ...d, body: envelope }));
-      if (!drop || drop.sender !== me.id || drop.burned_at) throw missing;
+      if (!drop || drop.box !== box || drop.burned_at) throw missing;
       if (drop.body !== envelope) throw new HttpError(409, 'already_stored', 'That message was already sent.');
       return json(200, { drop_id: id, stored: true, expires_at: drop.expires_at });
     },
 
-    async '/drops/open'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
+    async '/box/open'(req, route, bodyText, body) {
+      const box = requireBox(req, route, bodyText);
       const id = requireDropId(body);
       const ix = dropIx(id);
-      // Same answer for "does not exist" and "not yours": no probing other people's drops.
-      const missing = new HttpError(404, 'not_found', 'No message with that id was sent to this account. It may already be deleted.');
+      // Same answer for "does not exist" and "not in this mailbox": no probing other people's messages.
+      const missing = new HttpError(404, 'not_found', 'No message with that id is waiting here. It may already be deleted.');
       const peek = await backend.getDrop(ix);
-      if (!peek || peek.recipient !== me.id) throw missing;
+      if (!peek || peek.box !== box) throw missing;
       // Opening starts the delete timer and tells the sender it was read, so
       // nothing is opened for a page or agent file that says nothing about
-      // being able to read it (one from before 2026-12-09, still open somewhere).
+      // being able to read it.
       if (body.format !== ENVELOPE_PREFIX) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
-      // A message is readable only across a tie that still stands, from an
-      // account that is still active. One left behind by a deletion or a
-      // deactivation that failed half way is cleared here and never opens.
-      const sender = await operativeById(peek.sender);
-      if (!sender || sender.role === 'retired' || dormant(sender) || !(await linked(me.id, peek.sender))) {
-        await backend.removeDropsBetween(me.id, peek.sender).catch(() => {});
-        throw missing;
-      }
       // (a message its sender has not handed in yet is not there to open, and no clock starts for it)
       const drop = await mutateDrop(ix, (d) => (d.burned_at || d.opened_at || !d.body
         ? d
         : { ...d, opened_at: iso(now()), burn_deadline: iso(now() + BURN_AFTER_OPEN_MS) }));
-      if (!drop || drop.recipient !== me.id) throw missing;
+      if (!drop || drop.box !== box) throw missing;
       if (!drop.burned_at && !drop.body) throw missing;
       if (drop.burned_at || !drop.fragment) {
         throw new HttpError(410, 'burned', 'That message has been deleted and can never be opened again.', {
           burned_at: drop.burned_at, burn_method: drop.burn_method,
         });
       }
-      const from = await operativeById(drop.sender);
       return json(200, {
         drop_id: id,
         fragment: drop.fragment,
         envelope: drop.body,
-        from: from.codename,
         sent_at: drop.created_at,
         opened_at: drop.opened_at,
         burn_deadline: drop.burn_deadline,
       });
     },
 
-    async '/drops/burn'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      return destroy(me, body, 'recipient', 'burned_by_recipient');
+    // Delete a message, as its reader (burn) or as its sender (recall). Both
+    // hold the mailbox, so the station takes the asker's word for which they
+    // are: it only decides what the other is told about how the message went.
+    async '/box/burn'(req, route, bodyText, body) {
+      return destroy(requireBox(req, route, bodyText), body, 'burned_by_recipient');
+    },
+    async '/box/recall'(req, route, bodyText, body) {
+      return destroy(requireBox(req, route, bodyText), body, 'recalled_by_sender');
     },
 
-    async '/drops/recall'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      return destroy(me, body, 'sender', 'recalled_by_sender');
-    },
-
-    async '/receipts'(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText);
-      const [sent, inbound, contacts] = await Promise.all([
-        backend.dropsBySender(me.id).then(settleRows),
-        backend.dropsByRecipient(me.id).then(settleRows),
-        contactsOf(me),
-      ]);
-      const names = new Map(contacts.map((c) => [c.id, c.codename]));
+    // What is in a set of mailboxes: for each, every message with its times
+    // and state, never anything of what it says. This is how an account sees
+    // what is waiting for it and how its own messages fared, without saying
+    // who it is. One signature per mailbox, all over the same few lines; the
+    // body carries them (a request has room for one signature in its headers).
+    async '/box/list'(req, route, bodyText, body) {
+      const ixs = requireBoxes(route, body);
+      const drops = await settleRows(await backend.dropsByBoxes(ixs));
       return json(200, {
-        sent: sent
-          .sort((a, b) => b.created_at.localeCompare(a.created_at))
-          .map((d) => ({
-            drop_id: d.id,
-            to: names.get(d.recipient) ?? 'unknown',
-            status: dropStatus(d),
-            created_at: d.created_at,
-            expires_at: d.expires_at,
-            opened_at: d.opened_at,
-            burn_deadline: d.burn_deadline,
-            burned_at: d.burned_at,
-            burn_method: d.burn_method,
-            fingerprint: d.fingerprint,
-          })),
-        inbound_live: inbound.filter((d) => !d.burned_at && d.body && names.has(d.sender)).length,
+        // (in the order asked; a started message that was never handed in is not shown once its time is up)
+        boxes: ixs.map((ix) => drops.filter((d) => d.box === ix).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(dropSummary)),
         server_time: iso(now()),
       });
     },
 
-    async '/receipts/shred'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
+    // Take a deleted message off the list (its sender does, once they have seen how it went).
+    async '/box/shred'(req, route, bodyText, body) {
+      const box = requireBox(req, route, bodyText);
       const ix = dropIx(requireDropId(body));
       const row = await backend.getDrop(ix);
-      if (!row || row.sender !== me.id) throw new HttpError(404, 'not_found', 'No such sent message.');
+      if (!row || row.box !== box) throw new HttpError(404, 'not_found', 'No such sent message.');
       const drop = await mutateDrop(ix);
       if (drop && !drop.burned_at) {
         throw new HttpError(409, 'not_burned', 'Only a deleted message can be removed from the list. Delete it first.');
@@ -1253,31 +1535,34 @@ export function createHandler({
       return json(200, { shredded: true });
     },
 
-    // Provider relay hook. Dormant in manual transport, where the sender
-    // tells the reader by text themselves. With a provider, the station sends
-    // the notice: who has written, never anything of what they wrote.
-    async '/transport/send'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      if (!carrier.relay) {
-        throw new HttpError(501, 'manual_transport', 'Sending is manual here: copy the link and text it yourself.');
-      }
-      const ix = dropIx(requireDropId(body));
-      const row = await backend.getDrop(ix);
-      if (!row || row.sender !== me.id) throw new HttpError(404, 'not_found', 'No such unread message.');
-      const drop = await mutateDrop(ix);
-      if (!drop || drop.burned_at || !drop.body || drop.opened_at) throw new HttpError(404, 'not_found', 'No such unread message.');
-      const to = await operativeById(drop.recipient);
-      if (!to?.phone_e164) throw new HttpError(409, 'no_number', 'The recipient has no delivery number on file.');
-      await carrier.send({ to: to.phone_e164, body: `You have a new drop from ${me.codename}.`, env });
-      return json(202, { relayed: true, transport: carrier.name });
+    // Empty a mailbox, for good: it is closed with this, and the two make a
+    // new one. `keys_changed`: one of the two has new keys, so what is
+    // waiting can never be opened; each message is destroyed and its sender
+    // still sees how it went. `gone`: the connection is being deleted or an
+    // account deactivated, and nothing of the mailbox is kept.
+    async '/box/clear'(req, route, bodyText, body) {
+      if (body.how !== 'gone' && body.how !== 'keys_changed') throw new HttpError(400, 'bad_request', 'Say how: keys_changed or gone.');
+      const ixs = requireBoxes(route, body, `${body.how}\n`, MAX_BOXES_PER_CLEAR);
+      // Closing leaves a note per mailbox, and anyone can make up a mailbox:
+      // so it costs a stamp, which only an account can get, a few a day, and
+      // a stamp closes only a few.
+      await spendStamp(stampOf(body));
+      const destroyed = await emptyBoxes(ixs, body.how);
+      return json(200, { cleared: true, ...(body.how === 'keys_changed' ? { destroyed } : {}) });
     },
   };
 
-  async function destroy(me, body, role, method) {
+  // Routes from before messages moved to mailboxes: a page or agent file that
+  // still asks for them is told to reload.
+  for (const old of ['/drops/create', '/drops/deposit', '/drops/open', '/drops/burn', '/drops/recall', '/receipts', '/receipts/shred', '/transport/send']) {
+    routes[old] = async () => { throw new HttpError(409, 'needs_update', OUT_OF_DATE); };
+  }
+
+  async function destroy(box, body, method) {
     const id = requireDropId(body);
     const ix = dropIx(id);
     const row = await backend.getDrop(ix);
-    if (!row || row[role] !== me.id) throw new HttpError(404, 'not_found', 'No such message.');
+    if (!row || row.box !== box) throw new HttpError(404, 'not_found', 'No such message.');
     const drop = await mutateDrop(ix, (d) => (d.burned_at
       ? d
       : ash(d, iso(now()), method)));
@@ -1323,6 +1608,8 @@ export function createHandler({
       if (route === '/health') {
         return json(200, {
           ok: Boolean(vault), service: 'd3dr0p', api: 'v1', station: stationId, relay: relayKey, transport: carrier.name, time: iso(now()),
+          // the key this period's stamps are made with: a device checks its stamps against it (see "stamps" in core/crypto.js)
+          stamps: vault ? { period: stampPeriod(), key: stampKeyOf(stampPeriod()).publicKey } : null,
         });
       }
       if (!vault) throw new HttpError(503, 'not_configured', 'This service has no master key yet.');
@@ -1340,8 +1627,7 @@ export function createHandler({
       if (route === '/sealed') {
         // A request wrapped for this server, so that whatever passed it on
         // could read neither it nor the answer. Inside is an ordinary request
-        // to one of the routes above, answered exactly as if it had come in
-        // the open; the answer, its status included, goes back wrapped.
+        // to one of the routes above; the answer, its status included, goes back wrapped.
         // Only as the kind of request a web page cannot make another site's
         // visitors send without that site being asked first (and it never is):
         // inside, nothing more is known about where a request came from.
@@ -1356,7 +1642,7 @@ export function createHandler({
         }
         // The same wrapped request is answered once (as far as one instance
         // can tell): whatever passes requests on gains nothing by sending one twice.
-        for (const [k, exp] of seenSeals) if (exp <= now()) seenSeals.delete(k);
+        forgetOld(seenSeals);
         if (seenSeals.has(inner.once)) throw new HttpError(409, 'seal_used', 'This request was already answered.');
         if (seenSeals.size < MAX_SEEN_SEALS) seenSeals.set(inner.once, now() + CLOCK_PAST_MS + CLOCK_FUTURE_MS);
         const res = await answer(new Request('http://sealed.invalid/v1/', {
@@ -1367,7 +1653,9 @@ export function createHandler({
           headers: { 'content-type': 'application/octet-stream', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' },
         });
       }
-      return await answer(req, route);
+      // Requests come wrapped, all of them. One that does not is from a page
+      // or agent file from before 2026-12-09: it is told to reload.
+      return json(409, { error: 'needs_update', message: OUT_OF_DATE });
     } catch (e) {
       if (e instanceof HttpError) return json(e.status, { error: e.code, message: e.message, ...e.extra });
       console.error('d3dr0p internal error:', e?.message ?? e);
