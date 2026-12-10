@@ -7,9 +7,11 @@
 // included. Nothing that names a mailbox, a message or a note therefore
 // goes into one: the same value asked for on behalf of two accounts would
 // show there that they are connected. Those lookups go through database
-// functions (supabase/migrations/0003_mailboxes.sql), which take the value
-// in the request body. (Accounts and their connections are still looked up
-// by address; taking connections off the server is a later step.)
+// functions (supabase/migrations/0003_mailboxes.sql and 0005_connections.sql),
+// which take the value in the request body. The same goes for the cards a
+// device looks its contacts' keys up by: one request names all of them.
+// (An account that signs its own request is looked up by address: that it
+// asked is known anyway.)
 
 const PAGE = 500;
 
@@ -67,41 +69,20 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       }
       return out;
     },
-    async updateOperative(id, sealed, expected) {
-      return (await rest('PATCH', `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, { sealed })).length > 0;
+    /** The accounts filed under these card indexes. */
+    async operativesByCards(ixs) {
+      return rest('POST', '/rpc/operatives_by_cards', { ixs });
+    },
+    // `cardIx`: file the account under this card index from now on (a conflict if another account is).
+    async updateOperative(id, sealed, expected, cardIx) {
+      const change = cardIx == null ? { sealed } : { sealed, card_ix: cardIx };
+      return (await rest('PATCH', `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, change)).length > 0;
     },
     async removeOperative(id) {
       await rest('DELETE', `/operatives?id=eq.${q(id)}`, undefined, { returning: false });
     },
 
-    async insertInvite(row) {
-      await rest('POST', '/invites', row, { returning: false });
-    },
-    async inviteByIndex(ix) {
-      return first(await rest('GET', `/invites?code_ix=eq.${q(ix)}&limit=1`));
-    },
-    // DELETE ... RETURNING: only one caller can ever get the row back.
-    async takeInvite(ix) {
-      return first(await rest('DELETE', `/invites?code_ix=eq.${q(ix)}`));
-    },
-    async invitesByOwner(owner) {
-      return readAll(`/invites?owner=eq.${q(owner)}`, 'id');
-    },
-    async allInvites() {
-      return readAll('/invites', 'id');
-    },
-    async removeInvite(id, owner) {
-      return (await rest('DELETE', `/invites?id=eq.${q(id)}&owner=eq.${q(owner)}`)).length > 0;
-    },
-
-    async insertChannel(a, b, sealed) {
-      const [x, y] = [a, b].sort();
-      await rest('POST', '/channels', { a: x, b: y, sealed }, { returning: false });
-    },
-    async getChannel(a, b) {
-      const [x, y] = [a, b].sort();
-      return first(await rest('GET', `/channels?a=eq.${q(x)}&b=eq.${q(y)}&limit=1`));
-    },
+    // Connections from before 2026-12-11, until each is in its two devices' own lists. Nothing new is written here.
     async channelsOf(id) {
       return readAll(`/channels?or=(a.eq.${q(id)},b.eq.${q(id)})`, 'a.asc,b');
     },
@@ -168,9 +149,13 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       }
       return (await rest('PATCH', `/books?id=eq.${q(id)}&rev=eq.${Number(rev)}`, { sealed, rev: rev + 1 })).length > 0;
     },
+    async removeBook(id) {
+      await rest('DELETE', `/books?id=eq.${q(id)}`, undefined, { returning: false });
+    },
 
-    // Small sealed notes filed under a keyed index: used stamps, and how many
-    // stamps an account has taken. Filing one that is already there fails.
+    // Small sealed notes filed under a keyed index: used stamps, closed
+    // mailboxes, invitations, what waits at a meeting place, an account's
+    // counts. Filing one that is already there fails.
     async insertMark(row) {
       await rest('POST', '/marks', row, { returning: false });
     },
@@ -180,11 +165,18 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async updateMark(ix, sealed, expected) {
       return (await rest('POST', '/rpc/cas_mark', { ix, expected, sealed })).length > 0;
     },
+    async marksByIndexes(ixs) {
+      const out = [];
+      for (let i = 0; i < ixs.length; i += 60) out.push(...await rest('POST', '/rpc/marks_by_indexes', { ixs: ixs.slice(i, i + 60) }));
+      return out;
+    },
     async allMarks() {
       return readAll('/marks', 'ix');
     },
-    async removeMark(ix) {
-      await rest('POST', '/rpc/remove_mark', { ix }, { returning: false });
+    /** `expected`: only if the note is still the one the caller read. */
+    async removeMark(ix, expected) {
+      if (expected === undefined) await rest('POST', '/rpc/remove_mark', { ix }, { returning: false });
+      else await rest('POST', '/rpc/remove_mark_if', { ix, expected }, { returning: false });
     },
 
     async insertStrike(row) {

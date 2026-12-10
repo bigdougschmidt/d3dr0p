@@ -320,11 +320,15 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   // the server keeps a copy of a command and shows it again, in the same run and after a restart
   let kept = null;
   let entry = null;
-  // (what is waiting is what the server lists in the mailbox Perry shares with its owner: the one mailbox Perry asks about when it looks)
+  // (what is waiting is what the server lists in the mailbox Perry reads its owner's messages from: the first
+  // mailbox seen with an unread message in it, since Perry's own replies have all been read by now)
+  let inbox = null;
   const lyingList = (change, also = () => null) => async (url, init, res) => {
     if (url.endsWith('/box/list') && res.ok) {
       const body = await res.json();
-      if (JSON.parse(init.body).boxes.length === 1) change(body.boxes[0]);
+      const asked = JSON.parse(init.body).boxes;
+      inbox ??= asked.find((box, i) => body.boxes[i].some((d) => d.stored && d.status === 'live')) ?? null;
+      if (asked.includes(inbox)) change(body.boxes[asked.indexOf(inbox)]);
       return json(body);
     }
     return (await also(url, init, res)) ?? res;
@@ -355,18 +359,23 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   assert.ok(fs.readFileSync(path.join(home, 'handled'), 'utf8').includes(entry.drop_id));
   assert.equal(fs.statSync(path.join(home, 'handled')).mode & 0o777, 0o600);
 
-  // a second contact appears, with a command under its name: Perry answers to the one from setup and nobody else
+  // a second contact appears, with a command under its name: Perry's contacts are on a list only Perry can
+  // read or write, so the server cannot add one, not even as a connection "from before the lists were moved"
   // (a whole one: with keys, with the secret a mailbox is made from left for Perry in its name, and a message in that mailbox)
   const mallory = pk('mallory');
   const tie = newTie();
   const perryCard = (await client.whoami(chief)).contacts.find((c) => c.codename === 'perry-the-platypus');
   const theirBox = boxKeys(tie, 'mallory', 'perry-the-platypus').box;
-  let listed = 0;
+  let [told, listed] = [0, 0];
   twist = async (url, init, res) => {
     if (!res.ok) return res;
     if (url.endsWith('/whoami')) {
       const body = await res.json();
-      body.contacts.push({ codename: 'mallory', kind: 'human', role: 'handler', ...publicIdentity(mallory), handover: { from: 'mallory', mark: tieMark(tie), sealed: sealTie(tie, mallory, perryCard) } });
+      told++;
+      body.legacy = {
+        contacts: [{ codename: 'mallory', kind: 'human', card: null, ...publicIdentity(mallory), invited_by_me: false, handover: { from: 'mallory', mark: tieMark(tie), sealed: sealTie(tie, mallory, perryCard) } }],
+        members: [],
+      };
       return json(body);
     }
     if (url.endsWith('/box/list')) {
@@ -378,9 +387,13 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
     return res;
   };
   assert.equal(await perry.cycle(), 'ok');
-  assert.ok(listed >= 1, 'the made-up contact and its mailbox were taken at the server\'s word, as a contact list is');
+  assert.equal(await perry.cycle(), 'ok');
+  assert.ok(told >= 2);
+  assert.equal(listed, 0, 'the made-up contact was not taken in: its mailbox is never asked about');
   assert.deepEqual(ran, []);
   assert.deepEqual(await replies(), []);
+  const perryNow = await client.whoami(await deriveIdentity('perry-the-platypus', fs.readFileSync(path.join(home, 'secret'), 'utf8')));
+  assert.deepEqual(perryNow.contacts.map((c) => c.codename), ['quiet-compass']);
 
   // a pile of made-up messages (opened, unopened, ids that are not ids) cannot push what was really taken off Perry's list, or grow it
   const listBefore = fs.readFileSync(path.join(home, 'handled'), 'utf8');
@@ -400,9 +413,9 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   const esc = String.fromCharCode(27);
   for (const change of [(c) => { c.enc_pub = `${esc}[31mnot a key`; }, (c) => { c.sig_pub = 42; }, (c) => { c.kem_pub = null; }, (c) => { c.kem_pub = '_'.repeat(2091); }, (c) => { c.kem_pub = 'A'.repeat(2090); }]) {
     twist = async (url, init, res) => {
-      if (!url.endsWith('/whoami') || !res.ok) return res;
+      if (!url.endsWith('/cards') || !res.ok) return res;
       const body = await res.json();
-      change(body.contacts.find((c) => c.codename === 'quiet-compass'));
+      change(body.cards.find((c) => c?.codename === 'quiet-compass'));
       return json(body);
     };
     await tell('checkup');
@@ -417,9 +430,9 @@ test('a server that lies gets nothing run: a message shown twice, a second conta
   // the owner's post-quantum key alone is swapped for another real one (the way to strip that protection quietly): that is a key change like any other
   const swapped = Buffer.from(ml_kem1024.keygen().publicKey).toString('base64url');
   twist = async (url, init, res) => {
-    if (!url.endsWith('/whoami') || !res.ok) return res;
+    if (!url.endsWith('/cards') || !res.ok) return res;
     const body = await res.json();
-    body.contacts.find((c) => c.codename === 'quiet-compass').kem_pub = swapped;
+    body.cards.find((c) => c?.codename === 'quiet-compass').kem_pub = swapped;
     return json(body);
   };
   await tell('checkup');

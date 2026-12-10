@@ -16,7 +16,7 @@
 /** The only request header handed on. (Who signs a request, and with what, is inside the wrapping.) */
 const PASS = ['content-type'];
 const ROUTE_RE = /^[a-z]{2,16}(\/[a-z-]{2,16}){0,2}$/;
-const MAX_BYTES = 24 * 1024; // a wrapped request is at most about 20 KiB
+const MAX_BYTES = 48 * 1024; // a wrapped request is at most about 44 KiB (the server refuses larger ones itself)
 const UPSTREAM_WAIT_MS = 20 * 1000;
 
 const answer = (status, body, type = 'application/json; charset=utf-8') => new Response(body, {

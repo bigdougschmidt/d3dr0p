@@ -1,10 +1,12 @@
 // D3Dr0p API. Runtime-agnostic: (Request) => Response, so the same code runs
 // in the Supabase Edge Function (production) and the Node dev server (tests).
 //
-// What the server can know: codenames, public keys, who is linked to whom,
-// and, per live drop, a random key fragment and the message as its sender's
-// device encrypted it for its reader, filed under a mailbox it cannot
-// connect with either of them (see "mailboxes" in core/crypto.js). It never receives a passphrase, a
+// What the server can know: codenames and public keys, and, per live drop, a
+// random key fragment and the message as its sender's device encrypted it
+// for its reader, filed under a mailbox it cannot connect with either of
+// them (see "mailboxes" in core/crypto.js). It keeps no list of who is
+// connected with whom: that is known to the two devices alone (see
+// "connections" in core/crypto.js). It never receives a passphrase, a
 // private key or a plaintext, so it cannot read what it holds. Everything it
 // does keep is encrypted (again) by vault.js before it reaches the database.
 import {
@@ -12,11 +14,12 @@ import {
   ENVELOPE_PREFIX, MIN_ENVELOPE_BODY, MAX_ENVELOPE_BODY,
   randomId, randomToken, sha256hex, fragmentFingerprint, unb64u, concat, pinEvaluate, relayOpen, relayPublic,
   GENERATION, isSoundBox, isSoundBookKey, isSoundBookBlob, isSoundHandover, TIE_MARK_RE, stampKey, stampIssue, stampParts, stampValid, MAX_STAMPS_AT_ONCE,
+  isSoundCard, isSoundHello, inviteRefund, inviteMade, inviteGone, INVITE_REFUND_RE,
 } from '../core/crypto.js';
 import { createVault } from './vault.js';
 import { getTransport } from './transports.js';
 
-const MAX_BODY = 20 * 1024; // (the largest requests: a contact list being saved, about 16.5 KiB, and a key change by an account with every contact it may have, about 18.5 KiB)
+const MAX_BODY = 40 * 1024; // (the largest requests: a new account with its first contact list and its hello, about 37.5 KiB; a contact list on its own is about 32 KiB)
 const MAX_SEALED = MAX_BODY + 4096; // a request wrapped for the relay: its headers, padding and seal on top
 const MAX_SEEN_SEALS = 20000; // wrapped requests remembered at a time (each for 75 seconds)
 const MAX_SEEN_NONCES = 20000; // signatures remembered at a time, likewise
@@ -44,6 +47,11 @@ const OUT_OF_DATE = 'This copy of the app is out of date. Close the page and ope
 // Likewise every account: with its post-quantum key on file or not yet,
 // active, deactivated or being removed.
 const OPERATIVE_RECORD_BYTES = 3072;
+// And every note that holds an invitation, an account's count of invitations
+// or what waits at a meeting place: open or used, with a hello in it or
+// without, few invitations out or many. (The largest, a used invitation, is
+// about 2800 bytes.)
+const NOTE_RECORD_BYTES = 3072;
 const MAX_TRACKED_DROPS = 60; // per mailbox, including burn receipts awaiting their 24h purge
 // Stamps (see "stamps" in core/crypto.js): the station's stamp key changes
 // every period, a stamp is good in its own period and the next, and an
@@ -53,14 +61,29 @@ const MAX_STAMPS_PER_PERIOD = 240;
 const BOX_CLOSED_MS = 90 * 24 * 3600 * 1000; // how long a mailbox that was emptied for good stays closed (far longer than anything could wait in it, or a device could go without looking at its contacts)
 const MAX_BOXES_PER_CLEAR = 8; // mailboxes one stamp closes (/box/clear)
 const CLOSE_ROUNDS_PER_PERIOD = 6; // how many times a day an account may close all the mailboxes it shares along with a request of its own (a key change, say)
-const HANDOVER_SWAPS_PER_PERIOD = 6; // how many times a day one side of a connection may replace the secret the two share
-const HANDOVER_HOLD_MS = 60 * 1000; // after a key change was refused because a contact left a new secret: how long nobody may leave that account another
-// A tie's record is sealed at one length, whether a tie is being handed over in it or not.
+const MEET_SWAPS_PER_PERIOD = 12; // how many times a day the secret two contacts share may be replaced at their meeting place
+const MEET_MS = 365 * 24 * 3600 * 1000; // how long a secret left at a meeting place waits for the other of the two
+// (a record of a connection from before 2026-12-11, kept until both devices have it in their own lists)
 const CHANNEL_RECORD_BYTES = 3072;
-const MAX_PENDING_INVITES = 10;
-const MAX_HANDLER_CIRCLE = 3; // people one account (other than the admin) may invite, open invitations included
-const MAX_CONTACTS = 50; // contacts one account may have, counting its open invitations, before it can make or accept no more
+const MAX_INVITES_PER_PERIOD = 30; // invitations one account may make in a day (each lets its holder ask ten times whether a username is taken)
+const MAX_PENDING_INVITES = 10; // invitations one account may have out at a time (used ones count until its device has collected them)
+// How many new accounts one account (other than the admin) may bring in, in
+// all. An invitation takes a place when it is made and gives it back if it
+// expires or is cancelled, or is used by someone who already had an account;
+// an AI agent gives its place back when it is deleted. The station cannot
+// tell whether two people are still connected, so a person who joined keeps
+// their inviter's place for good.
+const MAX_HANDLER_CIRCLE = 3;
+const INVITE_SHUT_MS = 24 * 3600 * 1000; // how long the code of an invitation that was taken off the books stays taken (nothing can be made under it meanwhile)
+const COUNTS_UNTIL = Date.UTC(2100, 0, 1); // an account's count of invitations is kept for good
+// An invitation's note stays until its inviter's device closes it, used or not, however long that takes: it holds the only copy of a hello, and
+// while it is there nobody else can file that code (whoever was sent the link could, and the inviter's count would never get its place back).
+const COUNTS_KEPT_MS = 20 * 365 * 24 * 3600 * 1000;
+const MAX_CONTACTS = 50; // contacts one account may have (its own device keeps to this; the station sees only how many mailboxes a request names)
 const MAX_BOXES_AT_ONCE = 2 * MAX_CONTACTS + 8; // mailboxes one request may name: two per contact, and a few that were replaced lately
+const MAX_CARDS_AT_ONCE = MAX_CONTACTS + 14; // cards looked up with one request: every contact, and whoever sent the invitations being used
+const MAX_INVITES_AT_ONCE = 2 * MAX_PENDING_INVITES;
+const INVITE_CODE_RE = /^[A-Za-z0-9_-]{24}$/;
 const MAX_DEPTH = 5; // how many invitations deep the station goes: the admin is 0, the people the admin invites are 1, ...
 const MIN_FOUNDER_INVITE = 20;
 const SWEEP_MIN_INTERVAL_MS = 15 * 1000;
@@ -74,23 +97,6 @@ const TAG_RE = /^[A-Za-z0-9_-]{43}$/; // what a device says about its passkey (3
 const EPOCH_RE = /^[A-Za-z0-9_-]{16}$/; // chosen afresh by the device for every set of keys it makes (12 random bytes)
 const PIN_TAG_KEPT = 22; // characters of the tag kept on file: enough to recognise the passkey by
 const UUID_RE = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-
-/**
- * An inviter's hint about whom an invitation is for, made safe to keep: no
- * control characters, no half characters (which would be stored as long
- * escapes, or show as a broken sign), and at most 40 units long, never cut
- * through the middle of a character. Returns null when nothing is left.
- */
-function cleanHint(value) {
-  if (typeof value !== 'string') return null;
-  let out = '';
-  for (const ch of value.slice(0, 400).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').trim()) {
-    if (ch.length === 1 && /[\ud800-\udfff]/.test(ch)) continue; // half of a pair
-    if (out.length + ch.length > 40) break;
-    out += ch;
-  }
-  return out.trim() || null;
-}
 
 class HttpError extends Error {
   constructor(status, code, message, extra) {
@@ -167,7 +173,9 @@ export function createHandler({
   // Everyone else's row id follows from the invitation they joined with, in a
   // way only this station can compute. That lets the station take its part in
   // a server-checked PIN before the account exists (see /pin/eval).
-  const accountIdFor = (inviteIx) => vault.rowId('operative-invited', inviteIx);
+  // (`salt`: a value the station picked for that invitation, so that a code
+  // used a second time never leads to the same row id.)
+  const accountIdFor = (inviteIx, salt) => vault.rowId('operative-invited', `${inviteIx}\n${salt}`);
   const seenNonces = new Map(); // signature -> expiry; best-effort replay guard within one instance
   const seenSeals = new Map(); // one-time key of a wrapped request -> expiry; likewise
   let lastSweep = 0;
@@ -181,22 +189,26 @@ export function createHandler({
     return op && op.codename === codename ? op : null; // an index pointing at another record is ignored
   }
   const operativeById = async (id) => openOperative((await backend.operativesByIds([id]))[0]);
+  // An account's card: the address its public keys are handed out under (see "connections" in core/crypto.js).
+  const cardIx = (card) => vault.index('card', card);
 
+  // ---- connections from before 2026-12-11 -----------------------------------
+  //
+  // Until then the station kept a record of every connection (the channels
+  // table). Each is handed to the two devices it belongs to, which keep it in
+  // their own contact lists from then on, and is deleted here once both have
+  // it. Nothing new is ever written to that table.
   const channelKey = (a, b) => [a, b].sort().join('|');
-  // Rows in the channels table are one of two things, told apart only inside
-  // the sealed record: a link between two contacts ({ linked: true, by: <id of
-  // the one who invited the other> }), or the chief's sponsorship of a handler
-  // ({ sponsor: <chief id> }), which lets the chief see and retire the handler
-  // but carries no messages.
+  // A record is one of two things, told apart only inside it: a link between
+  // two contacts ({ linked: true, by: <id of the one who invited the other> }),
+  // or the admin's note of an organizer they appointed ({ sponsor: <admin id> }).
   function channelInfo(row) {
     try { return row ? vault.open('channel', channelKey(row.a, row.b), row.sealed) : null; } catch { return null; }
   }
-  /** A link counts only if the station itself sealed it. */
-  const channelIsGenuine = (row) => channelInfo(row)?.linked === true;
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
   /**
    * An account its owner has deactivated: it keeps its username and keys, has
-   * no ties, invitations or messages, and may do nothing but come back.
+   * no contacts, invitations or messages, and may do nothing but come back.
    */
   const dormant = (op) => op?.off === true;
   /** How many invitations lie between an account and the admin. Accounts from before this was recorded were at most two deep. */
@@ -209,12 +221,7 @@ export function createHandler({
     || ((op?.role === 'handler' || (op?.role === 'operative' && op?.kind === 'human')) && depthOf(op) < MAX_DEPTH));
   /** The role an account held before its removal began (never "retired" itself). */
   const roleBefore = (op) => (op?.role !== 'retired' ? op?.role : op.retired_from === 'operative' ? 'operative' : 'handler');
-  /**
-   * Who invited whom across one tie: the id of the inviting end, or null.
-   * `x` and `y` are the two accounts. Links made before invitations recorded
-   * this were always between a recruiter and a plain member, so there the
-   * member is the invited one.
-   */
+  /** Who invited whom across one old record: the id of the inviting end, or null. */
   function inviterOf(row, x, y) {
     const info = channelInfo(row);
     if (!info || !x || !y) return null;
@@ -226,11 +233,14 @@ export function createHandler({
     return null;
   }
   /**
-   * Everyone this operative is tied to: contacts they can exchange drops with
-   * (each marked `mine` if this operative invited them), and handlers they sponsor.
+   * The old records this account's device has not taken over yet: contacts
+   * (each with their card, once they have one; `mine` if this account
+   * invited them; and the shared secret one of the two left here for the
+   * other, if any), and organizers the admin appointed.
    */
-  async function circleOf(me) {
+  async function legacyOf(me, all = false) {
     const rows = await backend.channelsOf(me.id);
+    if (rows.length === 0) return { contacts: [], members: [] };
     const otherId = (r) => (r.a === me.id ? r.b : r.a);
     const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
     const contacts = [];
@@ -238,20 +248,18 @@ export function createHandler({
     for (const r of rows) {
       const other = ops.get(otherId(r));
       const info = channelInfo(r);
-      if (!other || !info || dormant(other)) continue; // (a deactivated account is on nobody's list)
+      if (!other || !info || other.role === 'retired' || dormant(other) || (!all && info.done?.[me.id] === true)) continue;
       // (the hint is the inviter's own note about whom they invited: nobody else is shown it)
       const hint = typeof info.hint === 'string' ? info.hint : undefined;
       if (info.linked === true) {
         const mine = inviterOf(r, me, other) === me.id;
-        // (a tie one of the two has made and left for the other, locked for them: see /contacts/handover)
         const h = info.handover;
         const handover = h && (h.from === me.id || h.from === other.id) ? { from: h.from === me.id ? me.codename : other.codename, mark: h.mark, sealed: h.sealed } : null;
-        contacts.push({ ...other, mine, hint: mine ? hint : undefined, handover });
-      } else if (info.sponsor === me.id) members.push({ ...other, hint });
+        contacts.push({ id: other.id, codename: other.codename, kind: other.kind, card: other.card ?? null, enc_pub: other.enc_pub, sig_pub: other.sig_pub, kem_pub: other.kem_pub ?? null, mine, hint: mine ? hint : undefined, handover });
+      } else if (info.sponsor === me.id) members.push({ id: other.id, codename: other.codename, card: other.card ?? null, hint });
     }
     return { contacts: contacts.sort(byCodename), members: members.sort(byCodename) };
   }
-  const contactsOf = async (me) => (await circleOf(me)).contacts;
 
   const dropIx = (dropId) => vault.index('drop', dropId);
   // A message is filed under a mailbox: the keyed index of the mailbox's
@@ -267,12 +275,46 @@ export function createHandler({
   const openBookRow = (id, row) => { try { return vault.open('book', id, row.sealed, String(row.rev)).blob; } catch { return null; } };
   const openMark = (row) => { try { return vault.open('mark', row.ix, row.sealed); } catch { return null; } };
   const sealMark = (ix, record) => vault.seal('mark', ix, record);
+  /** The same, for the notes that are all one size (see NOTE_RECORD_BYTES). */
+  const sealNote = (ix, record) => vault.seal('mark', ix, record, '', NOTE_RECORD_BYTES);
   const sealDropRow = (row, record) => vault.seal('drop', row.id_ix, record, dropBind(row), DROP_RECORD_BYTES);
   /** What is left of a message once it is deleted: when and how, and nothing that could open it. */
   const ash = (d, at, method) => ({ ...d, fragment: null, body: null, burned_at: at, burn_method: method });
-  // An invitation is sealed to its owner and to its code: a database writer cannot hang one code on another invitation.
-  const inviteBind = (owner, codeIx) => `${owner}|${codeIx}`;
-  const inviteOf = (row) => vault.open('invite', row.id, row.sealed, inviteBind(row.owner, row.code_ix));
+  // An invitation is a note filed under the keyed index of its code. It says
+  // what kind of account it makes and how deep in, and nothing about who
+  // made it: its inviter proves it was theirs with a value only their device
+  // has (`refund` is what that value is checked against). Once used, it
+  // holds the hello its user left for the inviter, until the inviter's
+  // device has collected it.
+  const inviteIxOf = (code) => vault.index('invite', code);
+  const inviteAt = async (ix) => {
+    const row = await backend.getMark(ix);
+    const inv = row ? openMark(row) : null;
+    return inv && typeof inv.refund === 'string' && inv.until > now() ? { row, inv } : null;
+  };
+  const inviteLive = (inv) => !inv.used && !inv.closed && !inv.pending && typeof inv.salt === 'string' && Date.parse(inv.expires_at) > now();
+  /**
+   * What an invitation's note keeps of the value its inviter's count goes by
+   * (`made`): the two are told to the station together, and from then on
+   * only a request that shows both is taken for the inviter's. It matches
+   * nothing in any account's count.
+   */
+  const madeCheck = (made) => vault.index('invite-check', made).slice(0, 22);
+  const inviteOf = (inv, refund, check) => sameSecret(inv.refund, refund) && typeof inv.check === 'string' && sameSecret(inv.check, check);
+  /**
+   * What stays under an invitation's code once it is off the books: nothing
+   * of the invitation, only that the code is taken, and whether a new account
+   * joined with it. For a day; for good if one did, so that its place is
+   * counted whenever its inviter comes to close it, whoever closed it first.
+   */
+  const shutNote = (refund, check, joined = false) => ({ refund, check, closed: true, shut: true, ...(joined ? { joined: true } : {}), until: joined ? COUNTS_UNTIL : now() + INVITE_SHUT_MS }); // (for good: the same time for every one, so it says nothing about when)
+  /** File a note where there is none (or only one that has run out). Resolves to whether it went on file. */
+  async function putNote(ix, sealed) {
+    try { await backend.insertMark({ ix, sealed }); return true; } catch (e) { if (e.code !== 'conflict') throw e; }
+    const row = await backend.getMark(ix);
+    const old = row ? openMark(row) : null;
+    return Boolean(row) && !(old?.until > now()) && backend.updateMark(ix, sealed, row.sealed);
+  }
 
   /** Apply any deadline that has passed. Returns the same object if nothing is due. */
   function settle(d) {
@@ -332,48 +374,79 @@ export function createHandler({
 
   async function sweepAll() {
     await settleRows(await backend.allDrops());
-    for (const row of await backend.allInvites()) {
-      let expired = true; // unreadable invitations are removed too
-      try { expired = Date.parse(inviteOf(row).expires_at) <= now(); } catch { /* tampered */ }
-      if (expired) await backend.removeInvite(row.id, row.owner);
-    }
     for (const row of await backend.allStrikes()) {
       if (strikeAge(row) >= THROTTLE_WINDOW_MS) await backend.removeStrike(row.id);
     }
     for (const row of await backend.allMarks()) {
       const mark = openMark(row); // (one that cannot be read is removed too)
-      if (!mark || !(mark.until > now())) await backend.removeMark(row.ix);
+      // (only the note that was read: a new one may be filed under the same index in this very moment)
+      if (!mark || !(mark.until > now())) await backend.removeMark(row.ix, row.sealed);
     }
   }
 
-  /** How many places an account has used: people it invited plus invitations still open. */
-  const circleSize = async (op) => (await contactsOf(op)).filter((c) => c.mine).length + (await pendingInvites(op)).length;
-  async function pendingInvites(me) {
-    const out = [];
-    for (const row of await backend.invitesByOwner(me.id)) {
-      let inv = null;
-      try { inv = inviteOf(row); } catch { /* not one the station sealed for this code: treated as gone */ }
-      if (!inv || Date.parse(inv.expires_at) <= now()) await backend.removeInvite(row.id, me.id);
-      else out.push({ id: row.id, ...inv });
+  // ---- an account's count of invitations ----------------------------------
+  //
+  // Kept in a note of the account's own. `places`: accounts that joined with
+  // one of its invitations (see MAX_HANDLER_CIRCLE). `made`: its invitations
+  // that are still out, each as a value only its own device can connect with
+  // the invitation (inviteMade in core/crypto.js). `gone`: likewise for AI
+  // agents it deleted, so that one deletion gives one place back. Nothing in
+  // the note says who was invited, or which invitations on file are its own.
+  // An invitation that only someone who already has an account can use
+  // takes no place; it is listed as `m:` and that value.
+  //
+  // What stands in the note for an invitation follows from what the device
+  // said (`made`) and from that very invitation (`countedAs`): one counted
+  // invitation cannot stand for another, or be taken off the count by
+  // naming a different one. `places` goes below zero for a moment when an
+  // AI agent is deleted before its invitation was closed; the two meet at
+  // nothing once it is.
+  const countsIx = (id) => vault.index('invite-count', id);
+  const countedAs = (made, ix) => vault.index('invite-counted', `${made}\n${ix}`).slice(0, 22);
+  /** What an account's count remembers of an AI agent it deleted, so that one deletion gives one place back. */
+  const agentGone = (id) => vault.index('agent-gone', id).slice(0, 22);
+  /** Places an account has in use: accounts that joined, and its open invitations that could make one. */
+  const placesUsed = (c) => Math.max(0, c.places + c.made.filter((m) => !m.startsWith('m:')).length);
+  async function countsOf(me) {
+    const row = await backend.getMark(countsIx(me.id));
+    const c = row ? openMark(row) : null;
+    const list = (v) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string') : []);
+    if (c && Number.isInteger(c.places)) return { row, places: c.places, made: list(c.made), gone: list(c.gone) };
+    // No note yet. An account from before 2026-12-11 starts with the people
+    // it had invited by then (read from the connections the station still
+    // held), everyone else at nothing. (A note that cannot be read counts as full.)
+    const places = row ? MAX_HANDLER_CIRCLE : (await legacyOf(me, true)).contacts.filter((c2) => c2.mine).length;
+    return { row, places, made: [], gone: [] };
+  }
+  /**
+   * Change an account's counts: `change(counts)` returns the new ones, or the
+   * same object for "no change" (or throws). Written only over the note it
+   * was worked out from. `always`: put the note on file even unchanged.
+   */
+  async function changeCounts(me, change, always = false) {
+    const ix = countsIx(me.id);
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const have = await countsOf(me);
+      const next = change(have);
+      if (next === have && (have.row || !always)) return have;
+      // (`until` is the same for every such note, always: a time in it would say when the account last made or closed an invitation, and so which)
+      const sealed = sealNote(ix, { places: next.places, made: next.made.slice(-MAX_INVITES_AT_ONCE), gone: next.gone.slice(-MAX_INVITES_AT_ONCE), until: COUNTS_UNTIL });
+      const filed = have.row
+        ? await backend.updateMark(ix, sealed, have.row.sealed)
+        : await backend.insertMark({ ix, sealed }).then(() => true, (e) => { if (e.code === 'conflict') return false; throw e; });
+      if (filed) return next;
     }
-    return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
+    throw new HttpError(503, 'busy', 'The service is busy. Try again.');
   }
 
   /**
    * Delete one account, and only that one. Nobody can do this to another
-   * person: it happens when an enrolment has to be undone (the account is
-   * moments old), when someone deletes an AI agent they set up, and to finish
-   * such a deletion if it failed half way. Whoever the account invited or
-   * connected with meanwhile keeps their own account and their other
-   * connections: only their tie to this one goes, with it.
+   * person: it happens when someone deletes an AI agent they set up (they
+   * hold the proof that the invitation it joined with was theirs), and to
+   * finish such a deletion if it failed half way.
    *
-   * The account is first marked retired, which stops it signing in and makes
-   * any enrolment or connection under it that is still in flight undo itself
-   * (each looks at the inviter again after filing its tie). An AI agent it set
-   * up goes too: an agent talks to nobody else, and nobody else could delete
-   * it. The row goes last and takes its ties and messages with it in the same
-   * step: if anything fails before that, the ties are still there, so whoever
-   * started the deletion still sees the account and can run it again.
+   * The account is first marked retired, which stops it signing in and takes
+   * it off its card. The row goes last, with its contact list.
    */
   async function removeAccount(op) {
     if (!op || op.role === 'admin') return;
@@ -384,25 +457,15 @@ export function createHandler({
       const current = openOperative(row);
       if (!current || current.role === 'admin') return; // already deleted by another request (or never deletable)
       if (current.role === 'retired') { op = current; break; }
-      // A retired record keeps only what deletion and contact lists need, so
-      // it seals to the same length as any other account.
-      const { id, codename, kind, role, depth, enc_pub, sig_pub, kem_pub } = current;
-      const retired = { codename, kind, role: 'retired', retired_from: role, depth, enc_pub, sig_pub, kem_pub };
+      // A retired record keeps only what deletion needs, so it seals to the
+      // same length as any other account.
+      const { id, codename, kind, role, depth, enc_pub, sig_pub, kem_pub, card, owner, claim } = current;
+      const retired = { codename, kind, role: 'retired', retired_from: role, depth, enc_pub, sig_pub, kem_pub, card, owner, ...(claim ? { claim } : {}) };
       if (await backend.updateOperative(id, sealOperative(id, retired), row.sealed)) { op = { id, ...retired }; break; }
       // the account changed under us (a key change, most likely): look again
       if (attempt >= 4) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
     }
-    for (const inv of await backend.invitesByOwner(op.id)) await backend.removeInvite(inv.id, op.id);
-    if (op.kind !== 'agent') {
-      const rows = await backend.channelsOf(op.id);
-      const otherId = (r) => (r.a === op.id ? r.b : r.a);
-      const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
-      for (const r of rows) {
-        const other = ops.get(otherId(r));
-        if (other?.kind === 'agent' && channelIsGenuine(r) && inviterOf(r, op, other) === op.id) await removeAccount(other);
-      }
-    }
-    await backend.removeOperative(op.id); // (its ties, contact list and invitations go with the row; its messages are in mailboxes, which whoever asks for this names)
+    await backend.removeOperative(op.id); // (its contact list goes with the row; its messages are in mailboxes, which whoever asks for this names)
   }
 
   // ---- authentication ------------------------------------------------------
@@ -517,56 +580,160 @@ export function createHandler({
   }
 
   /**
-   * Take a deactivated account out of everything the station can see of it:
-   * its open invitations, the AI agents it set up (an agent talks to nobody
-   * else) and its ties. Its messages are filed under mailboxes the station
-   * cannot connect with it: the account's own device empties those once
-   * this is done, a contact's device does on its next look, and whatever
-   * both miss expires by itself. Run only once the account is marked: from the mark
-   * on, nothing new can be tied to it (whoever files a tie looks at the
-   * account again afterwards and takes the tie back), so nothing is missed.
-   * Nobody else's account, contacts or invitations are touched.
+   * What is left on the station of a deactivated account's connections: old
+   * records from before 2026-12-11 that its device had not taken over. They
+   * go, and with them an AI agent such a record says it set up (an agent
+   * talks to nobody else). Everything newer is named by the device in the
+   * request that deactivates (see /account/deactivate).
    */
   async function clearOut(me) {
-    for (const inv of await backend.invitesByOwner(me.id)) await backend.removeInvite(inv.id, me.id);
     const rows = await backend.channelsOf(me.id);
+    if (rows.length === 0) return;
     const otherId = (r) => (r.a === me.id ? r.b : r.a);
     const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
     for (const r of rows) {
       const other = ops.get(otherId(r));
-      if (other?.kind === 'agent' && channelIsGenuine(r) && inviterOf(r, me, other) === me.id) await removeAccount(other);
+      if (other?.kind === 'agent' && channelInfo(r)?.linked === true && inviterOf(r, me, other) === me.id) await removeAccount(other);
     }
     await backend.removeChannelsOf(me.id);
   }
 
+  /** What a request says about one of the account's own invitations: its code, and what only its inviter's device has. */
+  function ownInviteEntry(entry) {
+    const code = text(entry?.code);
+    if (!INVITE_CODE_RE.test(code)) throw new HttpError(400, 'bad_request', 'Malformed invitation.');
+    try {
+      return { ix: inviteIxOf(code), refund: inviteRefund(entry.keep), made: inviteMade(entry.keep) };
+    } catch { throw new HttpError(400, 'bad_request', 'Malformed invitation.'); }
+  }
   /**
-   * Look at an invitation on behalf of an account that already exists and
-   * wants to connect with whoever sent it. Only an invitation for a person
-   * can be used this way: one for an AI agent or an organizer makes a new
-   * account of that kind. Nothing is changed.
+   * Take one of an account's own invitations off the books: cancelled while
+   * open, reclaimed once expired, or collected after it was used. Its place
+   * comes back with it, unless a new account joined with it. Asked again, it
+   * changes nothing more.
+   *
+   * The one rule that keeps the count honest: what is counted for a code
+   * comes off the count only while that code is held closed on file, and a
+   * closed code stays closed for a day. So no order of requests, however
+   * they cross, leaves an invitation that can be used and is not counted.
+   * And the note says whether a new account joined for as long as it is
+   * there, shut or not, so the place is counted for whoever holds the entry,
+   * whoever else (holding the same `keep`) closed it first.
    */
-  async function inviteForMember(me, body) {
-    const bad = new HttpError(403, 'invalid_invite', 'That invitation is not valid, already used, or expired.');
-    if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent talks only to the person who set it up.');
-    const { invite } = body;
-    if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw bad;
-    if (founder && sameSecret(invite, founder)) throw bad;
-    const ix = vault.index('invite', invite);
-    const row = await backend.inviteByIndex(ix);
-    let inv = null;
-    try { inv = row ? inviteOf(row) : null; } catch { /* not one this station sealed */ }
-    if (!inv || Date.parse(inv.expires_at) <= now()) throw bad;
-    if (row.owner === me.id) throw new HttpError(409, 'own_invite', 'That is your own invitation. Send it to the person you want to connect with.');
-    if (inv.kind === 'agent' || inv.grant === 'handler') {
-      throw new HttpError(409, 'wrong_invite', 'That invitation sets up a new account. It cannot connect an account that already exists.');
+  const closeInvite = (me, entry, how = 'ask') => shutInvite(me, ownInviteEntry(entry), how, entry.collected === true);
+  /** `how`: 'ask', 'unused', 'all' as above; 'draft': give up one that /invites/create could not finish (one that is open stays). */
+  async function shutInvite(me, { ix, refund, made }, how, collected = false) {
+    const counted = countedAs(made, ix);
+    const check = madeCheck(made);
+    const uncount = (joined) => changeCounts(me, (c) => {
+      const [plain, member] = [c.made.includes(counted), c.made.includes(`m:${counted}`)];
+      if (!plain && !member) return c;
+      // (one that took no place leaves none taken, whoever used it)
+      return { ...c, places: c.places + (joined && plain ? 1 : 0), made: c.made.filter((m) => m !== counted && m !== `m:${counted}`) };
+    });
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const found = await inviteAt(ix);
+      if (!found) {
+        // Nothing on file under this code: it ran out long ago, or never got
+        // there. What was counted for it comes back, with the code closed first.
+        const c = await countsOf(me);
+        if (!c.made.includes(counted) && !c.made.includes(`m:${counted}`)) return { closed: false, used: placesUsed(c) };
+        if (!(await putNote(ix, sealNote(ix, shutNote(refund, check))))) continue;
+        return { closed: false, used: placesUsed(await uncount(false)) };
+      }
+      const { row, inv } = found;
+      // On file, and not shown to be the caller's: nothing changes.
+      if (!inviteOf(inv, refund, check)) return { closed: false, used: placesUsed(await countsOf(me)) };
+      // Already off the books (this finishes one that stopped half way).
+      if (inv.shut) return { closed: false, used: placesUsed(await uncount(inv.joined === true)) };
+      if (how === 'draft' && !inv.pending && !inv.closed) return { closed: false, open: inv };
+      const joined = inv.used?.how === 'enroll';
+      // Used, and the hello in it is the only copy there is: it goes only
+      // once the inviter's device says it has it. A key change leaves it
+      // (`unused`); a deactivation takes it (`all`).
+      const unseen = !inv.closed && typeof inv.used?.hello === 'string' && !collected;
+      if (unseen && how === 'unused') return { closed: false, used: placesUsed(await countsOf(me)) };
+      if (unseen && how === 'ask') throw new HttpError(409, 'invite_used', 'That invitation has just been used. Look at your contacts again.');
+      // Marked first, and only if nobody used it in this very moment; then
+      // counted (once, however often this is asked); then emptied.
+      let held = row.sealed;
+      if (!inv.closed) {
+        held = sealNote(ix, { ...inv, closed: true, until: Math.max(inv.until, now() + INVITE_SHUT_MS) });
+        if (!(await backend.updateMark(ix, held, row.sealed))) continue;
+      }
+      let counts = await uncount(joined);
+      if (how === 'all' && joined && inv.kind === 'agent' && !collected) {
+        // (deactivating: an AI agent that joined a moment ago, which the device has not seen, goes too; nobody else could
+        // ever delete it. Its place was counted just now, and comes back as for any agent that is deleted: once.)
+        const [stored] = await backend.operativesByIds([accountIdFor(ix, inv.salt)]);
+        const agent = stored ? openOperative(stored) : null;
+        if (agent && agent.kind === 'agent' && typeof agent.owner === 'string' && sameSecret(agent.owner, refund)) counts = (await dropAgent(me, agent)) ?? counts;
+      }
+      await backend.updateMark(ix, sealNote(ix, shutNote(refund, check, joined)), held);
+      return { closed: true, joined, used: placesUsed(counts) }; // (`used`: the places the account has in use now)
     }
-    const owner = await operativeById(row.owner);
-    if (!recruits(owner)) throw bad;
-    // One tie per pair of accounts: already contacts, or the admin and an organizer the admin appointed.
-    if (await backend.getChannel(me.id, owner.id)) {
-      throw new HttpError(409, 'already_connected', `You and ${owner.codename} are already connected.`);
+    throw new HttpError(503, 'busy', 'The service is busy. Try again.');
+  }
+
+  /**
+   * Delete an AI agent for whoever set it up: they show what only the device
+   * that made its invitation has (`keep`), and the agent's record holds what
+   * that is checked against. Resolves to whether an agent was deleted (false:
+   * no such agent of theirs; the answer does not say which).
+   */
+  async function removeAgent(me, entry, first = async () => {}) {
+    const name = text(entry?.codename).toLowerCase();
+    let refund;
+    try { refund = inviteRefund(entry?.keep); } catch { throw new HttpError(400, 'bad_request', 'Malformed request.'); }
+    const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
+    const agent = Boolean(target) && target.id !== me.id && target.kind === 'agent';
+    let theirs = agent && typeof target.owner === 'string' && sameSecret(target.owner, refund);
+    if (!theirs && agent && target.owner == null) {
+      // One from before 2026-12-11 that was never handed over: an old record
+      // says who set it up. What its deletion is checked against goes on file
+      // first (once), and from there on it is deleted like any other.
+      const row = (await backend.channelsOf(me.id)).find((r) => (r.a === me.id ? r.b : r.a) === target.id);
+      if (row && channelInfo(row)?.linked === true && inviterOf(row, me, target) === me.id) {
+        const [stored] = await backend.operativesByIds([target.id]);
+        const current = openOperative(stored);
+        if (current && current.owner == null) {
+          const { id, phone_e164, created_at, ...record } = current;
+          theirs = await backend.updateOperative(id, sealOperative(id, { ...record, owner: refund }), stored.sealed);
+        }
+        if (!theirs) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
+      }
     }
-    return { ix, inv, owner, bad };
+    if (!theirs) return false;
+    await first(); // (what the caller does only for an agent that is theirs)
+    return (await dropAgent(me, target)) !== null;
+  }
+  /**
+   * Delete an AI agent for an account that has shown what its deletion is
+   * checked against. Its place comes back once: to one account, however many
+   * ask at the same moment (its record is claimed first, for the account
+   * that asks, and only that account goes on), and once for that account,
+   * however often it asks (a deletion that failed half way is finished by
+   * asking again). Resolves to the account's counts, or null if the agent is
+   * being deleted for another account.
+   */
+  async function dropAgent(me, agent) {
+    const claim = vault.index('agent-claim', `${me.id}\n${agent.id}`).slice(0, 22);
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await backend.operativesByIds([agent.id]);
+      const current = openOperative(row);
+      if (!current) return countsOf(me); // (already gone: nothing more to give back)
+      if (typeof current.claim === 'string') {
+        if (!sameSecret(current.claim, claim)) return null;
+        break;
+      }
+      const { id, phone_e164, created_at, ...record } = current;
+      if (await backend.updateOperative(id, sealOperative(id, { ...record, claim }), row.sealed)) break;
+      if (attempt >= 4) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
+    }
+    const gone = agentGone(agent.id);
+    const counts = await changeCounts(me, (c) => (c.gone.includes(gone) ? c : { ...c, places: c.places - 1, gone: [...c.gone, gone] }));
+    await removeAccount(agent);
+    return counts;
   }
 
   // ---- server-checked PIN --------------------------------------------------
@@ -653,12 +820,13 @@ export function createHandler({
    * (the two people it connects, and nobody else). Resolves to the index the
    * mailbox's messages are filed under.
    */
-  function requireBox(req, route, bodyText) {
+  function requireKey(req, route, bodyText) {
     const { codename: box, sig, fields } = readAuth(req, route, bodyText, 'x-d3-box', isSoundBox);
     if (!verifyRequest(box, fields, sig)) throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     useOnce(sig);
-    return boxIx(box);
+    return box;
   }
+  const requireBox = (req, route, bodyText) => boxIx(requireKey(req, route, bodyText));
 
   /**
    * Several mailboxes named in one request, each proved by a signature made
@@ -668,7 +836,7 @@ export function createHandler({
    * change, a deleted connection, a deactivation), where the list comes
    * inside a request the account signed. Resolves to their indexes.
    */
-  function requireBoxes(route, list, what = '', most = MAX_BOXES_AT_ONCE) {
+  function requireBoxes(route, list, what = '', most = MAX_BOXES_AT_ONCE, index = boxIx) {
     if (list === null || typeof list !== 'object') throw new HttpError(400, 'bad_request', 'Malformed list of mailboxes.');
     const { boxes, sigs } = list;
     const ts = typeof list.ts === 'string' ? list.ts : '';
@@ -688,7 +856,7 @@ export function createHandler({
       }
     }
     useOnce(sigs[0]);
-    return boxes.map(boxIx);
+    return boxes.map(index);
   }
   /** The mailboxes a request names for closing along with what it does (none, if it names none). Checked here; closed by `emptyBoxes` once the request is known to be good. */
   const boxesToClose = (route, body) => (body.close == null ? [] : requireBoxes(route, body.close, 'close\n'));
@@ -701,7 +869,7 @@ export function createHandler({
    */
   async function emptyBoxes(ixs, how) {
     let destroyed = 0;
-    for (const box of ixs) await closeBox(box);
+    for (const box of ixs) await closeBox(box, how);
     for (const box of ixs) {
       if (how === 'gone') { await backend.removeDropsOfBox(box); continue; }
       for (const row of await backend.dropsByBoxes([box])) {
@@ -720,15 +888,27 @@ export function createHandler({
   // connection was deleted, an account deactivated) is closed: nothing can be
   // started in it again. The two make a new one from a new secret; someone
   // who has not noticed yet is told, instead of leaving a message where
-  // nobody will look. The note says nothing but "closed", under a keyed index.
+  // nobody will look. The note says "closed" and which way (`gone`: the
+  // connection is over; `keys_changed`: the two make a new mailbox), under a
+  // keyed index. The other of the two reads it from /box/list: it is how
+  // their device learns that a connection was deleted.
   const closedIx = (box) => vault.index('box-closed', box);
   const boxClosed = async (box) => Boolean(await backend.getMark(closedIx(box)));
   const closedError = () => new HttpError(410, 'box_closed', 'This contact has changed keys, or is no longer connected with you. Look at your contacts again.');
-  async function closeBox(box) {
+  async function closeBox(box, how) {
     const ix = closedIx(box);
     try {
-      await backend.insertMark({ ix, sealed: sealMark(ix, { until: now() + BOX_CLOSED_MS }) });
+      await backend.insertMark({ ix, sealed: sealMark(ix, { how, until: now() + BOX_CLOSED_MS }) });
     } catch (e) { if (e.code !== 'conflict') throw e; }
+  }
+  /** For each mailbox: null (open), or how it was closed. */
+  async function closedHow(ixs) {
+    const rows = new Map((await backend.marksByIndexes(ixs.map(closedIx))).map((r) => [r.ix, r]));
+    return ixs.map((box) => {
+      const row = rows.get(closedIx(box));
+      if (!row) return null;
+      return openMark(row)?.how === 'gone' ? 'gone' : 'keys_changed'; // (one closed before 2026-12-11 does not say: its two make a new one)
+    });
   }
 
   const stampPeriod = () => Math.floor(now() / STAMP_PERIOD_MS);
@@ -767,7 +947,8 @@ export function createHandler({
   /** Count `n` more of something against an account's allowance for this period, in a sealed note; `over` is thrown past `most`. */
   async function countUp(kind, me, period, n, most, over) {
     const ix = vault.index(kind, `${period}\n${me.id}`);
-    for (let attempt = 0; attempt < 5; attempt++) {
+    // (each try that loses means another request of this account got its count in: a handful at once all get through)
+    for (let attempt = 0; attempt < 10; attempt++) {
       const row = await backend.getMark(ix);
       const taken = row ? openMark(row)?.n : 0;
       // (a note that cannot be read counts as a full one: tampering buys nothing)
@@ -784,28 +965,14 @@ export function createHandler({
   /**
    * Closing a mailbox leaves a note, and a mailbox is only a key, so an
    * account could name as many made-up ones as it liked along with its own
-   * requests. It may name as many as it has (two per contact, and a few
-   * that were replaced lately), a few times a day.
+   * requests. It may name as many as an account can have (two per contact,
+   * and a few that were replaced lately), a few times a day.
    */
   async function countCloses(me, ixs) {
     if (ixs.length === 0) return;
-    const most = 2 * (await contactsOf(me)).length + 8;
-    if (ixs.length > most) throw new HttpError(400, 'bad_request', 'More mailboxes than this account shares.');
-    await countUp('close-count', me, stampPeriod(), ixs.length, CLOSE_ROUNDS_PER_PERIOD * most,
+    await countUp('close-count', me, stampPeriod(), ixs.length, CLOSE_ROUNDS_PER_PERIOD * MAX_BOXES_AT_ONCE,
       () => new HttpError(429, 'too_many', 'That was done too often today. Try again tomorrow.'));
   }
-  // After a key change was refused because a contact had just left a new
-  // secret (see /identity/rotate), nobody may leave that account another for
-  // a minute: the device reads its list again and its next try goes through.
-  const holdIx = (id) => vault.index('handover-hold', id);
-  async function holdHandovers(id) {
-    const ix = holdIx(id);
-    const sealed = sealMark(ix, { until: now() + HANDOVER_HOLD_MS });
-    const row = await backend.getMark(ix);
-    if (row) await backend.updateMark(ix, sealed, row.sealed);
-    else await backend.insertMark({ ix, sealed }).catch((e) => { if (e.code !== 'conflict') throw e; });
-  }
-  const handoversHeld = async (id) => { const row = await backend.getMark(holdIx(id)); return Boolean(row && openMark(row)?.until > now()); };
 
   /** What a mailbox's holder is told about one message in it. Never anything of what it says. */
   const dropSummary = (d) => ({
@@ -846,78 +1013,90 @@ export function createHandler({
       const badInvite = new HttpError(403, 'invalid_invite', 'That invitation is not valid, already used, or expired.');
       const taken = new HttpError(409, 'codename_taken', 'That username is already in use.');
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw badInvite;
+      // Its card: the address its keys are handed out under (see "connections" in core/crypto.js).
+      const { card } = body;
+      if (!isSoundCard(card)) throw new HttpError(400, 'needs_update', OUT_OF_DATE);
+      // Its first contact list, if it comes with one (an invited account does: its inviter is in it).
+      const { book } = body;
+      if (book != null && !isSoundBookBlob(book)) throw new HttpError(400, 'bad_request', 'Malformed contact list.');
       const codenameIx = vault.index('codename', codename);
-      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin, book_key });
+      const record = (kind, role, depth) => ({ codename, kind, role, depth, enc_pub, sig_pub, kem_pub, pin, book_key, card });
+      // Files the account. Resolves to whether its first contact list is on
+      // file with it (if not, the device saves it itself, as it does later ones).
+      const file = async (id, rec) => {
+        try {
+          await backend.insertOperative({ id, codename_ix: codenameIx, card_ix: cardIx(card), sealed: sealOperative(id, rec) });
+        } catch (e) {
+          if (e.code !== 'conflict') throw e;
+          if (await backend.operativeByIndex(codenameIx)) throw taken;
+          throw new HttpError(409, 'conflict', 'That did not work. Open the invitation again and start over.'); // (a card that is in use)
+        }
+        if (book == null) return false;
+        const put = () => backend.putBook(id, 0, vault.seal('book', id, { blob: book }, '1'));
+        return put().catch(put).then(Boolean, () => false);
+      };
 
       if (founder && sameSecret(invite, founder)) {
         useOnce(sig);
         if (await backend.operativeByIndex(codenameIx)) throw badInvite; // only possible once a chief exists
         const rec = record('human', 'admin', 0);
+        let stored;
         try {
-          await backend.insertOperative({ id: founderId, codename_ix: codenameIx, sealed: sealOperative(founderId, rec) });
+          stored = await file(founderId, rec);
         } catch (e) {
-          if (e.code === 'conflict') throw badInvite; // the station already has its chief
+          if (e === taken || e.code === 'conflict') throw badInvite; // the station already has its chief
           throw e;
         }
-        return json(201, { codename, role: rec.role, kind: rec.kind });
+        return json(201, { codename, role: rec.role, kind: rec.kind, book: stored });
       }
 
-      const inviteIx = vault.index('invite', invite);
-      const peek = await backend.inviteByIndex(inviteIx);
-      if (!peek) throw badInvite;
-      let inv;
-      try { inv = inviteOf(peek); } catch { throw badInvite; }
-      if (Date.parse(inv.expires_at) <= now()) throw badInvite;
+      // An invited account leaves a hello for its inviter (who it is, and the
+      // secret the two will share, which only the inviter can open). It is
+      // kept with the invitation, in the same step that uses the invitation
+      // up, until the inviter's device collects it.
+      const { hello } = body;
+      // (none at all: whatever was sent as an invitation is not one of this station's)
+      if (hello === undefined) throw badInvite;
+      if (!isSoundHello(hello)) throw new HttpError(400, 'bad_request', 'Malformed hello.');
+      const inviteIx = inviteIxOf(invite);
+      const peek = await inviteAt(inviteIx);
+      if (!peek || !inviteLive(peek.inv)) throw badInvite;
+      // (one that only connects accounts that exist makes none: it is not used up, and nothing is counted)
+      if (peek.inv.only === 'member') throw new HttpError(403, 'wrong_invite', 'That invitation is for someone who already has an account. Sign in to connect.');
       useOnce(sig); // only requests carrying a real invitation are remembered
       // "That codename is in use" is only told to holders of a valid
-      // invitation, and only a few times: each such answer is a strike against
-      // whoever issued the invitation (across all their invitations, so
-      // minting fresh ones buys nothing), and it cannot be used to sweep the
-      // station for codenames.
-      const probe = await charge(vault.index('strike-invite', peek.owner));
+      // invitation, and only a few times for each invitation (an account can
+      // have only a few out, and gets only a few places): it cannot be used
+      // to sweep the station for codenames.
+      const probe = await charge(vault.index('strike-invite', inviteIx));
       const exists = Boolean(await backend.operativeByIndex(codenameIx));
       if (!exists || probe.locked) await backend.removeStrike(probe.id).catch(() => {});
       if (probe.locked) throw badInvite;
       if (exists) throw taken;
-      const row = await backend.takeInvite(inviteIx); // atomic: exactly one enrolment can claim it
-      if (!row) throw badInvite;
-      // Trust the row that was actually claimed, not the earlier peek.
-      try { inv = inviteOf(row); } catch { throw badInvite; }
-      if (Date.parse(inv.expires_at) <= now()) throw badInvite;
-      const id = accountIdFor(inviteIx);
-      // A handler's commission can only come from the chief; anything else makes a contact.
-      const owner = await operativeById(row.owner);
-      if (!recruits(owner)) throw badInvite;
-      const commission = inv.grant === 'handler' && owner.role === 'admin';
-      const depth = depthOf(owner) + 1;
-      const rec = commission ? record('human', 'handler', depth) : record(inv.kind === 'agent' ? 'agent' : 'human', 'operative', depth);
+      // Atomic: exactly one enrolment (or one account connecting, see /invites/use) can claim it.
+      const { row, inv } = peek;
+      // (a used invitation waits for its inviter's device for as long as it takes: it holds the only copy of the hello)
+      const used = sealNote(inviteIx, { ...inv, used: { how: 'enroll', hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+      if (!(await backend.updateMark(inviteIx, used, row.sealed))) throw badInvite;
+      const id = accountIdFor(inviteIx, inv.salt);
+      // An organizer is appointed by the admin (only the admin can make such an invitation); anything else makes a member.
+      const rec = inv.grant === 'handler'
+        ? record('human', 'handler', inv.depth)
+        // (an AI agent's record keeps what its inviter's proof is checked against: they alone can delete it)
+        : { ...record(inv.kind === 'agent' ? 'agent' : 'human', 'operative', inv.depth), ...(inv.kind === 'agent' ? { owner: inv.refund } : {}) };
+      let stored;
       try {
-        await backend.insertOperative({ id, codename_ix: codenameIx, sealed: sealOperative(id, rec) });
+        stored = await file(id, rec);
       } catch (e) {
-        // Lost a race for the codename. The invitation stays spent on purpose:
-        // re-issuing it here would let a revoked invitation come back to life.
-        if (e.code === 'conflict') throw taken;
+        // Lost a race for the username, most likely. The invitation stays
+        // spent on purpose (re-issuing it here would let a cancelled one come
+        // back to life), but it says that nobody joined with it, so its
+        // inviter gets the place back.
+        const failed = sealNote(inviteIx, { ...inv, used: { how: 'failed', at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+        await backend.updateMark(inviteIx, failed, used).catch(() => {});
         throw e;
       }
-      try {
-        const kept = cleanHint(inv.label); // (cleaned again: an invitation from before this rule may carry anything)
-        const hint = kept ? { hint: kept } : {};
-        await backend.insertChannel(row.owner, id, sealChannel(row.owner, id,
-          commission ? { linked: false, sponsor: row.owner, ...hint } : { linked: true, by: row.owner, ...hint }));
-        // Look again with the tie on file: if the recruiter was retired
-        // meanwhile, or slipped past their number of places by racing
-        // invitations against enrolments, this recruit does not stay.
-        const still = await operativeById(row.owner);
-        if (!recruits(still) || !(await backend.getChannel(row.owner, id))) throw badInvite;
-        if (still.role !== 'admin' && (await circleSize(still)) > MAX_HANDLER_CIRCLE) throw badInvite;
-      } catch (e) {
-        // The enrolment is undone: this account, moments old, goes. Its row
-        // has existed long enough for it to have invited or connected with
-        // someone itself; they keep their accounts and lose only this tie.
-        await removeAccount({ id, ...rec }).catch(() => backend.removeOperative(id).catch(() => {}));
-        throw e;
-      }
-      return json(201, { codename, role: rec.role, kind: rec.kind });
+      return json(201, { codename, role: rec.role, kind: rec.kind, book: stored });
     },
 
     // The station's part in a server-checked PIN. Not signed: whoever asks
@@ -948,10 +1127,8 @@ export function createHandler({
           // only until the station has its admin: afterwards the admin's PIN is tried by username, where tries are counted
           if ((await backend.operativesByIds([founderId])).length === 0) ref = founderId;
         } else {
-          const row = await backend.inviteByIndex(inviteIx);
-          let live = false;
-          try { live = Boolean(row) && Date.parse(inviteOf(row).expires_at) > now(); } catch { /* not one this station sealed */ }
-          if (live) ref = accountIdFor(inviteIx);
+          const found = await inviteAt(inviteIx);
+          if (found && inviteLive(found.inv) && found.inv.only !== 'member') ref = accountIdFor(inviteIx, found.inv.salt);
         }
         return json(200, { evaluated: pinAnswer(ref, tag, epoch, blinded) });
       }
@@ -981,12 +1158,14 @@ export function createHandler({
 
     async '/whoami'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
-      // A page or agent file from before messages moved to mailboxes would
-      // show an empty list and say nothing: it is told to reload instead.
+      // A page or agent file from before connections moved to the devices
+      // would show an empty list and say nothing: it is told to reload instead.
       if (body.gen !== GENERATION) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
       // A deactivated account is told that, and nothing else: it has no contacts and no messages.
       if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
-      const [{ contacts, members }, bookRow] = await Promise.all([circleOf(me), backend.getBook(me.id)]);
+      const [legacy, bookRow, had] = await Promise.all([legacyOf(me), backend.getBook(me.id), countsOf(me)]);
+      // (its count of invitations goes on file the first time it looks in, while the old records it starts from are all still here)
+      const counts = had.row ? had : await changeCounts(me, (c) => c, true);
       const inviter = recruits(me);
       // (a contact list this station cannot open is one somebody else put there: the account starts a new one)
       const blob = bookRow ? openBookRow(me.id, bookRow) : null;
@@ -997,21 +1176,83 @@ export function createHandler({
         // the post-quantum key on file for this account (null: none yet, see /identity/kem); the app checks it against its own
         kem_pub: me.kem_pub ?? null,
         // The account's contact list and its key, both locked on its own
-        // devices: the station keeps them and cannot read them. What is
-        // waiting to be read is not listed here: the station does not know
-        // which messages are this account's (see /box/list).
+        // devices: the station keeps them and cannot read them. Who its
+        // contacts are and what is waiting to be read is not listed here: the
+        // station knows neither (see /cards and /box/list).
         book_key: me.book_key ?? null,
         book: bookRow ? { rev: bookRow.rev, blob } : null,
+        // the address its public keys are handed out under (null: an account from before 2026-12-11 that has not picked one yet, see /card/set)
+        card: me.card ?? null,
         can_invite: inviter,
-        contacts: contacts.map((c) => ({
-          codename: c.codename, kind: c.kind, enc_pub: c.enc_pub, sig_pub: c.sig_pub, kem_pub: c.kem_pub ?? null, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}),
-          handover: c.handover,
-        })),
-        // the chief sees which handlers they commissioned, and nothing of those handlers' own contacts
-        ...(me.role === 'admin' ? { members: members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })) } : {}),
-        ...(inviter && me.role !== 'admin' ? { circle: { max: MAX_HANDLER_CIRCLE, used: contacts.filter((c) => c.mine).length + (await pendingInvites(me)).length } } : {}),
+        ...(inviter && me.role !== 'admin' ? { circle: { max: MAX_HANDLER_CIRCLE, used: placesUsed(counts) } } : {}),
+        // Connections from before 2026-12-11 that this account's device has
+        // not taken into its own list yet (see /legacy/done).
+        ...(legacy.contacts.length + legacy.members.length > 0 ? {
+          legacy: {
+            // (with their public keys, for as long as they have no card to look them up by)
+            contacts: legacy.contacts.map((c) => ({ codename: c.codename, kind: c.kind, card: c.card, enc_pub: c.enc_pub, sig_pub: c.sig_pub, kem_pub: c.kem_pub, invited_by_me: c.mine, ...(c.hint ? { hint: c.hint } : {}), handover: c.handover })),
+            // (with their card, once they have one: the admin's device keeps it, and only then is the record here done with)
+            members: legacy.members.map((m) => ({ codename: m.codename, card: m.card, ...(m.hint ? { hint: m.hint } : {}) })),
+          },
+        } : {}),
         transport: carrier.name,
         server_time: iso(now()),
+      });
+    },
+
+    // An account from before 2026-12-11 picks its card (see "connections" in
+    // core/crypto.js), once. A new account has one from the start.
+    async '/card/set'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const { card } = body;
+      if (!isSoundCard(card)) throw new HttpError(400, 'bad_request', 'Malformed card.');
+      const busy = new HttpError(409, 'conflict', 'Your account changed while this request was in progress. Sign in again.');
+      const [row] = await backend.operativesByIds([me.id]);
+      const current = openOperative(row);
+      if (!current || current.sig_pub !== me.sig_pub || current.enc_pub !== me.enc_pub) throw busy;
+      if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
+      if (current.card != null) {
+        if (current.card === card) return json(200, { codename: me.codename, stored: true }); // (asked twice: the same answer)
+        throw new HttpError(409, 'conflict', 'This account already has a card.');
+      }
+      const { id, phone_e164, created_at, ...record } = current;
+      try {
+        if (!(await backend.updateOperative(id, sealOperative(id, { ...record, card }), row.sealed, cardIx(card)))) throw busy;
+      } catch (e) {
+        if (e.code === 'conflict') throw new HttpError(409, 'conflict', 'Pick another card.');
+        throw e;
+      }
+      return json(200, { codename: me.codename, stored: true });
+    },
+
+    // The public keys behind a set of cards. Not signed, and nobody is asked
+    // who they are: this is how an account reads its contacts' keys (and
+    // sees that one changed them, deactivated or is gone) without the station
+    // learning whose contacts they are. Only someone who was given a card
+    // can ask about it (it is 128 random bits), so this cannot be used to
+    // find out which usernames exist.
+    async '/cards'(req, route, bodyText, body) {
+      // (a page on another site cannot make a visitor's browser send this content type unasked)
+      if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(400, 'bad_request', 'Body must be JSON.');
+      const { cards } = body;
+      if (!Array.isArray(cards) || cards.length < 1 || cards.length > MAX_CARDS_AT_ONCE || !cards.every(isSoundCard) || new Set(cards).size !== cards.length) {
+        throw new HttpError(400, 'bad_request', 'Malformed list of cards.');
+      }
+      const found = new Map();
+      for (const row of await backend.operativesByCards(cards.map(cardIx))) {
+        let op = null;
+        try { op = openOperative(row); } catch { /* a tampered row is treated as absent */ }
+        // (a row whose index points at another record's card is ignored)
+        if (op && typeof op.card === 'string' && op.role !== 'retired') found.set(op.card, op);
+      }
+      return json(200, {
+        cards: cards.map((card) => {
+          const op = found.get(card);
+          if (!op) return null;
+          // (a deactivated account is on nobody's list: its contacts' devices drop it when they see this)
+          if (dormant(op)) return { codename: op.codename, kind: op.kind, off: true };
+          return { codename: op.codename, kind: op.kind, enc_pub: op.enc_pub, sig_pub: op.sig_pub, kem_pub: op.kem_pub ?? null };
+        }),
       });
     },
 
@@ -1027,8 +1268,8 @@ export function createHandler({
     // locked for its own keys (the station cannot use it). Once: after that
     // it changes hands only with the account's keys (/identity/rotate).
     // `replace` starts over with an empty list, for an account whose key on
-    // file will not open with its keys any more (its contacts are still
-    // tied to it here, and their ties are handed over again).
+    // file will not open with its keys any more (its contacts are lost with
+    // the list: nobody else has it).
     async '/book/key'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { book_key } = body;
@@ -1059,46 +1300,54 @@ export function createHandler({
       return json(200, { rev: rev + 1 });
     },
 
-    // One of two contacts makes the secret their mailboxes come from (a
-    // "tie") and leaves it here for the other, locked like a message for the
-    // other's keys: the station passes it on and cannot open it. `mark` is a
-    // short name for the tie (it says nothing about the tie or its
+    // The meeting place of two contacts (see "connections" in core/crypto.js):
+    // signed with a key only the two of them can make, so the station sees
+    // that someone who holds this place is asking, and not who. One of them
+    // leaves the secret their mailboxes will come from, locked like a message
+    // for the other's keys: the station keeps it and cannot open it. `mark`
+    // is a short name for the secret (it says nothing about it or its
     // mailboxes) by which each side sees whether it already holds this one.
-    // Either may leave a new one in place of the one they saw here; of two
-    // left at once, the first stays and the other device takes it over.
-    async '/contacts/handover'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const name = text(body.to).toLowerCase();
-      const to = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      const gone = new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      if (!to || to.id === me.id || to.role === 'retired' || dormant(to)) throw gone;
+    // Either may leave a new one in place of the one they saw here (`over`:
+    // its mark; null: none); of two left at once the first stays, and the
+    // other device is shown it and takes it over. It costs a stamp, like
+    // anything else that makes the station keep something for nobody it knows.
+    async '/meet/leave'(req, route, bodyText, body) {
+      const ix = vault.index('meet', requireKey(req, route, bodyText));
       const { sealed, mark } = body;
-      if (!isSoundHandover(sealed) || typeof mark !== 'string' || !TIE_MARK_RE.test(mark)) throw new HttpError(400, 'bad_request', 'Malformed tie.');
-      const row = await backend.getChannel(me.id, to.id);
-      const info = channelInfo(row);
-      if (info?.linked !== true) throw gone;
-      // `over`: the mark of the tie this device saw held here (null: none).
-      // If the other of the two has left one since, this one is refused, so
-      // that both end up with the same tie whoever was first.
-      const changed = new HttpError(409, 'conflict', 'That connection changed while this was in progress. Try again.');
       const over = body.over ?? null;
-      if (over !== null && (typeof over !== 'string' || !TIE_MARK_RE.test(over))) throw new HttpError(400, 'bad_request', 'Malformed tie.');
-      if ((info.handover?.mark ?? null) !== over) throw changed;
-      if (await handoversHeld(to.id)) throw changed;
-      // Leaving the first secret is free. Replacing the one that is held
-      // makes the other side's device do work (and may cost it a stamp), so
-      // each side may do it a few times a day.
+      if (!isSoundHandover(sealed) || typeof mark !== 'string' || !TIE_MARK_RE.test(mark)
+        || (over !== null && (typeof over !== 'string' || !TIE_MARK_RE.test(over)))) throw new HttpError(400, 'bad_request', 'Malformed shared secret.');
+      const stamp = stampOf(body);
+      const row = await backend.getMark(ix);
+      const held = row ? openMark(row) : null;
+      const current = held && held.until > now() && typeof held.sealed === 'string' ? held : null;
+      const changed = () => new HttpError(409, 'conflict', 'The other side left a new shared secret first.', { current: current ? { mark: current.mark, sealed: current.sealed } : null });
+      if ((current?.mark ?? null) !== over) throw changed();
+      // Replacing the one that is here makes the other side's device do work
+      // (and may cost it a stamp), so it can be done a few times a day.
       const period = stampPeriod();
-      const counted = Object.fromEntries(Object.entries(info.swaps ?? {}).filter(([id, v]) => (id === me.id || id === to.id) && Array.isArray(v) && v[0] === period && Number.isInteger(v[1])));
-      if (info.handover) {
-        const mine = counted[me.id]?.[1] ?? 0;
-        if (mine >= HANDOVER_SWAPS_PER_PERIOD) throw new HttpError(429, 'too_many', 'The secret you share with this contact was renewed too often today. Try again tomorrow.');
-        counted[me.id] = [period, mine + 1];
-      }
-      const { swaps: _old, ...rest } = info;
-      const next = sealChannel(me.id, to.id, { ...rest, handover: { from: me.id, mark, sealed }, ...(Object.keys(counted).length ? { swaps: counted } : {}) });
-      if (!(await backend.updateChannel(me.id, to.id, next, row.sealed))) throw changed;
-      return json(200, { to: to.codename, stored: true });
+      const swaps = current && Array.isArray(current.swaps) && current.swaps[0] === period && Number.isInteger(current.swaps[1]) ? current.swaps[1] : 0;
+      if (current && swaps >= MEET_SWAPS_PER_PERIOD) throw new HttpError(429, 'too_many', 'The secret you share with this contact was renewed too often today. Try again tomorrow.');
+      await spendStamp(stamp);
+      const next = sealNote(ix, { sealed, mark, swaps: [period, current ? swaps + 1 : 0], until: now() + MEET_MS });
+      const filed = row
+        ? await backend.updateMark(ix, next, row.sealed)
+        : await backend.insertMark({ ix, sealed: next }).then(() => true, (e) => { if (e.code === 'conflict') return false; throw e; });
+      if (!filed) throw new HttpError(409, 'conflict', 'That connection changed while this was in progress. Try again.');
+      return json(200, { stored: true });
+    },
+
+    // What is waiting at a set of meeting places, each proved with its own
+    // key, as mailboxes are looked into (see /box/list).
+    async '/meet/get'(req, route, bodyText, body) {
+      const ixs = requireBoxes(route, body, 'meet\n', MAX_CONTACTS, (addr) => vault.index('meet', addr));
+      const rows = new Map((await backend.marksByIndexes(ixs)).map((r) => [r.ix, r]));
+      return json(200, {
+        places: ixs.map((ix) => {
+          const held = rows.has(ix) ? openMark(rows.get(ix)) : null;
+          return held && held.until > now() && typeof held.sealed === 'string' ? { mark: held.mark, sealed: held.sealed } : null;
+        }),
+      });
     },
 
     // Collect stamps (see "stamps" in core/crypto.js). The account is known
@@ -1117,50 +1366,96 @@ export function createHandler({
       return json(200, { period, ...answer });
     },
 
+    // ---- invitations ----
+    //
+    // An invitation is made on its inviter's device (see "connections" in
+    // core/crypto.js). The station is told the code it will be asked about,
+    // what kind of account it makes, and two values that mean something only
+    // together with what the device keeps to itself. It checks that the
+    // account may invite and counts the invitation against it; the note it
+    // files says nothing about who made it.
     async '/invites/create'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       if (!recruits(me)) throw new HttpError(403, 'forbidden', 'This account cannot invite people.');
-      // 'contact': the recruit can exchange drops with whoever invited them.
-      // 'handler': chief only; the recruit gets a circle of their own instead.
+      // 'contact': whoever uses it is connected with whoever sent it.
+      // 'handler': admin only; a new organizer, with no connection to the admin.
       const grant = body.grant === 'handler' ? 'handler' : 'contact';
       if (grant === 'handler' && me.role !== 'admin') throw new HttpError(403, 'forbidden', 'Only the admin can invite an organizer.');
       const kind = grant === 'contact' && body.kind === 'agent' ? 'agent' : 'human';
-      // The inviter's hint about whom this is for. It stays with the invitation and then with the tie it makes.
-      const label = cleanHint(body.label);
-      const full = async (extra) => {
-        const open = (await pendingInvites(me)).length + extra;
-        if (open > MAX_PENDING_INVITES) return new HttpError(429, 'too_many', 'Too many open invitations. Cancel one first.');
-        // (an organizer invited by the admin is not a contact, and does not count)
-        if (grant === 'contact' && open + (await contactsOf(me)).length > MAX_CONTACTS) {
-          return new HttpError(429, 'contacts_full', `An account can have ${MAX_CONTACTS} contacts. Delete a connection first.`);
-        }
-        if (me.role !== 'admin' && open + (await contactsOf(me)).filter((c) => c.mine).length > MAX_HANDLER_CIRCLE) {
-          return new HttpError(429, 'circle_full', `This account can invite ${MAX_HANDLER_CIRCLE} people, open invitations included.`);
-        }
-        return null;
+      const { code, refund, made } = body;
+      if (typeof code !== 'string' || !INVITE_CODE_RE.test(code) || typeof refund !== 'string' || !INVITE_REFUND_RE.test(refund)
+        || typeof made !== 'string' || !INVITE_REFUND_RE.test(made) || made === refund) throw new HttpError(400, 'bad_request', 'Malformed invitation.');
+      const ix = inviteIxOf(code);
+      const own = { ix, refund, made };
+      const counted = countedAs(made, ix);
+      const check = madeCheck(made);
+      const answer = (i) => json(201, { kind: i.kind, grant: i.grant, expires_at: i.expires_at, ...(i.only === 'member' ? { only: 'member' } : {}) });
+      const refused = () => new HttpError(409, 'conflict', 'That invitation could not be made. Make a new one.');
+      let inv = {
+        kind, grant, depth: depthOf(me) + 1, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS), refund, check,
+        salt: randomToken(16), pending: true, until: now() + COUNTS_KEPT_MS,
       };
-      const before = await full(1);
-      if (before) throw before;
-      const code = randomToken(18);
-      const id = crypto.randomUUID();
-      const inv = { kind, grant, label, created_at: iso(now()), expires_at: iso(now() + INVITE_TTL_MS) };
-      const codeIx = vault.index('invite', code);
-      await backend.insertInvite({ id, code_ix: codeIx, owner: me.id, sealed: vault.seal('invite', id, inv, inviteBind(me.id, codeIx)) });
-      // Count again with this invitation on file: parallel requests cannot slip past the limits together.
-      const after = await full(0);
-      if (after) {
-        await backend.removeInvite(id, me.id);
-        throw after;
+      // Where it stands on the account's count. One with no place left can
+      // still invite someone who already has an account: such an invitation
+      // makes no new one, and takes no place.
+      const place = (c) => {
+        if (c.made.includes(`m:${counted}`)) return { have: true, memberOnly: true };
+        if (c.made.includes(counted)) return { have: true, memberOnly: false };
+        if (c.made.length >= MAX_PENDING_INVITES) throw new HttpError(429, 'too_many', 'Too many open invitations. Cancel one first.');
+        if (me.role !== 'admin' && placesUsed(c) >= MAX_HANDLER_CIRCLE) {
+          if (inv.grant !== 'contact' || inv.kind !== 'human') {
+            throw new HttpError(429, 'circle_full', `This account has brought in ${MAX_HANDLER_CIRCLE} new people or AI agents, which is all one account can. It can still invite someone who already has an account.`);
+          }
+          return { have: false, memberOnly: true };
+        }
+        return { have: false, memberOnly: false };
+      };
+      // Refused before anything is written, if it is going to be. And so many
+      // a day, however many are cancelled in between: making and cancelling
+      // invitations is not a way to ask about usernames without end.
+      if (!place(await countsOf(me)).have) {
+        await countUp('invite-day', me, stampPeriod(), 1, MAX_INVITES_PER_PERIOD,
+          () => new HttpError(429, 'too_many', 'This account has made as many invitations as it can in one day. Try again tomorrow.'));
       }
-      return json(201, { id, code, kind, grant, label, expires_at: inv.expires_at });
+      // Filed first, as a draft nobody can use; then counted (once, if this
+      // is asked again); then opened. Whatever stops it on the way, the draft
+      // is closed before anything comes off the count (see shutInvite).
+      let sealed = sealNote(ix, inv);
+      if (!(await putNote(ix, sealed))) {
+        // Something is on file under this code. Not this request's own
+        // invitation: the code cannot be used, and no count changes.
+        const there = await inviteAt(ix);
+        if (!there || !inviteOf(there.inv, refund, check) || there.inv.closed) throw refused();
+        // This same request, sent twice: the same answer.
+        if (!there.inv.pending) return answer(there.inv);
+        ({ inv } = there);
+        sealed = there.row.sealed;
+      }
+      let memberOnly = false;
+      try {
+        await changeCounts(me, (c) => {
+          const at = place(c);
+          ({ memberOnly } = at);
+          return at.have ? c : { ...c, made: [...c.made, memberOnly ? `m:${counted}` : counted] };
+        });
+      } catch (e) {
+        await shutInvite(me, own, 'draft').catch(() => {});
+        throw e;
+      }
+      const { pending, ...open } = { ...inv, ...(memberOnly ? { only: 'member' } : {}) };
+      if (await backend.updateMark(ix, sealNote(ix, open), sealed)) return answer(open);
+      // Not as it was: opened by this same request sent twice, or closed meanwhile.
+      const gone = await shutInvite(me, own, 'draft');
+      if (gone.open) return answer(gone.open);
+      throw refused();
     },
 
-    // Whether an invitation can still be used: asked by the sign-up screen as
-    // soon as it opens, so nobody fills in a form for a link that is dead.
-    // Not signed (whoever asks has no account yet). Only someone who holds
-    // the code can ask about it (it is 144 random bits). Nothing is counted,
-    // changed or stored, so whoever has seen the link can watch for free
-    // whether it was used yet; they could as well use it themselves.
+    // Whether an invitation can still be used, and what for: asked by the
+    // sign-up screen as soon as it opens, so nobody fills in a form for a
+    // link that is dead. Not signed (whoever asks has no account yet). Only
+    // someone who holds the link can ask about it (144 random bits). Nothing
+    // is counted, changed or stored, so whoever has seen the link can watch
+    // for free whether it was used yet; they could as well use it themselves.
     async '/invites/check'(req, route, bodyText, body) {
       // (a page on another site cannot make a visitor's browser send this content type unasked)
       if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(400, 'bad_request', 'Body must be JSON.');
@@ -1169,143 +1464,195 @@ export function createHandler({
       if (typeof invite !== 'string' || invite.length < 16 || invite.length > 128) throw dead;
       if (founder && sameSecret(invite, founder)) {
         if ((await backend.operativesByIds([founderId])).length > 0) throw dead; // the station already has its admin
-        return json(200, { valid: true });
+        return json(200, { valid: true, kind: 'human', grant: 'founder' });
       }
-      const row = await backend.inviteByIndex(vault.index('invite', invite));
-      let inv = null;
-      try { inv = row ? inviteOf(row) : null; } catch { /* not one this station sealed */ }
-      if (!inv || Date.parse(inv.expires_at) <= now()) throw dead;
-      return json(200, { valid: true, expires_at: inv.expires_at });
+      const found = INVITE_CODE_RE.test(invite) ? await inviteAt(inviteIxOf(invite)) : null;
+      if (!found || !inviteLive(found.inv)) throw dead;
+      return json(200, { valid: true, kind: found.inv.kind, grant: found.inv.grant, expires_at: found.inv.expires_at, ...(found.inv.only === 'member' ? { only: 'member' } : {}) });
     },
 
-    async '/invites/list'(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText);
-      return json(200, { invites: await pendingInvites(me) });
-    },
-
-    async '/invites/revoke'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const id = text(body.id);
-      if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) throw new HttpError(400, 'bad_request', 'Malformed invitation id.');
-      // One conditional delete; the answer says whether an invitation really went away.
-      return json(200, { revoked: await backend.removeInvite(id, me.id) });
-    },
-
-    // Delete your connection with one contact. Either of the two may do it,
-    // whoever invited whom. Both accounts stay, and so do everyone else's
-    // connections: only the tie between these two goes, with every message
-    // that went either way between them. An AI agent talks only to whoever
-    // set it up, so deleting that connection deletes the agent's account.
-    // To connect again, one of the two sends the other a new invitation.
-    async '/contacts/remove'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot delete its connection. The person who set it up can.');
-      const name = text(body.codename).toLowerCase();
-      const target = CODENAME_RE.test(name) ? await operativeByCodename(name) : null;
-      const tie = target && target.id !== me.id ? await backend.getChannel(me.id, target.id) : null;
-      const info = channelInfo(tie);
-      const gone = new HttpError(404, 'no_such_contact', 'You have no contact with that username.');
-      if (!info || (info.linked !== true && info.sponsor !== me.id)) throw gone;
-      // The mailboxes the two share, named by the device that asks (the
-      // station cannot tell which they are): closed and emptied in this same
-      // step, before the connection goes, so nothing can be left in them.
-      const close = boxesToClose(route, body);
-      await countCloses(me, close);
-      await emptyBoxes(close, 'gone');
-      let deleted = false;
-      if (info.linked === true) {
-        if (target.kind === 'agent' || target.role === 'retired') {
-          // (a retired account is one whose deletion failed half way: this finishes it, for that account alone)
-          await removeAccount(target);
-          deleted = true;
-        } else {
-          // The tie goes, and with it the copy of the pair's secret that was
-          // waiting here for either of them.
-          await backend.removeChannel(me.id, target.id);
-        }
-      } else {
-        // The admin takes an organizer off their list. The organizer's account and contacts are untouched.
-        await backend.removeChannel(me.id, target.id);
-      }
-      return json(200, { removed: target.codename, account_deleted: deleted });
-    },
-
-    // Who an invitation is from, asked by an account that already exists
-    // before it connects (see /invites/accept). Changes nothing.
-    async '/invites/open'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const { inv, owner } = await inviteForMember(me, body);
-      return json(200, { from: owner.codename, expires_at: inv.expires_at });
+    // How a set of invitations are doing, asked by the device that made them
+    // (it knows their codes; nobody is asked who they are). One that was used
+    // comes with the hello its user left: only the inviter's device can read
+    // it. Changes nothing: the device closes each invitation once it has
+    // what it needs (/invites/close).
+    async '/invites/look'(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(400, 'bad_request', 'Body must be JSON.');
+      const { codes } = body;
+      if (!Array.isArray(codes) || codes.length < 1 || codes.length > MAX_INVITES_AT_ONCE || new Set(codes).size !== codes.length
+        || codes.some((c) => typeof c !== 'string' || !INVITE_CODE_RE.test(c))) throw new HttpError(400, 'bad_request', 'Malformed list of invitations.');
+      const ixs = codes.map(inviteIxOf);
+      const rows = new Map((await backend.marksByIndexes(ixs)).map((r) => [r.ix, r]));
+      return json(200, {
+        invites: ixs.map((ix) => {
+          const inv = rows.has(ix) ? openMark(rows.get(ix)) : null;
+          if (!inv || typeof inv.refund !== 'string' || !(inv.until > now()) || inv.closed || inv.pending) return null; // (not on file, not yet, or being taken off it)
+          const about = { kind: inv.kind, grant: inv.grant, expires_at: inv.expires_at, ...(inv.only === 'member' ? { only: 'member' } : {}) };
+          if (inv.used) return { ...about, state: 'used', how: inv.used.how, at: inv.used.at, ...(typeof inv.used.hello === 'string' ? { hello: inv.used.hello } : {}) };
+          return { ...about, state: Date.parse(inv.expires_at) > now() ? 'open' : 'expired' };
+        }),
+        server_time: iso(now()),
+      });
     },
 
     // An account that already exists uses an invitation to connect with
     // whoever sent it: this is how two people find each other again after a
-    // connection was deleted or an account was deactivated. The invitation is
-    // spent exactly as when a new account is made with it.
-    async '/invites/accept'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText);
-      const { ix, owner, bad } = await inviteForMember(me, body);
-      // (its own open invitations count: each is a contact as soon as it is used)
-      if ((await contactsOf(me)).length + (await pendingInvites(me)).filter((i) => i.grant !== 'handler').length >= MAX_CONTACTS) {
-        throw new HttpError(429, 'contacts_full', `An account can have ${MAX_CONTACTS} contacts, counting its open invitations. Delete a connection or an invitation first.`);
-      }
-      const row = await backend.takeInvite(ix); // atomic: exactly one account can claim it
-      if (!row || row.owner !== owner.id) throw bad;
-      let inv;
-      try { inv = inviteOf(row); } catch { throw bad; }
-      if (Date.parse(inv.expires_at) <= now() || inv.kind === 'agent' || inv.grant === 'handler') throw bad;
-      const kept = cleanHint(inv.label);
-      // (Looked at again first: if the other side used an invitation of ours
-      // in this same moment the tie is already there.)
-      if (await backend.getChannel(owner.id, me.id)) throw new HttpError(409, 'already_connected', `You and ${owner.codename} are already connected.`);
-      try {
-        await backend.insertChannel(owner.id, me.id, sealChannel(owner.id, me.id,
-          { linked: true, by: owner.id, ...(kept ? { hint: kept } : {}) }));
-      } catch (e) {
-        if (e.code === 'conflict') throw new HttpError(409, 'already_connected', `You and ${owner.codename} are already connected.`);
-        throw e;
-      }
-      // Look at both accounts again with the tie on file: if either was
-      // deactivated or removed meanwhile, or the inviter slipped past their
-      // number of places, the tie does not stay.
-      const [still, meNow] = await Promise.all([operativeById(owner.id), operativeById(me.id)]);
-      const sound = recruits(still) && meNow && meNow.role !== 'retired' && !dormant(meNow)
-        && (still.role === 'admin' || (await circleSize(still)) <= MAX_HANDLER_CIRCLE);
-      if (!sound) {
-        await backend.removeChannel(owner.id, me.id);
-        throw bad;
-      }
-      return json(200, { connected: owner.codename });
+    // connection was deleted or an account was deactivated. It leaves its
+    // hello, exactly as a new account does when it signs up with one. Not
+    // signed: the station is not told which account this is, and whoever
+    // holds the link may use it. No account is made, so the inviter's place
+    // comes back when their device collects the hello.
+    async '/invites/use'(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(400, 'bad_request', 'Body must be JSON.');
+      const bad = new HttpError(403, 'invalid_invite', 'That invitation is not valid, already used, or expired.');
+      const { invite, hello } = body;
+      if (typeof invite !== 'string' || !INVITE_CODE_RE.test(invite)) throw bad;
+      if (!isSoundHello(hello)) throw new HttpError(400, 'bad_request', 'Malformed hello.');
+      const ix = inviteIxOf(invite);
+      const found = await inviteAt(ix);
+      if (!found) throw bad;
+      const { row, inv } = found;
+      // (sent twice: the same answer)
+      if (inv.used?.how === 'accept' && !inv.closed && sameSecret(inv.used.hello, hello)) return json(200, { used: true });
+      if (!inviteLive(inv)) throw bad;
+      // An invitation for an AI agent or an organizer makes a new account, and nothing else.
+      if (inv.kind === 'agent' || inv.grant === 'handler') throw new HttpError(403, 'wrong_invite', 'That invitation is for making a new account. It cannot connect an account that already exists.');
+      // Atomic: exactly one account (or one new account, see /enroll) can claim it.
+      const used = sealNote(ix, { ...inv, used: { how: 'accept', hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
+      if (!(await backend.updateMark(ix, used, row.sealed))) throw bad;
+      return json(200, { used: true });
     },
 
-    // Deactivate your own account. It disappears from every contact list, its
-    // open invitations, the AI agents it set up and every message to or from
-    // it are deleted, and nobody else's account or connections are touched.
+    // Take one of your own invitations off the books: cancel it while it is
+    // open, give up one that expired, or clear one that was used once the
+    // hello is safely in your contact list. `keep` is what only the device
+    // that made the invitation has. The place it took comes back, unless a
+    // new account joined with it.
+    async '/invites/close'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      return json(200, await closeInvite(me, body));
+    },
+
+    // Delete an AI agent you set up: its account goes, with the mailboxes
+    // the two of you share (named by your device: the station cannot tell
+    // which they are; closed and emptied in this same step) and it gives
+    // its place back. Nobody else can do this, and it can be done to nobody
+    // but an AI agent. (A person's connection is deleted by their two
+    // devices alone: see /box/clear. The station is not told.)
+    async '/agents/remove'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot delete accounts.');
+      const close = boxesToClose(route, body);
+      // The mailboxes shared with it are closed in this same step, once the
+      // agent is known to be the caller's and before its account goes.
+      // (the same answer whether there is no such account, it is not an AI agent, or it is someone else's)
+      const emptied = async () => { await countCloses(me, close); await emptyBoxes(close, 'gone'); };
+      if (!(await removeAgent(me, body, emptied))) throw new HttpError(404, 'no_such_contact', 'You have no AI agent with that username.');
+      return json(200, { removed: text(body.codename).toLowerCase(), account_deleted: true });
+    },
+
+    // Deactivate your own account. Its device names what goes with it (the
+    // station has no list of it): the mailboxes it shares with its contacts,
+    // which are closed and emptied, so each contact's device sees that the
+    // connection is over; its open invitations; and the AI agents it set
+    // up, which are deleted. All of it in this same step, and its contact
+    // list is deleted. Nobody else's account or connections are touched.
     // The username and keys stay, so the same person can sign in later and
     // reactivate; they then need new invitations to connect with anyone.
     // (Asking again finishes a deactivation that failed half way.)
     async '/account/deactivate'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot deactivate itself. The person who set it up can delete it.');
-      // (the mailboxes shared with its contacts, named by the device: closed and emptied first, in this same step)
       const close = boxesToClose(route, body);
+      const invites = body.invites ?? [];
+      const agents = body.agents ?? [];
+      if (!Array.isArray(invites) || invites.length > MAX_INVITES_AT_ONCE || !Array.isArray(agents) || agents.length > MAX_CONTACTS) throw new HttpError(400, 'bad_request', 'Malformed request.');
+      // (all sound, before anything is closed or deleted)
+      for (const entry of invites) ownInviteEntry(entry);
+      for (const entry of agents) {
+        try { inviteRefund(entry?.keep); } catch { throw new HttpError(400, 'bad_request', 'Malformed request.'); }
+      }
       await countCloses(me, close);
       await emptyBoxes(close, 'gone');
+      for (const entry of invites) await closeInvite(me, entry, 'all');
+      for (const entry of agents) await removeAgent(me, entry);
       await setDormant(me.id, true);
       await clearOut(me);
+      await backend.removeBook(me.id);
       return json(200, { codename: me.codename, deactivated: true });
     },
 
     async '/account/reactivate'(req, route, bodyText) {
       const me = await requireOperative(req, route, bodyText, { dormantOk: true });
       if (dormant(me)) {
-        await clearOut(me); // (nothing left over from a deactivation that failed half way comes back with the account)
+        // (nothing left over from a deactivation that failed half way comes back with the account)
+        await clearOut(me);
+        await backend.removeBook(me.id);
         await setDormant(me.id, false);
       }
       return json(200, { codename: me.codename, reactivated: true });
     },
 
-    // Replace this operative's keys (moving to a passkey, changing a PIN).
+    // An account's device has taken connections from before 2026-12-11 into
+    // its own contact list (`contacts`: their usernames), or its owner
+    // deleted them (`gone`). A record is deleted here once both of its
+    // devices have it, or as soon as either deletes the connection. `agents`:
+    // for each AI agent this account set up back then, what its deletion will
+    // be checked against from now on (see /agents/remove).
+    async '/legacy/done'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      const names = (v) => (Array.isArray(v) && v.length <= 2 * MAX_CONTACTS && v.every((n) => typeof n === 'string' && CODENAME_RE.test(n)) ? new Set(v) : null);
+      const kept = names(body.contacts ?? []);
+      const gone = names(body.gone ?? []);
+      const agents = body.agents ?? {};
+      if (!kept || !gone || agents === null || typeof agents !== 'object' || Array.isArray(agents)) throw new HttpError(400, 'bad_request', 'Malformed request.');
+      if (gone.size > 0 && me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot delete its connection. The person who set it up can.');
+      // (its count of invitations starts from these records: it goes on file before any of them is deleted)
+      await changeCounts(me, (c) => c, true);
+      const rows = await backend.channelsOf(me.id);
+      const otherId = (r) => (r.a === me.id ? r.b : r.a);
+      const ops = new Map((await backend.operativesByIds(rows.map(otherId))).map(openOperative).map((o) => [o.id, o]));
+      // An AI agent deleted from here gives its place back once, whether
+      // it is asked here or through /agents/remove, however often.
+      const deleteAgent = (agent) => dropAgent(me, agent);
+      for (const r of rows) {
+        const other = ops.get(otherId(r));
+        const info = channelInfo(r);
+        // A record of an account that is gone or deactivated, or one that cannot be read, is of no use to anyone.
+        if (!other || !info || other.role === 'retired' || dormant(other)) {
+          // (an AI agent whose deletion failed half way is finished first, for whoever set it up)
+          if (other?.role === 'retired' && other.kind === 'agent' && inviterOf(r, me, other) === me.id) await deleteAgent(other);
+          await backend.removeChannel(me.id, otherId(r));
+          continue;
+        }
+        // (the admin's note of an organizer is the admin's alone to take off the books)
+        if ((gone.has(other.codename) && (info.linked === true || info.sponsor === me.id)) || (info.linked !== true && info.sponsor === me.id && kept.has(other.codename))) {
+          // (an AI agent talks only to whoever set it up: deleting that connection deletes the agent's account)
+          if (info.linked === true && other.kind === 'agent' && inviterOf(r, me, other) === me.id) await deleteAgent(other);
+          await backend.removeChannel(me.id, other.id);
+          continue;
+        }
+        if (info.linked !== true || !kept.has(other.codename) || info.done?.[me.id] === true) continue;
+        if (other.kind === 'agent' && inviterOf(r, me, other) === me.id) {
+          // Once: whoever holds the account's keys later cannot change who may delete the agent.
+          const refund = Object.hasOwn(agents, other.codename) ? agents[other.codename] : null;
+          if (typeof refund !== 'string' || !INVITE_REFUND_RE.test(refund)) throw new HttpError(400, 'bad_request', 'Malformed request.');
+          const [row] = await backend.operativesByIds([other.id]);
+          const current = openOperative(row);
+          if (current && current.role !== 'retired' && current.owner == null) {
+            const { id, phone_e164, created_at, ...record } = current;
+            if (!(await backend.updateOperative(id, sealOperative(id, { ...record, owner: refund }), row.sealed))) throw new HttpError(409, 'conflict', 'That account changed while this was in progress. Try again.');
+          }
+        }
+        if (info.done?.[other.id] === true) await backend.removeChannel(me.id, other.id);
+        else if (!(await backend.updateChannel(me.id, other.id, sealChannel(me.id, other.id, { ...info, done: { ...info.done, [me.id]: true } }), r.sealed))) {
+          throw new HttpError(409, 'conflict', 'That connection changed while this was in progress. Try again.');
+        }
+      }
+      return json(200, { done: true });
+    },
+
+    // Replace this account's keys (moving to a passkey, changing a PIN).
     // Signed with the current key like any request, and carrying a proof made
     // with the new one, and the key of the contact list locked again for the
     // new keys (it goes on file in the same step as they do, so the list is
@@ -1316,10 +1663,9 @@ export function createHandler({
     // (`close`, each proved with its own key: the station cannot tell which
     // they are), and they are closed here before the keys change: what was
     // waiting in them was encrypted for the old keys and is destroyed, and
-    // nothing can be put in them again. `ties` lists the marks of the shared
-    // secrets the device knows. If a contact has left one here that is not
-    // among them, its mailboxes would stay open: the change is refused and
-    // the device looks again first.
+    // nothing can be put in them again. The account and each contact then
+    // agree on a new secret at their meeting place, which follows from the
+    // new keys (see /meet/leave).
     async '/identity/rotate'(req, route, bodyText, body) {
       const me = await requireOperative(req, route, bodyText);
       const { enc_pub, sig_pub, kem_pub, proof } = body;
@@ -1331,8 +1677,6 @@ export function createHandler({
       // New keys from a passkey and a server-checked PIN come with that passkey's tag and their epoch; any others come without.
       const pin = pinMark(body);
       if (enc_pub === me.enc_pub || sig_pub === me.sig_pub || kem_pub === me.kem_pub) throw new HttpError(400, 'bad_request', 'The new keys must differ from the current ones.');
-      const held = body.ties ?? [];
-      if (!Array.isArray(held) || held.length > 2 * MAX_CONTACTS || held.some((m) => typeof m !== 'string' || !TIE_MARK_RE.test(m))) throw new HttpError(400, 'bad_request', 'Malformed list of ties.');
       const age = now() - Number(ts);
       const fresh = /^\d{10,16}$/.test(ts) && age <= CLOCK_PAST_MS && age >= -CLOCK_FUTURE_MS;
       if (!fresh || typeof proof !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(proof)
@@ -1350,14 +1694,15 @@ export function createHandler({
       // removed while this request was on its way: the record stays as removal left it
       if (current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
       const close = boxesToClose(route, body);
-      for (const c of await contactsOf(me)) {
-        if (c.handover && c.role !== 'retired' && !held.includes(c.handover.mark)) {
-          await holdHandovers(me.id);
-          throw new HttpError(409, 'ties_changed', `${c.codename} left a new shared secret while this was in progress. Try again.`, { contact: c.codename });
-        }
-      }
+      // Its open invitations go too: their links are in the contact list,
+      // which whoever held the old keys could read. (One that was used a
+      // moment ago stays until the device has collected its hello.)
+      const invites = body.invites ?? [];
+      if (!Array.isArray(invites) || invites.length > MAX_INVITES_AT_ONCE) throw new HttpError(400, 'bad_request', 'Malformed request.');
+      for (const entry of invites) ownInviteEntry(entry); // (all sound, before anything is closed)
       await countCloses(me, close);
       const destroyed = await emptyBoxes(close, 'keys_changed');
+      for (const entry of invites) await closeInvite(me, entry, 'unused');
       // (fields from older records that nothing reads are dropped here, which keeps every record the same sealed length)
       const { id, phone_e164, created_at, pin: oldPin, ...record } = current;
       if (!(await backend.updateOperative(id, sealOperative(id, { ...record, enc_pub, sig_pub, kem_pub, pin, book_key }), row.sealed))) throw busy;
@@ -1513,10 +1858,12 @@ export function createHandler({
     // body carries them (a request has room for one signature in its headers).
     async '/box/list'(req, route, bodyText, body) {
       const ixs = requireBoxes(route, body);
-      const drops = await settleRows(await backend.dropsByBoxes(ixs));
+      const [drops, closed] = await Promise.all([backend.dropsByBoxes(ixs).then(settleRows), closedHow(ixs)]);
       return json(200, {
         // (in the order asked; a started message that was never handed in is not shown once its time is up)
         boxes: ixs.map((ix) => drops.filter((d) => d.box === ix).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(dropSummary)),
+        // for each: null, or how it was closed for good (`gone`: the connection was deleted; `keys_changed`: the two make a new one)
+        closed,
         server_time: iso(now()),
       });
     },
@@ -1554,7 +1901,11 @@ export function createHandler({
 
   // Routes from before messages moved to mailboxes: a page or agent file that
   // still asks for them is told to reload.
-  for (const old of ['/drops/create', '/drops/deposit', '/drops/open', '/drops/burn', '/drops/recall', '/receipts', '/receipts/shred', '/transport/send']) {
+  for (const old of [
+    '/drops/create', '/drops/deposit', '/drops/open', '/drops/burn', '/drops/recall', '/receipts', '/receipts/shred', '/transport/send',
+    // (and from before connections moved to the devices, 2026-12-11)
+    '/contacts/handover', '/contacts/remove', '/invites/list', '/invites/revoke', '/invites/open', '/invites/accept',
+  ]) {
     routes[old] = async () => { throw new HttpError(409, 'needs_update', OUT_OF_DATE); };
   }
 

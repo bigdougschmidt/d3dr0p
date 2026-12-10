@@ -4,9 +4,8 @@ const conflict = () => Object.assign(new Error('conflict'), { code: 'conflict' }
 const copy = (r) => (r ? { ...r } : null);
 
 export function createMemoryBackend() {
-  const operatives = new Map(); // id -> { id, codename_ix, sealed }
-  const invites = new Map(); // id -> { id, code_ix, owner, sealed }
-  const channels = new Map(); // "a|b" (sorted) -> { a, b, sealed }
+  const operatives = new Map(); // id -> { id, codename_ix, card_ix, sealed }
+  const channels = new Map(); // "a|b" (sorted) -> { a, b, sealed } (connections from before 2026-12-11; nothing new is written here)
   const drops = new Map(); // id_ix -> { id_ix, box, rev, sealed }
   const strikes = new Map(); // id -> { id, key_ix, sealed }
   const books = new Map(); // account id -> { id, rev, sealed }
@@ -14,12 +13,12 @@ export function createMemoryBackend() {
   const pair = (a, b) => [a, b].sort().join('|');
 
   return {
-    _tables: { operatives, invites, channels, drops, strikes, books, marks },
+    _tables: { operatives, channels, drops, strikes, books, marks },
 
     async insertOperative(row) {
       if (operatives.has(row.id)) throw conflict();
-      for (const o of operatives.values()) if (o.codename_ix === row.codename_ix) throw conflict();
-      operatives.set(row.id, { ...row });
+      for (const o of operatives.values()) if (o.codename_ix === row.codename_ix || (row.card_ix != null && o.card_ix === row.card_ix)) throw conflict();
+      operatives.set(row.id, { card_ix: null, ...row });
     },
     async operativeByIndex(ix) {
       for (const o of operatives.values()) if (o.codename_ix === ix) return copy(o);
@@ -28,46 +27,30 @@ export function createMemoryBackend() {
     async operativesByIds(ids) {
       return ids.map((id) => copy(operatives.get(id))).filter(Boolean);
     },
-    /** Replace an operative's sealed record if it still holds `expected`; says whether it did. */
-    async updateOperative(id, sealed, expected) {
+    /** The accounts filed under these card indexes (see /cards). */
+    async operativesByCards(ixs) {
+      return [...operatives.values()].filter((o) => o.card_ix != null && ixs.includes(o.card_ix)).map(copy);
+    },
+    /**
+     * Replace an operative's sealed record if it still holds `expected`; says
+     * whether it did. `cardIx`: file it under this card index from now on
+     * (refused as a conflict if another account is).
+     */
+    async updateOperative(id, sealed, expected, cardIx) {
       const o = operatives.get(id);
       if (!o || o.sealed !== expected) return false;
+      if (cardIx != null) {
+        for (const other of operatives.values()) if (other !== o && other.card_ix === cardIx) throw conflict();
+        o.card_ix = cardIx;
+      }
       o.sealed = sealed;
       return true;
     },
     /** Remove an operative and everything that refers to them (FK cascade in Postgres). */
     async removeOperative(id) {
       operatives.delete(id);
-      for (const [k, i] of invites) if (i.owner === id) invites.delete(k);
       for (const [k, c] of channels) if (c.a === id || c.b === id) channels.delete(k);
       books.delete(id);
-    },
-
-    async insertInvite(row) {
-      for (const i of invites.values()) if (i.code_ix === row.code_ix) throw conflict();
-      invites.set(row.id, { ...row });
-    },
-    async inviteByIndex(ix) {
-      for (const i of invites.values()) if (i.code_ix === ix) return copy(i);
-      return null;
-    },
-    /** Atomically claim an invitation: returns it only to the first caller. */
-    async takeInvite(ix) {
-      for (const [id, i] of invites) if (i.code_ix === ix) { invites.delete(id); return copy(i); }
-      return null;
-    },
-    async invitesByOwner(owner) {
-      return [...invites.values()].filter((i) => i.owner === owner).map(copy);
-    },
-    async allInvites() {
-      return [...invites.values()].map(copy);
-    },
-    /** Delete an invitation if it belongs to `owner`; says whether a row went away. */
-    async removeInvite(id, owner) {
-      const i = invites.get(id);
-      if (!i || i.owner !== owner) return false;
-      invites.delete(id);
-      return true;
     },
 
     async insertChannel(a, b, sealed) {
@@ -137,6 +120,9 @@ export function createMemoryBackend() {
       books.set(id, { id, rev: rev + 1, sealed });
       return true;
     },
+    async removeBook(id) {
+      books.delete(id);
+    },
 
     async insertMark(row) {
       if (marks.has(row.ix)) throw conflict();
@@ -151,10 +137,15 @@ export function createMemoryBackend() {
       m.sealed = sealed;
       return true;
     },
+    async marksByIndexes(ixs) {
+      return ixs.map((ix) => copy(marks.get(ix))).filter(Boolean);
+    },
     async allMarks() {
       return [...marks.values()].map(copy);
     },
-    async removeMark(ix) {
+    /** `expected`: only if the note is still the one the caller read. */
+    async removeMark(ix, expected) {
+      if (expected !== undefined && marks.get(ix)?.sealed !== expected) return;
       marks.delete(ix);
     },
 

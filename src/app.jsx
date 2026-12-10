@@ -476,7 +476,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   // An invitation that came in the link is checked before anything is asked
   // for: a link that was used long ago (and that the browser still remembers)
   // says so at once instead of showing a form.
-  const [link, setLink] = useState(initial ? { state: 'checking' } : { state: 'none' }); // checking | ready | unchecked | dead | none
+  const [link, setLink] = useState(initial ? { state: 'checking' } : { state: 'none' }); // checking | ready | member | unchecked | dead | none
   useEffect(() => {
     if (!initial) return undefined;
     let here = true;
@@ -484,7 +484,11 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
     // (no answer at all is not a no: the form is shown and signing up will tell)
     const slow = setTimeout(() => settle({ state: 'unchecked' }), INVITE_CHECK_WAIT_MS);
     api.checkInvite(initial).then(
-      (res) => settle({ state: 'ready', expires: Number.isFinite(Date.parse(res?.expires_at)) ? res.expires_at : null }),
+      // (`member`: it connects accounts that already exist, and makes none; `fresh`: it makes a new account, and nothing else)
+      (res) => settle({
+        state: res?.only === 'member' ? 'member' : 'ready', expires: Number.isFinite(Date.parse(res?.expires_at)) ? res.expires_at : null,
+        fresh: res?.kind === 'agent' || res?.grant === 'handler' || res?.grant === 'founder',
+      }),
       (e) => settle({ state: e instanceof ApiError && e.code === 'invalid_invite' ? 'dead' : 'unchecked' }),
     );
     return () => { here = false; clearTimeout(slow); };
@@ -606,7 +610,26 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
       </section>
     );
   }
-  const inviteReady = /^[A-Za-z0-9_-]{16,128}$/.test(invite);
+  if (link.state === 'member') {
+    return (
+      <section class="screen">
+        <div class="brand"><Logo /></div>
+        <h1 class="title">This invitation is for someone who already has an account</h1>
+        <p class="lede">
+          Sign in, and you can connect with the person who sent it. It cannot be used to make a new account:
+          if you have none, ask them, or someone else on D3Dr0p, for an invitation for a new person.
+        </p>
+        <Btn onClick={() => onMember(initial)}>Sign in to connect</Btn>
+        <div class="links">
+          <button type="button" class="link link-row" onClick={() => { setInvite(''); setAskInvite(true); setLink({ state: 'none' }); }}>
+            I have a different invitation
+          </button>
+        </div>
+      </section>
+    );
+  }
+  // (an invitation that only makes a new account is not offered to someone who has one)
+  const inviteReady = /^[A-Za-z0-9_-]{16,128}$/.test(invite) && !(link.fresh && invite === initial);
   return (
     <section class="screen">
       <div class="brand"><Logo /></div>
@@ -1474,9 +1497,9 @@ function Dormant({ session, refreshMe, alive, onBack }) {
 }
 
 const INVITE_KINDS = {
-  person: ['Human contact', 'The two of you can securely message each other. They get three free invitations of their own.'],
+  person: ['Human contact', 'The two of you can securely message each other. Someone new can bring in three new people of their own.'],
   agent: ['AI agent', 'A program you can message. Whoever runs it sets it up.'],
-  handler: ['Organizer', 'Gets an account of their own and can invite up to three people. You cannot message them or see who they invite.'],
+  handler: ['Organizer', 'Gets an account of their own and can bring in up to three new people. You cannot message them or see who they invite.'],
 };
 
 function Recruit({ session, go, refreshMe }) {
@@ -1533,8 +1556,8 @@ function Recruit({ session, go, refreshMe }) {
       {!fresh && left !== null && (
         <p class="hint">
           {left > 0
-            ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'} (${me.circle.max} in total). An invitation that expires or is cancelled gives its place back.`
-            : `You have invited ${me.circle.max} people, which is the limit. Delete a connection with someone you invited (Manage contacts, on the Messages screen), or cancel an invitation, first.`}
+            ? `You can bring in ${left} more new ${left === 1 ? 'person or AI agent' : 'people or AI agents'} (${me.circle.max} in total). An invitation gives its place back if it expires, is cancelled, or is used by someone who already has an account.`
+            : `You have brought in ${me.circle.max} new people or AI agents, which is all one account can (open invitations count; deleting an AI agent you set up gives its place back). You can still invite someone who already has an account.`}
         </p>
       )}
       {!fresh && (
@@ -1547,10 +1570,14 @@ function Recruit({ session, go, refreshMe }) {
         />
       )}
       <Notice>{error}</Notice>
-      {!fresh && <Btn busy={busy} disabled={left === 0} onClick={forge}>Create invitation</Btn>}
+      {!fresh && <Btn busy={busy} disabled={left === 0 && what !== 'person'} onClick={forge}>Create invitation</Btn>}
       {fresh && fresh.kind === 'human' && (
         <div class="group fresh">
-          <p class="info" role="status">Invitation created. Text this link to them now: it is shown only once.</p>
+          <p class="info" role="status">
+            {fresh.only === 'member'
+              ? 'Invitation created. It works only for someone who already has a D3Dr0p account. Text this link to them now: it is shown only once.'
+              : 'Invitation created. Text this link to them now: it is shown only once.'}
+          </p>
           <TextButton text={link}>Send by text</TextButton>
           <CopyButton text={link} kind="secondary">Copy link</CopyButton>
           <pre class="linkbox">{link}</pre>
@@ -1568,11 +1595,13 @@ function Recruit({ session, go, refreshMe }) {
           {left !== null && (
             <p class="hint">
               {left > 0
-                ? `You can invite ${left} more ${left === 1 ? 'person' : 'people'}.`
-                : `That was your last invitation (${me.circle.max} in total).`}
+                ? `You can bring in ${left} more new ${left === 1 ? 'person or AI agent' : 'people or AI agents'}.`
+                : fresh.only === 'member'
+                  ? 'You can still invite people who already have an account.'
+                  : `That was your last place for someone new (${me.circle.max} in total). You can still invite people who already have an account.`}
             </p>
           )}
-          {left !== 0 && <Btn kind="secondary" onClick={() => { formBack.current = Date.now(); setFresh(null); }}>Create another invitation</Btn>}
+          <Btn kind="secondary" onClick={() => { formBack.current = Date.now(); setFresh(null); }}>Create another invitation</Btn>
         </div>
       )}
       {pending.length > 0 && (
@@ -1581,7 +1610,7 @@ function Recruit({ session, go, refreshMe }) {
           <div class="people">
             {pending.map((i) => (
               <div class="person" key={i.id}>
-                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : 'Human contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
+                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : i.only === 'member' ? 'Someone with an account' : 'Human contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
                 <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>Cancel</button>
               </div>
             ))}

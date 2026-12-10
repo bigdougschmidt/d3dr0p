@@ -11,7 +11,7 @@ import { ml_kem1024 } from '@noble/post-quantum/ml-kem.js';
 export const PROTOCOL = 'd3dr0p/v1';
 export const ENVELOPE_PREFIX = 'D3D2';
 // Which way of working a page or agent file knows (3: messages are filed under mailboxes). An older one is told to reload.
-export const GENERATION = 3;
+export const GENERATION = 4;
 /** Sizes of the post-quantum key (ML-KEM-1024, FIPS 203): its public half and what it adds to every message. */
 export const KEM_PUB_BYTES = 1568;
 export const KEM_CT_BYTES = 1568;
@@ -631,18 +631,159 @@ export const isSoundBox = (b64) => isSoundSigPub(b64);
 const HANDOVER_ID = 'HAND0VER00';
 const HANDOVER_FRAGMENT = b64u(sha256(utf8(`${PROTOCOL}/handover`)));
 
-export function sealTie(tieB64, sender, recipient) {
+/** `bound`: what else it is made for (see sealHello); it opens only when the same is given. */
+export function sealTie(tieB64, sender, recipient, bound = HANDOVER_FRAGMENT) {
   if (!isSoundTie(tieB64)) throw new Error('That is not a tie.');
-  return sealDrop({ plaintext: tieB64, dropId: HANDOVER_ID, fragmentB64: HANDOVER_FRAGMENT, sender, recipient });
+  return sealDrop({ plaintext: tieB64, dropId: HANDOVER_ID, fragmentB64: bound, sender, recipient });
 }
 
-/** Throws unless `sealed` is a tie from `sender` for `recipient`. */
-export function openTie(sealed, recipient, sender) {
+/** Throws unless `sealed` is a tie from `sender` for `recipient` (and, if it was `bound` to something, for that). */
+export function openTie(sealed, recipient, sender, bound = HANDOVER_FRAGMENT) {
   const envelope = parseEnvelope(sealed);
   if (envelope.dropId !== HANDOVER_ID) throw new Error('That is not a tie.');
-  const tie = openDrop({ envelope, fragmentB64: HANDOVER_FRAGMENT, recipient, sender });
+  const tie = openDrop({ envelope, fragmentB64: bound, recipient, sender });
   if (!isSoundTie(tie)) throw new Error('That is not a tie.');
   return tie;
+}
+
+// ---- connections ---------------------------------------------------------------
+//
+// Who is connected with whom is known to the two devices and nobody else: the
+// station keeps no list of it. What takes the place of such a list:
+//
+// A card. Every account has an address under which the station hands out its
+// public keys to whoever asks, without asking who they are: 16 random bytes
+// its owner picked. An account gives its card to the people it connects with
+// (it is in every invitation it sends), and they look its keys up by it, so
+// nobody can go through usernames to see who exists.
+//
+// An invitation. Its link holds 18 random bytes and the inviter's card.
+// From the random bytes follow the code the station knows the invitation by
+// (it never sees the link itself) and a key for the note the invited person
+// leaves for the inviter when they use it (a "hello": who they are, and the
+// secret the two will share from then on, locked for the inviter's keys like
+// a message). The station keeps the hello under the invitation's code until
+// the inviter's device collects it; it can read none of it. What the inviter
+// keeps to itself (`keep`) is how it later proves the invitation was its own.
+//
+// A meeting place. When one of two contacts changes keys, the secret they
+// shared is finished (whoever had the old keys could read it). They agree on
+// a new one at an address that follows from an exchange between their
+// current keys, which only the two of them can work out: whoever gets there
+// first leaves a new secret, locked for the other's keys.
+
+export const CARD_BYTES = 16;
+const CARD_RE = /^[A-Za-z0-9_-]{22}$/;
+export const isSoundCard = (b64) => typeof b64 === 'string' && CARD_RE.test(b64) && b64u(unb64u(b64)) === b64;
+export const newCard = () => b64u(randomBytes(CARD_BYTES));
+
+const INVITE_SECRET_BYTES = 18;
+const INVITE_SECRET_CHARS = 24;
+const INVITE_LINK_RE = /^[A-Za-z0-9_-]{46}$/;
+const KEEP_RE = /^[A-Za-z0-9_-]{22}$/;
+export const INVITE_REFUND_RE = /^[A-Za-z0-9_-]{43}$/;
+const keepMark = (label, keep) => {
+  if (typeof keep !== 'string' || !KEEP_RE.test(keep) || b64u(unb64u(keep)) !== keep) throw new Error('That is not an invitation of this account.');
+  return b64u(sha256(concat(utf8(`${PROTOCOL}/${label}\n`), unb64u(keep))));
+};
+/**
+ * What the station is given in place of `keep`. `inviteRefund`: filed with
+ * the invitation; the station checks `keep` against it later. `inviteMade`:
+ * filed with the inviter's own count of invitations. `inviteGone`: likewise,
+ * once an AI agent set up with the invitation was deleted. None of the three
+ * can be worked out from another, so nothing on file connects an invitation
+ * with whoever made it.
+ */
+export const inviteRefund = (keep) => keepMark('invite-refund', keep);
+export const inviteMade = (keep) => keepMark('invite-made', keep);
+export const inviteGone = (keep) => keepMark('invite-gone', keep);
+/** A new invitation from the account whose card this is: `{ link, keep, refund, made }`. Only `refund` and `made` (and the code, see inviteParts) go to the station. */
+export function newInvite(card) {
+  if (!isSoundCard(card)) throw new Error('That is not a card.');
+  const keep = b64u(randomBytes(16));
+  return { link: `${b64u(randomBytes(INVITE_SECRET_BYTES))}${card}`, keep, refund: inviteRefund(keep), made: inviteMade(keep) };
+}
+export const isInviteLink = (link) => typeof link === 'string' && INVITE_LINK_RE.test(link) && isSoundCard(link.slice(INVITE_SECRET_CHARS));
+/** What follows from an invitation's link: the `code` the station knows it by, the inviter's `card`, and the `key` of its hello (the caller wipes it). */
+export function inviteParts(link) {
+  if (!isInviteLink(link)) throw new Error('That is not an invitation.');
+  const secret = unb64u(link.slice(0, INVITE_SECRET_CHARS));
+  try {
+    return {
+      code: b64u(hkdf(sha256, secret, utf8(`${PROTOCOL}/invite`), utf8('code'), 18)),
+      key: hkdf(sha256, secret, utf8(`${PROTOCOL}/invite`), utf8('hello'), 32),
+      card: link.slice(INVITE_SECRET_CHARS),
+    };
+  } finally { secret.fill(0); }
+}
+
+/** What ties the secret in a hello to the one invitation it answers: moved under another invitation, it does not open. */
+const helloBound = (code) => b64u(sha256(utf8(`${PROTOCOL}/hello-tie\n${code}`)));
+const HELLO_WHO_BYTES = 96;
+const HELLO_WHO_CHARS = b64Len(24 + HELLO_WHO_BYTES + 16);
+/**
+ * The note an invited account leaves for its inviter: its username and
+ * card, locked with the invitation's own key, and the secret the two will
+ * share, locked for the inviter's keys (`inviter`: their public keys, as
+ * looked up by their card). Always the same length.
+ */
+export function sealHello(link, identity, card, tieB64, inviter) {
+  if (!isSoundCard(card)) throw new Error('That is not a card.');
+  const { code, key } = inviteParts(link);
+  try {
+    const text = utf8(JSON.stringify({ n: identity.codename, c: card }));
+    const plain = new Uint8Array(HELLO_WHO_BYTES);
+    plain[0] = text.length;
+    plain.set(text, 1);
+    const nonce = randomBytes(24);
+    const who = b64u(concat(nonce, xchacha20poly1305(key, nonce, utf8(`${PROTOCOL}/hello\n${code}`)).encrypt(plain)));
+    return `${who}.${sealTie(tieB64, identity, inviter, helloBound(code))}`;
+  } finally { key.fill(0); }
+}
+/** Has the text the shape of a hello? (Only the inviter can tell whether it is one.) */
+export function isSoundHello(hello) {
+  if (typeof hello !== 'string' || hello[HELLO_WHO_CHARS] !== '.') return false;
+  return /^[A-Za-z0-9_-]+$/.test(hello.slice(0, HELLO_WHO_CHARS)) && isSoundHandover(hello.slice(HELLO_WHO_CHARS + 1));
+}
+/** Inviter: who left this hello, `{ codename, card, sealed, bound }`. `sealed` opens with openTie (given `bound`) once their keys are looked up by the card. Throws if it was not made with this invitation. */
+export function openHello(link, hello) {
+  if (!isSoundHello(hello)) throw new Error('That is not a hello.');
+  const { code, key } = inviteParts(link);
+  try {
+    const raw = unb64u(hello.slice(0, HELLO_WHO_CHARS));
+    const plain = xchacha20poly1305(key, raw.subarray(0, 24), utf8(`${PROTOCOL}/hello\n${code}`)).decrypt(raw.subarray(24));
+    const who = JSON.parse(dec.decode(plain.subarray(1, 1 + plain[0])));
+    if (!CODENAME_RE.test(String(who?.n ?? '')) || !isSoundCard(who?.c)) throw new Error('bad');
+    return { codename: who.n, card: who.c, sealed: hello.slice(HELLO_WHO_CHARS + 1), bound: helloBound(code) };
+  } catch {
+    throw new Error('That hello was not made with this invitation.');
+  } finally { key.fill(0); }
+}
+
+/**
+ * A short name for "these two accounts with the keys they have now": it
+ * goes into where the two meet (see meetKeys), so that a key change on
+ * either side moves their meeting place.
+ * `a`, `b`: `{ codename, enc_pub, sig_pub, kem_pub }`, in either order.
+ */
+export function pairMark(a, b) {
+  const one = (x) => `${x.codename}\n${keyFingerprint(x.enc_pub, x.sig_pub, x.kem_pub)}`;
+  return b64u(sha256(utf8(`${PROTOCOL}/pair\n${[one(a), one(b)].sort().join('\n')}`)).subarray(0, 16));
+}
+
+/**
+ * The meeting place of an account and one contact, for the keys both have
+ * now: `{ box, sigPriv }`, used like a mailbox. Only the two can work it
+ * out (it follows from an exchange between their keys). It hides where the
+ * two meet; what they leave there is locked as a message is.
+ */
+export function meetKeys(identity, contact) {
+  if (!isSoundEncPub(contact?.enc_pub) || !CODENAME_RE.test(String(contact?.codename ?? '')) || contact.codename === identity.codename) throw new Error('No meeting place can be made from that.');
+  const shared = x25519.getSharedSecret(identity.encPriv, unb64u(contact.enc_pub));
+  try {
+    const sigPriv = hkdf(sha256, shared, utf8(`${PROTOCOL}/meet`), utf8(pairMark(publicIdentity(identity), contact)), 32);
+    return { box: b64u(ed25519.getPublicKey(sigPriv)), sigPriv };
+  } finally { shared.fill(0); }
 }
 
 // ---- the contact list ("book") ------------------------------------------------
@@ -654,11 +795,14 @@ export function openTie(sealed, recipient, sender) {
 // itself locked with a key made from the account's three private keys, so a
 // key change replaces one small value and never has to touch the list.
 
-export const BOOK_BYTES = 12288; // what the list is padded to before it is locked
-export const BOOK_BLOB_CHARS = Math.ceil(((24 + BOOK_BYTES + 16) * 4) / 3);
+export const BOOK_BYTES = 24576; // what the list is padded to before it is locked (room for every contact an account may have, each with its secret, card and note)
+const OLD_BOOK_BYTES = 12288; // (lists saved before 2026-12-11: still opened, never written)
+const blobChars = (bytes) => Math.ceil(((24 + bytes + 16) * 4) / 3);
+export const BOOK_BLOB_CHARS = blobChars(BOOK_BYTES);
 export const BOOK_KEY_CHARS = Math.ceil(((24 + 32 + 16) * 4) / 3);
 const b64Exactly = (n) => new RegExp(`^[A-Za-z0-9_-]{${n}}$`);
 const BOOK_BLOB_RE = b64Exactly(BOOK_BLOB_CHARS);
+const OLD_BOOK_BLOB_RE = b64Exactly(blobChars(OLD_BOOK_BYTES));
 const BOOK_KEY_RE = b64Exactly(BOOK_KEY_CHARS);
 export const isSoundBookBlob = (b64) => typeof b64 === 'string' && BOOK_BLOB_RE.test(b64);
 export const isSoundBookKey = (b64) => typeof b64 === 'string' && BOOK_KEY_RE.test(b64);
@@ -708,7 +852,7 @@ export function sealBook(key, codename, book) {
 }
 
 export function openBook(key, codename, blob) {
-  if (!isSoundBookBlob(blob)) throw new Error('The contact list is damaged.');
+  if (!isSoundBookBlob(blob) && !(typeof blob === 'string' && OLD_BOOK_BLOB_RE.test(blob))) throw new Error('The contact list is damaged.');
   const raw = unb64u(blob);
   let plain;
   try {
@@ -718,7 +862,7 @@ export function openBook(key, codename, blob) {
   }
   try {
     const len = new DataView(plain.buffer, plain.byteOffset).getUint32(0);
-    if (len > BOOK_BYTES - 4) throw new Error('The contact list is damaged.');
+    if (len > plain.length - 4) throw new Error('The contact list is damaged.');
     return JSON.parse(new TextDecoder().decode(plain.subarray(4, 4 + len)));
   } finally { plain.fill(0); }
 }

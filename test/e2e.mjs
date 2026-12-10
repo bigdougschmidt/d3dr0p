@@ -136,7 +136,7 @@ try {
 
   // --- chief invites a contact
   await click(chief.page, 'Invite someone');
-  await chief.page.getByRole('radio', { name: /^Human contact/ }).getByText('They get three free invitations of their own.').waitFor();
+  await chief.page.getByRole('radio', { name: /^Human contact/ }).getByText('Someone new can bring in three new people of their own.').waitFor();
   await chief.page.getByRole('radio', { name: /^AI agent/ }).waitFor();
   // a hint for the inviter alone, to remember later who this username belongs to
   await field(chief.page, 'Who is this for? (optional)').fill('gym buddy');
@@ -144,7 +144,7 @@ try {
   await chief.page.locator('.person', { hasText: 'Human contact: gym buddy' }).waitFor();
   await chief.page.locator('.person', { hasText: 'expires in 24 hours' }).waitFor();
   const link = await linkShown(chief.page);
-  assert.match(link, /#join=[A-Za-z0-9_-]{24}$/);
+  assert.match(link, /#join=[A-Za-z0-9_-]{46}$/);
   // one tap makes one invitation: the form steps aside while the link is on screen
   assert.equal(await chief.page.getByRole('button', { name: 'Create invitation', exact: true }).count(), 0);
   assert.equal(await chief.page.getByRole('radio').count(), 0);
@@ -377,11 +377,11 @@ try {
   await field(third.page, 'Repeat PIN').fill(PIN.organizer);
   await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
   await click(third.page, 'Invite someone');
-  await third.page.getByText('You can invite 3 more people').waitFor();
+  await third.page.getByText('You can bring in 3 more new people or AI agents').waitFor();
   assert.equal(await third.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
   await click(third.page, 'Create invitation');
-  await third.page.getByText('You can invite 2 more people').waitFor();
-  assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{24}$/);
+  await third.page.getByText('You can bring in 2 more new people or AI agents').waitFor();
+  assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{46}$/);
   await snap(third.page, '15f-organizer-invites');
   // the chief sees the organizer on the contacts screen, apart from their contacts, and nobody can be thrown out from the invite screen
   assert.equal(await chief.page.getByRole('button', { name: /Remove/ }).count(), 0);
@@ -408,7 +408,7 @@ try {
 
   // --- a contact invites someone of their own, and then has two people to tell apart
   await click(asset.page, 'Invite');
-  await asset.page.getByText('You can invite 3 more people').waitFor();
+  await asset.page.getByText('You can bring in 3 more new people or AI agents').waitFor();
   assert.equal(await asset.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'only the admin invites organizers');
   assert.equal(await asset.page.locator('.person').count(), 0, 'the person who invited you is not yours to remove');
   await click(asset.page, 'Create invitation');
@@ -564,7 +564,7 @@ try {
 
   // --- connecting again: one sends the other an invitation; the one who has an account signs in with it
   await click(asset.page, 'Invite');
-  await asset.page.getByText('You can invite 3 more people').waitFor();
+  await asset.page.getByText('You can bring in 2 more new people or AI agents').waitFor();
   await click(asset.page, 'Create invitation');
   const againLink = await linkShown(asset.page);
   await click(asset.page, 'Back');
@@ -743,13 +743,13 @@ try {
 
   // --- only ash-free, encrypted rows are left on the server
   // One message is still waiting (the wrong face did not open it). The rest
-  // are records of how messages ended, which go a day after deletion: those
-  // in mailboxes that a PIN change replaced are gone already on the side
-  // that read from them, and stay for that day on the side that wrote.
+  // are records of how messages ended, which go a day after deletion. A
+  // device remembers one replaced mailbox per contact: the record of the
+  // message the chief's key change destroyed (shown to its sender above)
+  // went when the sender's own PIN change replaced the next mailbox.
   const left = [...backend._tables.drops.values()].map((row) => vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`));
   assert.equal(left.filter((d) => !d.burned_at).length, 1, 'one message still waiting');
   assert.ok(left.length >= 5 && left.length <= 9, `${left.length} records left`);
-  assert.ok(left.some((d) => d.burn_method === 'keys_changed'), 'the message a key change destroyed still says so to its sender');
   for (const row of backend._tables.drops.values()) {
     const left = vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`);
     if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');

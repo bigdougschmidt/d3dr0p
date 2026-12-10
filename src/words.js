@@ -61,7 +61,8 @@ export function explain(e) {
       case 'bad_stamp': return 'The message could not be sent just now. Try again.';
       case 'not_configured': return 'This service is not set up yet.';
       case 'forbidden': return 'Your account is not allowed to do that.';
-      case 'circle_full': return 'You can invite up to three people, counting open invitations. Delete a connection with someone you invited, or cancel an invitation, first.';
+      case 'circle_full': return 'You have brought in three new people or AI agents, which is all one account can (open invitations count). Cancel an invitation, or delete an AI agent you set up, first. You can still invite someone who already has an account.';
+      case 'not_ready': return e.message;
       case 'deactivated': return 'This account is deactivated. Sign in again to reactivate it.';
       case 'own_invite':
       case 'wrong_invite':
