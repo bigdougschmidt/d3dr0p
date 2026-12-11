@@ -511,6 +511,32 @@ try {
   await heronCard.getByText('4 new messages for you').waitFor();
   await heronCard.getByText(/^Your last message: read today, \d/).waitFor();
   await snap(asset.page, '15h-home-waiting-list');
+  // favorites: no star, no labels. A star puts the contact at the top, under a small label, and the rest under another
+  const labels = () => asset.page.locator('.list-label').evaluateAll((els) => els.map((e) => e.textContent)); // (shown in capitals by the style sheet)
+  const names = () => asset.page.locator('.contact .contact-name').allInnerTexts();
+  assert.deepEqual(await labels(), []);
+  assert.equal(await asset.page.getByRole('button', { name: /^Make .* a favorite$/ }).count(), 2);
+  await asset.page.getByRole('button', { name: 'Make amber-finch a favorite', exact: true }).click();
+  await asset.page.getByRole('button', { name: 'Remove amber-finch from favorites', exact: true }).waitFor();
+  assert.equal(await asset.page.getByRole('button', { name: 'Remove amber-finch from favorites', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await labels(), ['Favorites', 'Everyone else']);
+  assert.deepEqual(await asset.page.locator('.list-label').allInnerTexts(), ['FAVORITES', 'EVERYONE ELSE'], 'as the owner asked: capitals');
+  assert.deepEqual(await names(), ['amber-finch', 'night-heron']);
+  assert.equal(await asset.page.locator('.contact').count(), 2);
+  await snap(asset.page, '15h2-favorites');
+  // the star is on the contacts screen too, and can be taken off there
+  await menu(asset.page, 'Manage contacts');
+  await asset.page.getByRole('heading', { name: 'Manage Contacts' }).waitFor();
+  assert.equal(await asset.page.getByRole('button', { name: 'Remove amber-finch from favorites', exact: true }).getAttribute('aria-pressed'), 'true');
+  assert.equal(await asset.page.getByRole('button', { name: 'Make night-heron a favorite', exact: true }).getAttribute('aria-pressed'), 'false');
+  await snap(asset.page, '15h3-contacts-stars');
+  await asset.page.getByRole('button', { name: 'Remove amber-finch from favorites', exact: true }).click();
+  await asset.page.getByRole('button', { name: 'Make amber-finch a favorite', exact: true }).waitFor();
+  await click(asset.page, 'Back');
+  await asset.page.locator('.contact').first().waitFor();
+  assert.deepEqual(await labels(), [], 'no favorites, no labels');
+  await heronCard.getByText(/^Your last message: read today, \d/).waitFor(); // (the list has loaded again; the next steps change messages behind its back)
+  assert.deepEqual(await names(), ['night-heron', 'amber-finch']);
   // a message that went away after the list was drawn (here: deleted behind the
   // app's back, as when its sender takes it back): tapping it says so, and the list catches up
   const waitingRows = () => [...backend._tables.drops.values()]

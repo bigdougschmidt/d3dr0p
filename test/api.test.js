@@ -5016,6 +5016,50 @@ test('the list in hand decides who a message is locked for, an out-of-date page 
   await purge('ria-zulu', 'rob-zulu');
 });
 
+test('a favorite is a star inside the account\'s own locked contact list: kept across devices, gone with the contact, and nobody else sees it', { skip: remote && 'local only' }, async () => {
+  const [fay, gus, hal] = [freshKeys('fay-zulu'), freshKeys('gus-zulu'), freshKeys('hal-zulu')];
+  await client.enroll(fay, { invite: (await client.createInvite(chief)).code });
+  await client.enroll(gus, { invite: (await client.createInvite(fay)).code });
+  await client.enroll(hal, { invite: (await client.createInvite(fay)).code });
+  const favorite = async (who, name, c = client) => (await c.whoami(who)).contacts.find((x) => x.codename === name)?.favorite === true;
+  const starred = async (who) => Object.entries((await bookOf(who)).contacts).filter(([, c]) => c.f === 1).map(([name]) => name).sort();
+  assert.deepEqual((await client.whoami(fay)).contacts.map((c) => c.codename).sort(), [names.chief, 'gus-zulu', 'hal-zulu'].sort());
+  assert.equal(await favorite(fay, 'gus-zulu'), false);
+  assert.deepEqual(await starred(fay), []);
+
+  // a star is saved in the account's own list, and read from another device
+  await client.setFavorite(fay, 'gus-zulu', true);
+  assert.equal(await favorite(fay, 'gus-zulu'), true);
+  assert.equal(await favorite(fay, 'hal-zulu'), false);
+  assert.deepEqual(await starred(fay), ['gus-zulu']);
+  assert.equal(await favorite(fay, 'gus-zulu', createClient({ baseUrl: 'http://station.test', fetchImpl: (url, init) => handler(new Request(url, init)) })), true, 'another device reads the same list');
+  // starring twice changes nothing; it can be taken off
+  const revOf = async (who) => (await client.call(who, '/whoami', { gen: GENERATION })).book.rev;
+  const rev = await revOf(fay);
+  await client.setFavorite(fay, 'gus-zulu', true);
+  assert.deepEqual(await starred(fay), ['gus-zulu']);
+  assert.equal(await revOf(fay), rev, 'nothing was saved again');
+  // nobody else's list, and nothing they are told, says anything about it
+  assert.deepEqual(await starred(gus), []);
+  assert.equal(await favorite(gus, 'fay-zulu'), false);
+  assert.equal(JSON.stringify(await client.whoami(gus)).includes('favorite'), false);
+
+  // a contact that is not on the list cannot be starred; a username is a contact or nothing
+  await rejects(client.setFavorite(fay, 'nobody-here', true), 404, 'no_such_contact');
+  await rejects(client.setFavorite(fay, names.mole, true), 404, 'no_such_contact');
+
+  // a star goes with the contact: deleting the connection takes it off the list with the contact
+  await client.setFavorite(fay, 'hal-zulu', true);
+  assert.deepEqual(await starred(fay), ['gus-zulu', 'hal-zulu']);
+  await client.removeContact(fay, 'hal-zulu');
+  assert.deepEqual(await starred(fay), ['gus-zulu']);
+  assert.equal((await client.whoami(fay)).contacts.some((c) => c.codename === 'hal-zulu'), false);
+  await client.setFavorite(fay, 'gus-zulu', false);
+  assert.deepEqual(await starred(fay), []);
+  assert.equal(await favorite(fay, 'gus-zulu'), false);
+  await purge('fay-zulu', 'gus-zulu', 'hal-zulu');
+});
+
 test('the relay hands on nothing of the caller, and cannot read what it hands on', { skip: remote && 'local only' }, async () => {
   tick(24 * 3600e3); // (another day: the admin makes at most thirty invitations in one, like everyone)
   // what the API receives from the relay, whatever the caller sent to the relay

@@ -275,7 +275,29 @@ export function App() {
   const markRead = (dropId) => setSession((s) => (s
     ? { ...s, me: { ...s.me, waiting: (s.me.waiting ?? []).filter((w) => w.drop_id !== dropId) } }
     : s));
-  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, markRead, rekey, proofFailed, proofPassed };
+  /**
+   * Star a contact (or take the star off). The screen follows at once; the
+   * star is saved in this account's own locked contact list, and the list as
+   * it was saved is read back afterwards. If it could not be saved, the list
+   * is read back as it is and the error is shown.
+   */
+  const toggleFavorite = async (name, on) => {
+    const identity = session.identity;
+    const mark = (c) => {
+      if (c.codename !== name) return c;
+      const { favorite: _was, ...rest } = c;
+      return on ? { ...rest, favorite: true } : rest;
+    };
+    setSession((s) => (s && s.identity === identity ? { ...s, me: { ...s.me, contacts: s.me.contacts.map(mark) } } : s));
+    try {
+      await api.setFavorite(identity, name, on);
+    } catch (e) {
+      if (alive(identity)) await refreshMe().catch(() => {});
+      throw e;
+    }
+    if (alive(identity)) await refreshMe().catch(() => {});
+  };
+  const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, markRead, toggleFavorite, rekey, proofFailed, proofPassed };
   // Never a blank or stale screen when locked; and a deactivated account sees one screen only.
   const shown = !session ? (PUBLIC_VIEWS.includes(view.name) ? view.name : 'gate') : session.me.deactivated ? 'dormant' : view.name;
   const joinNote = joining ? 'Sign in to connect with the person who sent you the invitation.' : '';
@@ -370,6 +392,19 @@ const More = ({ title, children }) => (
     <summary>{title}</summary>
     <div class="more-body">{children}</div>
   </details>
+);
+
+/** The star next to a contact's name: gold when they are a favorite. One tap switches it. */
+const Star = ({ name, on, onToggle }) => (
+  <button
+    type="button"
+    class={`star ${on ? 'star-on' : ''}`}
+    aria-pressed={on}
+    aria-label={on ? `Remove ${name} from favorites` : `Make ${name} a favorite`}
+    onClick={onToggle}
+  >
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3 6.1 20.5l1.2-6.5L2.5 9.4l6.6-.9z" /></svg>
+  </button>
 );
 
 /** The quiet way back to the home screen at the foot of a screen. */
@@ -751,9 +786,10 @@ function sentNote(d) {
   return null;
 }
 
-function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note }) {
+function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, toggleFavorite, note }) {
   const { me } = session;
   const { error, run } = useAction();
+  const star = (c) => <Star name={c.codename} on={Boolean(c.favorite)} onToggle={() => run(() => toggleFavorite(c.codename, !c.favorite))} />;
   const [opening, setOpening] = useState(''); // id of the message being opened or deleted
   const [asking, setAsking] = useState(''); // id of the message whose "Delete" was tapped: it asks once more
   const [sent, setSent] = useState(null); // messages this account sent, newest first
@@ -881,6 +917,9 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
     .filter((c) => !wanted || c.codename.includes(wanted))
     .map((c) => ({ ...c, fresh: waitingFrom(c.codename) }))
     .sort((a, b) => lastFrom(b.codename) - lastFrom(a.codename)); // whoever wrote to you last comes first
+  // Favorites are listed first, under their own small label; with none there are no labels at all.
+  const favorites = shown.filter((c) => c.favorite);
+  const others = shown.filter((c) => !c.favorite);
   const onlyNew = only ? waitingFrom(only.codename) : [];
   const counted = (n) => (n === 1 ? '1 new message for you' : `${n} new messages for you`);
   /**
@@ -934,6 +973,28 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
       ))}
     </div>
   );
+  /** One contact in the list: who, what is waiting from them, and the way to write to them. */
+  const card = (c) => {
+    const note = sentNote(lastSent(c.codename));
+    return (
+      <div class={`contact ${c.fresh.length ? 'contact-new' : ''}`} key={c.codename}>
+        <div class="contact-head">
+          <Avatar name={c.codename} size={42} />
+          <div class="contact-who">
+            <span class="name-row"><span class="contact-name">{c.codename}</span>{star(c)}</span>
+            {c.hint && <small>{c.hint}</small>}
+            {c.kind === 'agent' && <small>AI agent</small>}
+            {c.fresh.length > 0 && <small class="contact-fresh">{counted(c.fresh.length)}</small>}
+            {note && <small>{note}</small>}
+          </div>
+          <button type="button" class="btn btn-secondary btn-small" aria-label={`New message to ${c.codename}`} onClick={() => go('compose', { to: c.codename })}>
+            New message
+          </button>
+        </div>
+        {letters(c.codename, c.fresh)}
+      </div>
+    );
+  };
   return (
     <section class="screen">
       <h1 class="title">{has ? 'Messages' : 'Welcome'}</h1>
@@ -951,7 +1012,7 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
           <div class={`solo ${onlyNew.length ? 'contact-new' : ''}`}>
             <Avatar name={only.codename} size={52} />
             <div class="contact-who">
-              <span class="contact-name">{only.codename}</span>
+              <span class="name-row"><span class="contact-name">{only.codename}</span>{star(only)}</span>
               {only.hint && <small>{only.hint}</small>}
               {only.kind === 'agent' && <small>AI agent</small>}
               {onlyNew.length > 0 && <small class="contact-fresh">{counted(onlyNew.length)}</small>}
@@ -980,30 +1041,25 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
               maxLength={24}
             />
           )}
-          <div class="contacts">
-            {shown.map((c) => {
-              const note = sentNote(lastSent(c.codename));
-              return (
-                <div class={`contact ${c.fresh.length ? 'contact-new' : ''}`} key={c.codename}>
-                  <div class="contact-head">
-                    <Avatar name={c.codename} size={42} />
-                    <div class="contact-who">
-                      <span class="contact-name">{c.codename}</span>
-                      {c.hint && <small>{c.hint}</small>}
-                      {c.kind === 'agent' && <small>AI agent</small>}
-                      {c.fresh.length > 0 && <small class="contact-fresh">{counted(c.fresh.length)}</small>}
-                      {note && <small>{note}</small>}
-                    </div>
-                    <button type="button" class="btn btn-secondary btn-small" aria-label={`New message to ${c.codename}`} onClick={() => go('compose', { to: c.codename })}>
-                      New message
-                    </button>
-                  </div>
-                  {letters(c.codename, c.fresh)}
-                </div>
-              );
-            })}
-            {shown.length === 0 && <p class="hint contact-none">No contact with that name.</p>}
-          </div>
+          {favorites.length === 0
+            ? (
+              <div class="contacts">
+                {others.map(card)}
+                {shown.length === 0 && <p class="hint contact-none">No contact with that name.</p>}
+              </div>
+            )
+            : (
+              <>
+                <h2 class="list-label">Favorites</h2>
+                <div class="contacts">{favorites.map(card)}</div>
+                {others.length > 0 && (
+                  <>
+                    <h2 class="list-label">Everyone else</h2>
+                    <div class="contacts">{others.map(card)}</div>
+                  </>
+                )}
+              </>
+            )}
         </div>
       )}
       {inviter && !has && <Btn onClick={() => go('recruit')}>Invite someone</Btn>}
@@ -1399,7 +1455,7 @@ function Connect({ session, go, refreshMe, alive, invite }) {
  * does everyone either of them invited. An AI agent talks only to whoever set
  * it up, so its account goes with its connection.
  */
-function Contacts({ session, go, refreshMe, alive }) {
+function Contacts({ session, go, refreshMe, alive, toggleFavorite }) {
   const { me } = session;
   const [asking, setAsking] = useState(''); // username whose "Delete connection" was tapped: it asks once more
   const [done, setDone] = useState('');
@@ -1437,7 +1493,7 @@ function Contacts({ session, go, refreshMe, alive }) {
         <span class="person-who">
           <Avatar name={c.codename} size={34} />
           <span>
-            {c.codename}
+            <span class="name-row">{c.codename}{!organizer && <Star name={c.codename} on={Boolean(c.favorite)} onToggle={() => run(() => toggleFavorite(c.codename, !c.favorite))} />}</span>
             {c.hint && <small>{c.hint}</small>}
             {c.kind === 'agent' && <small>AI agent</small>}
             {!organizer && c.kind !== 'agent' && me.circle && c.invited_by_me && <small>Invited by you</small>}

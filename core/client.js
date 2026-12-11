@@ -377,7 +377,8 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
   //           is being agreed), card, mine (this account invited them), hint
   //           (the inviter's own note), keep (for an AI agent this account
   //           set up: what proves it may delete it), w (the tie is ours and
-  //           was not left at the meeting place yet) }
+  //           was not left at the meeting place yet), fav (starred as a
+  //           favorite: only this device's own list knows) }
   // invites   invitations this account has out: { link, keep, label, kind,
   //           grant, expires, collected (taken in; only closing is left) }
   // members   (the admin) organizers it appointed: { codename, hint, card }
@@ -394,7 +395,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
   const INVITE_CODE_RE = /^[A-Za-z0-9_-]{24}$/;
   const LEGACY_UNTIL = Date.UTC(2027, 1, 1); // connections from before 2026-12-11 are taken over until then, and never after
   const newKeep = () => b64u(randomBytes(16));
-  const blankContact = () => ({ tie: null, card: null, mine: false, hint: null, keep: null, w: false });
+  const blankContact = () => ({ tie: null, card: null, mine: false, hint: null, keep: null, w: false, fav: false });
   function readBook(raw) {
     const B = { contacts: new Map(), invites: [], members: [], pending: [], was: [], legacyDone: false };
     if (raw === null || typeof raw !== 'object') return B;
@@ -410,6 +411,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
           hint: cleanHint(c.h),
           keep: typeof c.k === 'string' && KEEP_RE.test(c.k) ? c.k : null,
           w: c.w === 1,
+          fav: c.f === 1,
         });
       }
       for (const i of arr(raw.invites)) {
@@ -434,7 +436,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     for (const [name, c] of B.contacts) {
       contacts[name] = {
         ...(c.tie ? { t: c.tie } : {}), ...(c.card ? { c: c.card } : {}), ...(c.mine ? { m: 1 } : {}),
-        ...(c.hint ? { h: c.hint } : {}), ...(c.keep ? { k: c.keep } : {}), ...(c.w ? { w: 1 } : {}),
+        ...(c.hint ? { h: c.hint } : {}), ...(c.keep ? { k: c.keep } : {}), ...(c.w ? { w: 1 } : {}), ...(c.fav ? { f: 1 } : {}),
       };
     }
     return {
@@ -692,7 +694,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       if (had?.tie) stale.push([who.codename, had.tie]);
       B.contacts.set(who.codename, {
         tie, card: who.card, mine: true, hint: inv.label ?? had?.hint ?? null,
-        keep: inv.kind === 'agent' ? inv.keep : null, w: false,
+        keep: inv.kind === 'agent' ? inv.keep : null, w: false, fav: had?.fav ?? false,
       });
       B.pending = B.pending.filter((p) => p.name !== who.codename);
     }
@@ -876,7 +878,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
         const e = B.contacts.get(name);
         return {
           codename: name, kind: keys.kind, enc_pub: keys.enc_pub, sig_pub: keys.sig_pub, kem_pub: keys.kem_pub,
-          invited_by_me: e.mine, ...(e.mine && e.hint ? { hint: e.hint } : {}),
+          invited_by_me: e.mine, ...(e.mine && e.hint ? { hint: e.hint } : {}), ...(e.fav ? { favorite: true } : {}),
         };
       }).sort((x, y) => x.codename.localeCompare(y.codename));
       st.members = B.members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })).sort((x, y) => x.codename.localeCompare(y.codename));
@@ -1245,10 +1247,24 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       if (again) await change(identity, () => null);
       return { revoked, ...(used ? { used: true } : {}) };
     },
+    /** Star a contact as a favorite, or take the star off. The star lives only in this account's own locked contact list. */
+    async setFavorite(identity, codename, on) {
+      const name = normalizeCodename(codename);
+      let done = false;
+      await change(identity, async (B) => {
+        const e = B.contacts.get(name);
+        if (!e) throw new ApiError(404, 'no_such_contact', 'You have no contact with that username.');
+        e.fav = on === true;
+        done = true;
+        return null;
+      });
+      // (a deactivated account has no list to change: say so rather than pretend)
+      if (!done) throw new ApiError(409, 'deactivated', 'This account is deactivated. Reactivate it first.');
+    },
     /**
      * Delete the connection with one contact, and every message either way.
-     * The two accounts stay. The server keeps no record of connections, so
-     * nothing is asked of it but to close and empty the mailboxes the two
+     * The two accounts stay (a star on the contact goes with it).
+     * The server keeps no record of connections, so nothing is asked of it but to close and empty the mailboxes the two
      * share: that is also how the other side's device learns of it.
      * An AI agent talks only to whoever set it up, so deleting that
      * connection deletes the agent's account (only its owner can).
