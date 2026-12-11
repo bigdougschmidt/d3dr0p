@@ -19,7 +19,7 @@ const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
 const SENT_SCREEN_MS = 60 * 1000; // how long the "Message sent" confirmation stays before going back
 const MAX_CHARS = 1000;
-const PUBLIC_VIEWS = ['gate', 'enlist'];
+const PUBLIC_VIEWS = ['gate', 'enlist', 'out'];
 /** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
 const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
 const HOME_REFRESH_MS = 30 * 1000; // how often the home screen asks whether a message has arrived or been read
@@ -139,7 +139,8 @@ export function App() {
   // Nobody signed in to use it: forgotten by the same rule as a typed PIN, so it never waits for whoever comes next.
   useForgetful(() => { if (!sessionRef.current) setJoining(''); });
 
-  const lock = useCallback((reason = '') => {
+  // `after`: the screen to show once locked. Signing out by hand shows 'out'; every automatic lock shows the sign-in screen.
+  const lock = useCallback((reason = '', after = 'gate') => {
     const s = sessionRef.current;
     sessionRef.current = null; // anything still in flight sees the lock at once
     const dropId = openDropRef.current;
@@ -152,7 +153,7 @@ export function App() {
     setSession(null);
     setFlash(reason);
     setJoining('');
-    setView({ name: 'gate' });
+    setView({ name: after });
   }, []);
 
   // Auto-lock: idle too long, or the tab was in the background too long.
@@ -298,6 +299,7 @@ export function App() {
     case 'codes': screen = <Codes {...ctx} />; break;
     case 'tips': screen = <Tips {...ctx} />; break;
     case 'leave': screen = <Leave {...ctx} />; break;
+    case 'out': screen = <SignedOut onSignIn={() => go('gate')} />; break;
     case 'dormant':
       screen = (
         <Dormant
@@ -348,7 +350,7 @@ export function App() {
               )}
             </span>
           )}
-          <button type="button" class="btn btn-secondary btn-small" onClick={() => lock('Signed out.')}>Sign out</button>
+          <button type="button" class="btn btn-secondary btn-small" onClick={() => lock('', 'out')}>Sign out</button>
         </header>
       )}
       <main class="stage" key={view.name}>{screen}</main>
@@ -1047,6 +1049,38 @@ function Tips({ session, go }) {
         <li><strong>Guard your PIN.</strong> Nobody can reset it. If you forget it or lose your device, you need a new invitation, so keep it somewhere safe that is not this phone.</li>
       </ul>
       <Back go={go} />
+    </section>
+  );
+}
+
+/**
+ * Shown after signing out by hand. A website cannot erase browser history, so
+ * this says so and points to a private window. "Burn" swaps this page for the
+ * browser's own empty page (nothing is requested from anywhere).
+ */
+function SignedOut({ onSignIn }) {
+  return (
+    <section class="screen">
+      <div class="brand"><Logo /></div>
+      <h1 class="title">You are signed out</h1>
+      <p class="lede">Nothing is kept on this device.</p>
+      <div class="info">
+        <strong>Want no trace in your browser history?</strong>{' '}
+        Websites cannot erase history. Next time, open D3Dr0p in a private window: the browser then never writes the visit down, and closing the window clears the rest.
+        <More title="Open private window steps">
+          <ol class="points">
+            <li><strong>iPhone Safari:</strong> tap the tabs button, then Private.</li>
+            <li><strong>Android Chrome:</strong> menu, then New Incognito tab.</li>
+            <li><strong>Computer:</strong> Ctrl or Cmd + Shift + N (Chrome), Ctrl or Cmd + Shift + P (Firefox), Cmd + Shift + N (Safari).</li>
+            <li><strong>Already visited?</strong> Open History, find d3dr0p.vercel.app and remove it.</li>
+          </ol>
+        </More>
+      </div>
+      <div class="stack">
+        <Btn onClick={() => location.replace('about:blank')}>Burn</Btn>
+        <p class="hint">Burn replaces this page with an empty one. The line in your history stays.</p>
+        <Btn kind="secondary" onClick={onSignIn}>Sign in</Btn>
+      </div>
     </section>
   );
 }

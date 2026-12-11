@@ -363,7 +363,8 @@ try {
   assert.notEqual(newCode, oldCode, 'new keys, new security code');
   // sign out; the passphrase is dead, the PIN and Face ID sign in
   await click(chief.page, 'Sign out');
-  await chief.page.getByText('Signed out.').waitFor();
+  await chief.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  await click(chief.page, 'Sign in');
   await click(chief.page, 'Sign in with a passphrase instead');
   await field(chief.page, 'Username').fill('night-heron');
   await field(chief.page, 'Passphrase').fill(KEY.chief);
@@ -446,7 +447,8 @@ try {
   // account from before the server checked PINs was moved over at this
   // point; that older way of making keys is gone from the app.)
   await click(third.page, 'Sign out');
-  await third.page.getByText('Signed out.').waitFor();
+  await third.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  await click(third.page, 'Sign in');
   await field(third.page, 'PIN').fill('571307');
   await click(third.page, 'Sign in with Face ID');
   await third.page.getByText('Wrong PIN for grey-heron.').waitFor();
@@ -660,7 +662,8 @@ try {
   assert.equal(await asset.page.locator('.contact').count(), 0, 'gone from the list of the one it was connected with');
   // signing in again shows the same screen, and the way back
   await click(fourth.page, 'Sign out');
-  await fourth.page.getByText('Signed out.').waitFor();
+  await fourth.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  await click(fourth.page, 'Sign in');
   await field(fourth.page, 'PIN').fill(PIN.finch);
   await click(fourth.page, 'Sign in with Face ID');
   await fourth.page.getByRole('heading', { name: 'This account is deactivated' }).waitFor();
@@ -699,7 +702,8 @@ try {
   await click(asset.page, 'Done');
   await home(asset.page).waitFor();
   await click(asset.page, 'Sign out');
-  await asset.page.getByText('Signed out.').waitFor();
+  await asset.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  await click(asset.page, 'Sign in');
   await field(asset.page, 'PIN').fill(PIN.asset);
   await click(asset.page, 'Sign in with Face ID');
   await asset.page.getByText('Wrong PIN for velvet-otter.').waitFor();
@@ -766,7 +770,26 @@ try {
   }
   // signing out wipes the session
   await click(asset.page, 'Sign out');
-  await asset.page.getByText('Signed out.').waitFor();
+  await asset.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  // the screen says plainly that history cannot be erased, every time, and points to a private window
+  await asset.page.getByText('Websites cannot erase history.').waitFor();
+  await asset.page.getByText('open D3Dr0p in a private window').waitFor();
+  await asset.page.getByText('Open private window steps').click();
+  await asset.page.getByText('New Incognito tab').waitFor();
+  await snap(asset.page, '18-signed-out');
+  assert.equal(await asset.page.getByRole('button', { name: 'Burn', exact: true }).count(), 1);
+  assert.equal(await asset.page.getByRole('button', { name: 'Sign in', exact: true }).count(), 1);
+  assert.equal(await asset.page.getByRole('button', { name: 'Sign in again' }).count(), 0);
+  // Burn: the empty page replaces the app in this tab; no request goes anywhere
+  const burnRequests = [];
+  asset.page.on('request', (r) => burnRequests.push(r.url()));
+  await click(asset.page, 'Burn');
+  await asset.page.waitForURL('about:blank');
+  assert.deepEqual(burnRequests.filter((u) => !u.startsWith('about:') && !u.startsWith('data:')), [], 'Burn requests nothing');
+  await asset.page.goto(url);
+  await asset.page.getByRole('button', { name: 'Sign in with Face ID' }).waitFor();
+  // (that was a fresh start: the sign-in screen, not the signed-out screen)
+  assert.equal(await asset.page.getByText('You are signed out').count(), 0);
   assert.equal(await field(asset.page, 'PIN').inputValue(), '');
 
   // --- a link from before messages waited in the app says so, and is taken out of the address bar

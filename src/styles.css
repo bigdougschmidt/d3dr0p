@@ -155,6 +155,8 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 .more-body { display: flex; flex-direction: column; gap: 0.5rem; padding-bottom: 0.4rem; font-size: 0.875rem; color: var(--dim); }
 .more-body p { margin: 0; }
 .points strong { font-weight: 600; }
+.stack { display: flex; flex-direction: column; gap: 0.6rem; }
+.info .more { margin-top: 0.4rem; }
 .code { font-family: var(--mono); font-size: 0.875rem; }
 
 /* ---- contacts on the home screen ---- */
