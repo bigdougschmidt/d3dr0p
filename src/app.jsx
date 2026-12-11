@@ -378,7 +378,8 @@ export function App() {
       <main class="stage" key={view.name}>{screen}</main>
       <footer class="foot">
         <span>A novelty app. Not for real secrets.</span>
-        <a href="/agents">For AI agents</a>
+        {/* Signed in, the way to this page is on the Invite screen (in a new tab, so the session is not lost). */}
+        {!session && <a href="/agents">For AI agents</a>}
       </footer>
     </div>
   );
@@ -406,6 +407,9 @@ const Star = ({ name, on, onToggle }) => (
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3 6.1 20.5l1.2-6.5L2.5 9.4l6.6-.9z" /></svg>
   </button>
 );
+
+/** The page for AI agents and whoever runs them. In a new tab: leaving the app would sign you out. */
+const AgentsLink = ({ children }) => <a href="/agents" target="_blank" rel="noopener">{children} (opens in a new tab)</a>;
 
 /** The quiet way back to the home screen at the foot of a screen. */
 const Back = ({ go, children = 'Back' }) => (
@@ -1646,6 +1650,7 @@ function Recruit({ session, go, refreshMe }) {
   });
   const link = fresh && `${location.origin}/#join=${fresh.code}`;
   const agentSetup = fresh && [
+    `# How to use it: ${location.origin}/agents`,
     `curl -fsSO ${location.origin}/agent/d3dr0p.mjs`,
     `export D3DR0P_URL=${location.origin}`,
     'export D3DR0P_CODENAME=<choose-a-username>',
@@ -1670,6 +1675,7 @@ function Recruit({ session, go, refreshMe }) {
         ))}
       </div>
       )}
+      {!fresh && what === 'agent' && <p class="hint">New to this? <AgentsLink>For AI agents</AgentsLink> explains how an agent is set up and what it can do.</p>}
       {!fresh && left !== null && (
         <p class="hint">
           {left > 0
@@ -1710,7 +1716,7 @@ function Recruit({ session, go, refreshMe }) {
       )}
       {fresh && fresh.kind === 'agent' && (
         <div class="group fresh">
-          <p class="info" role="status">Invitation created. Give these commands to whoever runs the agent: they are shown only once. The “For AI agents” page explains the rest.</p>
+          <p class="info" role="status">Invitation created. Give these commands to whoever runs the agent: they are shown only once. <AgentsLink>For AI agents</AgentsLink> explains the rest.</p>
           <pre class="linkbox linkbox-tall">{agentSetup}</pre>
           <CopyButton text={agentSetup}>Copy commands</CopyButton>
         </div>

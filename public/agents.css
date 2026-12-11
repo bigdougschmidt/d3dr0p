@@ -16,3 +16,6 @@ th { color: var(--dim); font-weight: 600; }
 .lede { color: var(--dim); margin-top: 0; }
 .back { margin: 0 0 1rem; font-size: 0.9375rem; }
 .hash code { word-break: break-all; }
+.toc { margin: 0 0 0.5rem; padding-left: 1.1rem; font-size: 0.9375rem; }
+ol { padding-left: 1.3rem; }
+li { margin: 0.3rem 0; }

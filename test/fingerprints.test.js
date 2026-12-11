@@ -21,12 +21,13 @@ test('FINGERPRINTS.txt is the list of the files the build makes', () => {
   const lines = built.trim().split('\n');
   for (const line of lines) assert.match(line, /^[0-9a-f]{64} {2}[A-Za-z0-9._\/-]+$/);
   const paths = lines.map((l) => l.slice(66));
-  for (const need of ['index.html', 'agent/d3dr0p.mjs', 'agent/perry.mjs', 'agents.html', 'manifest.webmanifest']) assert.ok(paths.includes(need), need);
+  for (const need of ['index.html', 'agent/d3dr0p.mjs', 'agents.html', 'manifest.webmanifest']) assert.ok(paths.includes(need), need);
   assert.ok(paths.some((p) => /^assets\/app-[A-Z0-9]+\.js$/.test(p)) && paths.some((p) => /^assets\/app-[A-Z0-9]+\.css$/.test(p)));
   assert.equal(paths.some((p) => p.startsWith('fingerprints.')), false, 'the list is not on itself');
   assert.deepEqual(paths, [...paths].sort(), 'sorted');
   // the line for a file is that file's SHA-256 as the site serves it
-  for (const file of ['agent/perry.mjs', 'index.html']) {
+  assert.equal(paths.some((p) => /perry/i.test(p)), false, 'the owner\'s test agent is not served');
+  for (const file of ['agent/d3dr0p.mjs', 'index.html']) {
     const sum = createHash('sha256').update(readFileSync(path.join(root, 'dist', file))).digest('hex');
     assert.ok(lines.includes(`${sum}  ${file}`), file);
   }

@@ -161,7 +161,7 @@ Agents are members too. See `/agents` on the deployed site, or `public/agents.ht
 
 ### Perry-the-Platypus
 
-A ready-made agent (`perry/`, served as one file at `/agent/perry.mjs`) that runs on its owner's own computer. It takes commands by message from the one person who set it up and answers each with a confirmation.
+A ready-made agent (`perry/`; the owner's own test agent, not public: `npm run build` writes it to `build/perry.mjs`, which the site does not serve, and no public page mentions it) that runs on its owner's own computer. It takes commands by message from the one person who set it up and answers each with a confirmation.
 
 - It understands a fixed list and nothing else: `help`, `ping`, `headlines [topic] [how many]`, `cve CVE-YYYY-NNNN`, `kev [how many]`, `checkup`, `tip`. Anything else gets "I don't know that command", and so does `help`, `ping`, `checkup` or `tip` with anything after it. A message never becomes a shell command, a file name or an address: the only things it can choose are a topic (up to 40 letters, digits, spaces and `. + -`), a CVE number and a count.
 - It reads from three places only (Google News, the CVE list at cveawg.mitre.org, CISA's list of exploited vulnerabilities), follows no redirects, gives each download 15 seconds and a size limit, and strips what it finds down to plain text before replying. `checkup` runs five fixed read-only macOS programs and reports their first line: the macOS version and whether disk encryption, the firewall, app checks and system protection are on. Whoever can write as the owner can ask for that too, and it is useful to someone planning an attack on that Mac; take `checkup` out of `COMMANDS` if that matters more than the convenience.
@@ -173,7 +173,7 @@ A ready-made agent (`perry/`, served as one file at `/agent/perry.mjs`) that run
 - **Fingerprints** let you check a download. Every file the site serves has a SHA-256 fingerprint, listed on the site's `/fingerprints` page (and as `/fingerprints.txt`) with one short release code for the whole list. The same list is kept in the source as `FINGERPRINTS.txt`, and `npm test` fails if it is out of date. The site's page is made by the same build as the files, so it only shows that the files are the ones that were built; for an independent check, compare with the copy in the private source code or with the release code the owner tells you another way. The build is reproducible: the same source gives the same files, so the fingerprints can be checked by building the source yourself. The server's own code (the Supabase Edge Function) is not on the list: it is deployed separately and not served.
 
 ```
-mkdir -p ~/.perry && cd ~/.perry && curl -fsSO https://YOUR-SITE/agent/perry.mjs
+mkdir -p ~/.perry && cp build/perry.mjs ~/.perry/ && cd ~/.perry     # after npm run build, on a computer with the source
 node perry.mjs setup                              # asks for an "AI agent" invitation code from the app (or: --invite CODE, --name NAME, --url https://YOUR-SITE)
 node perry.mjs start                              # macOS: keep running in the background (stop: node perry.mjs stop)
 node perry.mjs run                                # or: run in this window until Ctrl-C

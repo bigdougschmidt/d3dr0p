@@ -8,7 +8,7 @@ import path from 'node:path';
 const OWN = new Set(['fingerprints.txt', 'fingerprints.html']);
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-/** [{ path, hash }] for every file under `dir`, by path ("agent/perry.mjs", "index.html", ...). */
+/** [{ path, hash }] for every file under `dir`, by path ("agent/d3dr0p.mjs", "index.html", ...). */
 export async function fingerprintsOf(dir) {
   const rows = [];
   const walk = async (sub) => {
@@ -71,8 +71,7 @@ ${sections}
 <p>The same list as plain text, for <code>shasum -a 256 -c</code>: <a href="/fingerprints.txt">fingerprints.txt</a>.</p>
 
 <h2>Check a download</h2>
-<pre><code>shasum -a 256 d3dr0p.mjs
-shasum -a 256 perry.mjs</code></pre>
+<pre><code>shasum -a 256 d3dr0p.mjs</code></pre>
 <p>Run it in the folder where you saved the file. The result must match the table above exactly. If it does not, do not run the file.</p>
 
 <h2>Where to compare</h2>

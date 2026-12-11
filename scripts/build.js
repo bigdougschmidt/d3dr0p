@@ -50,11 +50,12 @@ await build({
   logLevel: 'warning',
 });
 
-// 2b. Perry-the-Platypus, an agent that takes commands over D3Dr0p (served at /agent/perry.mjs)
+// 2b. Perry-the-Platypus, the owner's own test agent. Built into build/ (not served, not
+// committed): it is not public. Get the file to its computer by hand.
 await build({
   absWorkingDir: root,
   entryPoints: ['perry/perry.js'],
-  outfile: 'dist/agent/perry.mjs',
+  outfile: 'build/perry.mjs',
   bundle: true,
   format: 'esm',
   platform: 'node',
@@ -87,6 +88,6 @@ await writeFile(at('dist/fingerprints.html'), pageHtml(prints));
 const size = async (f) => `${((await readFile(at(f))).length / 1024).toFixed(1)} kB`;
 console.log(`web   ${js} (${await size(`dist${js}`)}), ${css} (${await size(`dist${css}`)})`);
 console.log(`sdk   dist/agent/d3dr0p.mjs (${await size('dist/agent/d3dr0p.mjs')})`);
-console.log(`perry dist/agent/perry.mjs (${await size('dist/agent/perry.mjs')})`);
+console.log(`perry build/perry.mjs (${await size('build/perry.mjs')}), not served`);
 console.log(`prints ${prints.length} files, release code ${releaseCode(listText(prints))}`);
 console.log(`edge  supabase/functions/api/index.ts (${await size('supabase/functions/api/index.ts')})`);

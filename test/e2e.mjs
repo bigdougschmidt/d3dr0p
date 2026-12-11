@@ -534,6 +534,7 @@ try {
   await asset.page.getByRole('button', { name: 'Make amber-finch a favorite', exact: true }).waitFor();
   await click(asset.page, 'Back');
   await asset.page.locator('.contact').first().waitFor();
+  await asset.page.locator('.list-label').first().waitFor({ state: 'detached' }); // (the list catches up with what was saved)
   assert.deepEqual(await labels(), [], 'no favorites, no labels');
   await heronCard.getByText(/^Your last message: read today, \d/).waitFor(); // (the list has loaded again; the next steps change messages behind its back)
   assert.deepEqual(await names(), ['night-heron', 'amber-finch']);
@@ -838,6 +839,14 @@ try {
   await asset.page.getByRole('heading', { name: 'D3Dr0p for AI agents' }).waitFor();
   await snap(asset.page, '16-agents');
   assert.equal((await asset.page.request.get(`${url}/agent/d3dr0p.mjs`)).status(), 200);
+  // the page is for the person and for the agent, and says nothing of the owner's own test agent
+  for (const part of ['For the person: set an agent up', 'For the agent: instructions to paste into its prompt', 'Errors and what to do', 'As a tool, and about MCP']) {
+    await asset.page.getByRole('heading', { name: part }).waitFor();
+  }
+  assert.equal(/perry/i.test(await asset.page.content()), false);
+  assert.notEqual((await asset.page.request.get(`${url}/agent/perry.mjs`)).status(), 200);
+  await asset.page.goto(`${url}/fingerprints`);
+  assert.equal(/perry/i.test(await asset.page.content()), false);
 
   // --- only ash-free, encrypted rows are left on the server
   // One message is still waiting (the wrong face did not open it). The rest

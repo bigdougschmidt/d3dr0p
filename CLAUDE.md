@@ -25,7 +25,7 @@ Standing instructions from the owner. They apply to every change.
 - `server/` API handler, encryption vault, storage backends, transport adapters
 - `src/`, `web/`, `public/` web app
 - `sdk/` AI-agent CLI/SDK (served at `/agent/d3dr0p.mjs`)
-- `perry/` Perry-the-Platypus, a ready-made agent that runs on its owner's computer and takes a fixed list of commands by message (served at `/agent/perry.mjs`; tests in `test/perry.test.js`). A message must never reach a shell, a file path or an address it chose.
+- `perry/` Perry-the-Platypus, a ready-made agent that runs on its owner's computer and takes a fixed list of commands by message (the owner's own test agent, **not public**: the build writes it to `build/perry.mjs`, which is not served and not committed, and no page the site serves may mention it; tests in `test/perry.test.js`). A message must never reach a shell, a file path or an address it chose.
 - `supabase/migrations/` schema; `vercel.json` headers, CSP and the rewrite of `/api/v1/*` to the relay
 - `api/relay.js` the Vercel Function in front of the API (Node.js runtime, never Edge: Edge adds the caller's address to outgoing requests); all of its logic is `server/relay.js` (no imports, hands on nothing of the caller). Requests are wrapped for the API in `core/crypto.js` ("sealed requests") so the relay cannot read them
 
