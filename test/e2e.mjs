@@ -75,9 +75,22 @@ const putAway = (page) => page.evaluate(() => {
   Date.now = realNow;
 });
 const CODE = /^([0-9A-F]{4} ){3}[0-9A-F]{4}$/;
-/** Security codes sit in a closed "Security codes" section on the home screen; read them without opening it. */
-const codeOf = async (page) => { const code = (await page.locator('.code-mine').textContent()).trim(); assert.match(code, CODE); return code; };
 const home = (page) => page.getByRole('heading', { name: 'Messages', exact: true });
+/** The menu under the username: open it and choose an item. */
+const accountMenu = (page) => page.getByRole('navigation', { name: 'Account' });
+const menu = async (page, item) => {
+  await page.getByRole('button', { name: /^Account options for / }).click();
+  await accountMenu(page).getByRole('button', { name: item, exact: true }).click();
+};
+/** Security codes have a screen of their own, under the username menu; read yours and come back. */
+const codeOf = async (page) => {
+  await menu(page, 'Security codes');
+  const code = (await page.locator('.code-mine').textContent()).trim();
+  assert.match(code, CODE);
+  await click(page, 'Back');
+  await home(page).waitFor();
+  return code;
+};
 /** Home screen: the row for a message waiting to be read, by who sent it. Tapping it opens the message. */
 const waitingFrom = (page, name) => page.getByRole('button', { name: new RegExp(`^Read the message from ${name}, sent today, \\d`) });
 /** A link the way a message used to travel, before messages waited in the app. */
@@ -136,19 +149,23 @@ try {
 
   // --- chief invites a contact
   await click(chief.page, 'Invite someone');
-  await chief.page.getByRole('radio', { name: /^Human contact/ }).getByText('Someone new can bring in three new people of their own.').waitFor();
+  await chief.page.getByRole('radio', { name: /^Human/ }).getByText('Someone new can bring in three new people of their own.').waitFor();
   await chief.page.getByRole('radio', { name: /^AI agent/ }).waitFor();
   // a hint for the inviter alone, to remember later who this username belongs to
-  await field(chief.page, 'Who is this for? (optional)').fill('gym buddy');
+  const description = field(chief.page, 'Description (not required)');
+  assert.match(await description.getAttribute('placeholder'), /^A hint for you alone, shown next to their username once they join, so you remember who is who\. Don't use real names for absolute secrecy\.$/);
+  assert.equal(await chief.page.getByText('A hint for you alone').count(), 0, 'it is inside the field, not under it');
+  await description.fill('gym buddy');
+  assert.equal(await description.inputValue(), 'gym buddy');
   await click(chief.page, 'Create invitation');
-  await chief.page.locator('.person', { hasText: 'Human contact: gym buddy' }).waitFor();
+  await chief.page.locator('.person', { hasText: 'Human: gym buddy' }).waitFor();
   await chief.page.locator('.person', { hasText: 'expires in 24 hours' }).waitFor();
   const link = await linkShown(chief.page);
   assert.match(link, /#join=[A-Za-z0-9_-]{46}$/);
   // one tap makes one invitation: the form steps aside while the link is on screen
   assert.equal(await chief.page.getByRole('button', { name: 'Create invitation', exact: true }).count(), 0);
   assert.equal(await chief.page.getByRole('radio').count(), 0);
-  assert.equal(await field(chief.page, 'Who is this for? (optional)').count(), 0);
+  assert.equal(await field(chief.page, 'Description (not required)').count(), 0);
   await snap(chief.page, '05a-invitation-made');
   // (a double tap: the second tap lands on the form that has just come back, and must do nothing)
   await chief.page.getByRole('button', { name: 'Create another invitation' }).dblclick();
@@ -156,7 +173,7 @@ try {
   await chief.page.waitForTimeout(900);
   assert.equal(await chief.page.locator('.linkbox').count(), 0, 'the link is shown only once');
   assert.equal(await chief.page.locator('.person').count(), 1, 'asking for the form again makes nothing new');
-  assert.equal(await chief.page.getByRole('radio', { name: /^Human contact/ }).getAttribute('aria-checked'), 'true', 'and does not change who the invitation is for');
+  assert.equal(await chief.page.getByRole('radio', { name: /^Human/ }).getAttribute('aria-checked'), 'true', 'and does not change who the invitation is for');
   await snap(chief.page, '05-recruit');
 
   // --- the recruit enlists with Face ID and a PIN: nothing long to remember
@@ -181,14 +198,39 @@ try {
   await asset.page.getByRole('heading', { name: 'Messages' }).waitFor();
   // each side computes the other's security code itself; they must agree
   const assetCode = await codeOf(asset.page);
-  await asset.page.getByText('Security codes').click(); // the section opens and shows them
+  await menu(asset.page, 'Security codes');
+  await asset.page.getByRole('heading', { name: 'Security codes', exact: true }).waitFor();
   await asset.page.locator('.code-mine').waitFor();
   await snap(asset.page, '05c-security-codes');
+  await click(asset.page, 'Back');
+  await home(asset.page).waitFor();
+  // the menu under the username holds the account's pages, in this order, and Deactivate sits below a separator
+  await asset.page.getByRole('button', { name: /^Account options for / }).click();
+  assert.deepEqual(await accountMenu(asset.page).getByRole('button').allInnerTexts(),
+    ['Invite', 'Manage contacts', 'Change PIN', 'Security codes', 'Pro Tips', 'Deactivate account']);
+  assert.equal(await accountMenu(asset.page).locator('hr').count(), 1);
+  await snap(asset.page, '05d-account-menu');
+  await asset.page.keyboard.press('Escape');
+  await accountMenu(asset.page).waitFor({ state: 'detached' });
+  // nothing of the account's pages is left on the Messages screen, nor the reading rules
+  for (const gone of ['Manage contacts', 'Change PIN', 'Security codes']) assert.equal(await asset.page.getByRole('button', { name: gone, exact: true }).count(), 0, gone);
+  assert.equal(await asset.page.getByText('you have 10 minutes to read it').count(), 0);
+  // Pro Tips: five tips, and Back returns to Messages
+  await menu(asset.page, 'Pro Tips');
+  await asset.page.getByRole('heading', { name: 'Pro Tips', exact: true }).waitFor();
+  assert.equal(await asset.page.locator('.points li').count(), 5);
+  await asset.page.getByText('you have 10 minutes to read it').waitFor();
+  await asset.page.getByText('asks for Face ID before it opens').waitFor();
+  await snap(asset.page, '05e-pro-tips');
+  await click(asset.page, 'Back');
+  await home(asset.page).waitFor();
 
   // --- chief writes a message
   await click(chief.page, 'Back');
   await chief.page.getByRole('button', { name: 'New message to velvet-otter' }).waitFor();
+  await menu(chief.page, 'Security codes');
   assert.equal((await chief.page.locator('.code-theirs').textContent()).trim(), assetCode, 'security codes match across devices');
+  await click(chief.page, 'Back');
   await snap(chief.page, '06-home');
   await writeTo(chief.page, 'velvet-otter');
   const secret = 'Meet at the old boathouse, 9pm.\nBring the blue folder — and tell no one.';
@@ -234,7 +276,7 @@ try {
   assert.equal(await asset.page.getByText('boathouse').count(), 0, 'the list says who and when, never what');
   await snap(asset.page, '09b-home-waiting');
   // being signed in is not enough to read: each message asks for Face ID first (the emulated face is the right one here)
-  await asset.page.getByText('Each message asks for Face ID before it opens.').waitFor();
+  assert.equal(await asset.page.getByText('Each message asks for').count(), 0, 'that rule is on the Pro Tips page, not here');
   await waitingFrom(asset.page, 'night-heron').click();
   await asset.page.locator('.from', { hasText: 'night-heron' }).waitFor();
   assert.equal(await asset.page.locator('.message').innerText(), secret);
@@ -275,7 +317,12 @@ try {
   await putAway(chief.page); // (picking the phone up again refreshes the screen)
   await waitingFrom(chief.page, 'velvet-otter').waitFor();
   // (the chief still signs in with a passphrase: there is no passkey to glance at, and the sign-in stands)
+  // (so the Pro Tips page does not say it either)
+  await menu(chief.page, 'Pro Tips');
+  await chief.page.getByText('Once you open one you have 10 minutes to read it.').waitFor();
   assert.equal(await chief.page.getByText('Each message asks for').count(), 0);
+  await click(chief.page, 'Back');
+  await waitingFrom(chief.page, 'velvet-otter').waitFor();
   await snap(chief.page, '13b-waiting');
   await waitingFrom(chief.page, 'velvet-otter').click();
   await chief.page.getByText('Understood. Blue folder, 9pm.').waitFor();
@@ -297,7 +344,7 @@ try {
   await click(chief.page, 'Done');
   await waitingFrom(chief.page, 'velvet-otter').waitFor(); // it is on the chief's list, unread
   const oldCode = await codeOf(chief.page);
-  await click(chief.page, 'Switch to Face ID and a PIN');
+  await menu(chief.page, 'Switch to Face ID and a PIN');
   await field(chief.page, 'New PIN').fill(PIN.chief);
   await field(chief.page, 'Repeat new PIN').fill(PIN.chief);
   // being signed in is not enough to change the keys: the passphrase is asked for one last time
@@ -310,7 +357,7 @@ try {
   await chief.page.getByText('One unread message was deleted').waitFor();
   await snap(chief.page, '15c-switched');
   await click(chief.page, 'Done');
-  await chief.page.getByText('Change PIN').waitFor();
+  await home(chief.page).waitFor();
   assert.equal(await chief.page.locator('.waiting').count(), 0, 'the message sealed for the old keys is gone from the list');
   const newCode = await codeOf(chief.page);
   assert.notEqual(newCode, oldCode, 'new keys, new security code');
@@ -342,7 +389,9 @@ try {
   await click(asset.page, 'Send message');
   await asset.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(asset.page, 'Done');
+  await menu(asset.page, 'Security codes');
   await asset.page.locator('.code-theirs', { hasText: newCode }).waitFor({ state: 'attached' });
+  await click(asset.page, 'Back');
   await putAway(chief.page);
   await waitingFrom(chief.page, 'velvet-otter').click();
   await chief.page.getByText('New keys, same boathouse.').waitFor();
@@ -351,8 +400,8 @@ try {
 
   // --- the chief invites an organizer: someone with an account and contacts of their own
   await click(chief.page, 'Done');
-  await click(chief.page, 'Invite');
-  await chief.page.getByRole('radio', { name: /^Organizer/ }).click();
+  await menu(chief.page, 'Invite');
+  await chief.page.getByRole('radio', { name: /^Host/ }).click();
   await click(chief.page, 'Create invitation');
   const handlerLink = await linkShown(chief.page);
   await snap(chief.page, '15e-invite-organizer');
@@ -377,8 +426,8 @@ try {
   await field(third.page, 'Repeat PIN').fill(PIN.organizer);
   await withFaceId(third.page, 'Create account', third.page.getByRole('heading', { name: 'Welcome' }));
   await click(third.page, 'Invite someone');
-  await third.page.getByText('You can bring in 3 more new people or AI agents').waitFor();
-  assert.equal(await third.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'organizers invite contacts, not organizers');
+  await third.page.getByText('3 of 3 places left for new people or AI agents.').waitFor();
+  assert.equal(await third.page.getByRole('radio', { name: /^Host/ }).count(), 0, 'hosts invite contacts, not hosts');
   await click(third.page, 'Create invitation');
   await third.page.getByText('You can bring in 2 more new people or AI agents').waitFor();
   assert.match(await linkShown(third.page), /#join=[A-Za-z0-9_-]{46}$/);
@@ -387,8 +436,8 @@ try {
   assert.equal(await chief.page.getByRole('button', { name: /Remove/ }).count(), 0);
   await click(chief.page, 'Back');
   assert.equal(await chief.page.getByRole('button', { name: /grey-heron/ }).count(), 0);
-  await click(chief.page, 'Manage contacts');
-  await chief.page.getByRole('heading', { name: 'Organizers you appointed' }).waitFor();
+  await menu(chief.page, 'Manage contacts');
+  await chief.page.getByRole('heading', { name: 'Hosts you appointed' }).waitFor();
   await chief.page.locator('.person', { hasText: 'grey-heron' }).waitFor();
   await snap(chief.page, '15g-contacts-admin');
   await click(chief.page, 'Back');
@@ -407,9 +456,9 @@ try {
   assert.equal(await third.page.getByText('Update PIN protection').count(), 0);
 
   // --- a contact invites someone of their own, and then has two people to tell apart
-  await click(asset.page, 'Invite');
-  await asset.page.getByText('You can bring in 3 more new people or AI agents').waitFor();
-  assert.equal(await asset.page.getByRole('radio', { name: /^Organizer/ }).count(), 0, 'only the admin invites organizers');
+  await menu(asset.page, 'Invite');
+  await asset.page.getByText('3 of 3 places left for new people or AI agents.').waitFor();
+  assert.equal(await asset.page.getByRole('radio', { name: /^Host/ }).count(), 0, 'only the admin invites hosts');
   assert.equal(await asset.page.locator('.person').count(), 0, 'the person who invited you is not yours to remove');
   await click(asset.page, 'Create invitation');
   const finchLink = await linkShown(asset.page);
@@ -449,7 +498,7 @@ try {
   const heronCard = asset.page.locator('.contact', { hasText: 'night-heron' });
   const finchCard = asset.page.locator('.contact', { hasText: 'amber-finch' });
   const sentTimes = async (card) => Promise.all((await card.locator('.waiting-open').all()).map((b) => b.getAttribute('aria-label')));
-  assert.equal(await asset.page.getByRole('heading', { name: /Waiting for you|Your contacts/ }).count(), 0);
+  assert.equal(await asset.page.getByRole('heading', { name: /Waiting for you|Manage Contacts/ }).count(), 0);
   assert.deepEqual(await asset.page.locator('.contact .contact-name').allInnerTexts(), ['night-heron', 'amber-finch']);
   assert.equal(await heronCard.locator('.waiting').count(), 4);
   assert.equal(await finchCard.locator('.waiting').count(), 1);
@@ -541,8 +590,8 @@ try {
   assert.equal(await asset.page.locator('.waiting').count(), 0);
   assert.equal(await asset.page.locator('.info').count(), 0);
   // --- deleting a connection: either of the two can, from "Manage contacts". Both accounts stay.
-  await click(asset.page, 'Manage contacts');
-  await asset.page.getByRole('heading', { name: 'Your contacts' }).waitFor();
+  await menu(asset.page, 'Manage contacts');
+  await asset.page.getByRole('heading', { name: 'Manage Contacts' }).waitFor();
   assert.equal(await asset.page.locator('.person').count(), 2);
   await asset.page.locator('.person', { hasText: 'amber-finch' }).getByText('Invited by you').waitFor();
   await asset.page.getByRole('button', { name: 'Delete connection: amber-finch' }).click();
@@ -563,8 +612,8 @@ try {
   assert.equal(await fourth.page.locator('.waiting').count(), 0);
 
   // --- connecting again: one sends the other an invitation; the one who has an account signs in with it
-  await click(asset.page, 'Invite');
-  await asset.page.getByText('You can bring in 2 more new people or AI agents').waitFor();
+  await menu(asset.page, 'Invite');
+  await asset.page.getByText('2 of 3 places left for new people or AI agents.').waitFor();
   await click(asset.page, 'Create invitation');
   const againLink = await linkShown(asset.page);
   await click(asset.page, 'Back');
@@ -620,7 +669,7 @@ try {
   await fourth.page.getByText('Your account is active again.').waitFor();
   assert.equal(await asset.page.locator('.contact').count(), 0, 'earlier connections do not come back by themselves');
   // an invitation opened while signed in goes straight to the question, and connects nobody until it is answered
-  await click(asset.page, 'Invite');
+  await menu(asset.page, 'Invite');
   await click(asset.page, 'Create invitation');
   const thirdLink = await linkShown(asset.page);
   await click(asset.page, 'Back');
@@ -637,7 +686,7 @@ try {
 
   // --- the asset changes PIN: old PIN dead, new PIN works, same passkey
   await home(asset.page).waitFor();
-  await click(asset.page, 'Change PIN');
+  await menu(asset.page, 'Change PIN');
   await field(asset.page, 'New PIN').fill(PIN.assetNew);
   await field(asset.page, 'Repeat new PIN').fill(PIN.assetNew);
   await field(asset.page, 'Current PIN').fill('482916');
@@ -659,7 +708,7 @@ try {
   await home(asset.page).waitFor();
 
   // --- once signed in, three wrong PINs sign you out; the next guess is the server's to count
-  await click(asset.page, 'Change PIN');
+  await menu(asset.page, 'Change PIN');
   await field(asset.page, 'New PIN').fill('Zebra9911q');
   await field(asset.page, 'Repeat new PIN').fill('Zebra9911q');
   for (const guess of ['482916', '482917']) {

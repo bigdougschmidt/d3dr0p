@@ -194,6 +194,16 @@ export function App() {
   }, [session, lock]);
 
   useEffect(() => { scrollTo(0, 0); setMenu(false); }, [view.name]);
+  // The menu under the username closes when anything else is touched, or with Escape.
+  useEffect(() => {
+    if (!menu) return undefined;
+    const close = (e) => {
+      if (e.type === 'keydown' ? e.key === 'Escape' : !e.target.closest?.('.bar-account')) setMenu(false);
+    };
+    document.addEventListener('keydown', close);
+    document.addEventListener('pointerdown', close);
+    return () => { document.removeEventListener('keydown', close); document.removeEventListener('pointerdown', close); };
+  }, [menu]);
 
   // A link tapped while the app is already open in this tab.
   useEffect(() => {
@@ -258,6 +268,7 @@ export function App() {
     if (!alive() && !PUBLIC_VIEWS.includes(name)) return;
     setView({ name, ...extra });
   };
+  const pick = (name) => { setMenu(false); go(name); };
   const scrubReveal = () => setView((v) => (v.name === 'revealed' ? { ...v, drop: { ...v.drop, plaintext: '' } } : v));
   /** A message has just been opened: it is no longer waiting, whatever the last answer from the server said. */
   const markRead = (dropId) => setSession((s) => (s
@@ -284,6 +295,8 @@ export function App() {
     case 'home': screen = <Home {...ctx} note={view.note} />; break;
     case 'connect': screen = <Connect key={view.invite} {...ctx} invite={view.invite} />; break;
     case 'contacts': screen = <Contacts {...ctx} />; break;
+    case 'codes': screen = <Codes {...ctx} />; break;
+    case 'tips': screen = <Tips {...ctx} />; break;
     case 'leave': screen = <Leave {...ctx} />; break;
     case 'dormant':
       screen = (
@@ -317,9 +330,21 @@ export function App() {
                 <Avatar name={session.me.codename} size={26} /><span>{session.me.codename}</span>
               </button>
               {menu && (
-                <span class="bar-menu">
-                  <button type="button" class="link" onClick={() => { setMenu(false); go('leave'); }}>Deactivate account</button>
-                </span>
+                <nav class="bar-menu" aria-label="Account">
+                  {recruits(session.me) && <button type="button" class="link" onClick={() => pick('recruit')}>Invite</button>}
+                  {(session.me.contacts.length > 0 || (session.me.members ?? []).length > 0) && (
+                    <button type="button" class="link" onClick={() => pick('contacts')}>Manage contacts</button>
+                  )}
+                  {(session.passkey || passkeysAvailable()) && (
+                    <button type="button" class="link" onClick={() => pick('keys')}>
+                      {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
+                    </button>
+                  )}
+                  {session.me.contacts.length > 0 && <button type="button" class="link" onClick={() => pick('codes')}>Security codes</button>}
+                  <button type="button" class="link" onClick={() => pick('tips')}>Pro Tips</button>
+                  <hr class="bar-menu-sep" />
+                  <button type="button" class="link" onClick={() => pick('leave')}>Deactivate account</button>
+                </nav>
               )}
             </span>
           )}
@@ -336,6 +361,14 @@ export function App() {
 }
 
 // ---------------------------------------------------------------------------
+
+/** A short label that opens the longer explanation: what a screen needs to say, said once, out of the way. */
+const More = ({ title, children }) => (
+  <details class="more">
+    <summary>{title}</summary>
+    <div class="more-body">{children}</div>
+  </details>
+);
 
 /** The quiet way back to the home screen at the foot of a screen. */
 const Back = ({ go, children = 'Back' }) => (
@@ -665,10 +698,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
         <>
           <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} hint={PIN_HINT} />
           <Field label="Repeat PIN" value={pinAgain} onInput={setPinAgain} masked maxLength={MAX_PIN + 4} onEnter={withPasskey} />
-          <p class="hint">
-            You will sign in with this PIN and {UNLOCK}. Nobody can reset it for you: if you forget the PIN or
-            lose this device, you will need a new invitation.
-          </p>
+          <p class="hint">You sign in with this PIN and {UNLOCK}. Nobody can reset it: if you forget it or lose this device, you need a new invitation.</p>
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!invite || !codename || !pin || !pinAgain} onClick={withPasskey}>
             {confirm ? `Confirm with ${UNLOCK}` : 'Create account'}
@@ -689,10 +719,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
             <span style={{ width: `${Math.min(100, (len / MIN_PASSPHRASE) * 100)}%` }} />
           </div>
           <Field label="Repeat passphrase" value={again} onInput={setAgain} masked maxLength={2000} action={<PasteButton onPaste={setAgain} />} />
-          <p class="hint">
-            Use a long sentence only you would think of. Nobody can reset it for you: if you forget it, you will
-            need a new invitation.
-          </p>
+          <p class="hint">Use a long sentence only you would think of. Nobody can reset it: if you forget it, you need a new invitation.</p>
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!invite || !codename || !key || !again} onClick={withPassphrase}>Create account</Btn>
         </>
@@ -905,21 +932,14 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
       ))}
     </div>
   );
-  const howToRead = waiting.length > 0 && (
-    <p class="hint">
-      {session.passkey ? `Each message asks for ${UNLOCK} before it opens. ` : ''}
-      Once you open a message you have 10 minutes to read it. Then it is deleted for good.
-    </p>
-  );
-
   return (
     <section class="screen">
       <h1 class="title">{has ? 'Messages' : 'Welcome'}</h1>
       {!has && (
         <p class="lede">
           {inviter
-            ? 'Invite the person you want to message. They get a link by text and are ready in about a minute. Or open an invitation someone sent you and choose “I already have an account”.'
-            : 'You have no contacts right now. Ask someone on D3Dr0p to send you an invitation, open it, and choose “I already have an account”.'}
+            ? 'Invite someone to start messaging. Or open an invitation you were sent and choose “I already have an account”.'
+            : 'No contacts yet. Open an invitation you were sent and choose “I already have an account”.'}
         </p>
       )}
       {note && <p class="info" role="status">{note}</p>}
@@ -936,7 +956,6 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
             </div>
           </div>
           {letters(only.codename, onlyNew)}
-          {howToRead}
           <Btn kind={onlyNew.length > 0 ? 'secondary' : 'primary'} onClick={() => go('compose', { to: only.codename })}>
             {`New message to ${only.codename}`}
           </Btn>
@@ -983,43 +1002,51 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, note
             })}
             {shown.length === 0 && <p class="hint contact-none">No contact with that name.</p>}
           </div>
-          {howToRead}
         </div>
       )}
-      {inviter && (has
-        ? <Btn kind="secondary" onClick={() => go('recruit')}>Invite</Btn>
-        : <Btn onClick={() => go('recruit')}>Invite someone</Btn>)}
-      <div class="links">
-        {(has || (me.members ?? []).length > 0) && (
-          <button type="button" class="link link-row" onClick={() => go('contacts')}>Manage contacts</button>
-        )}
-        {(session.passkey || passkeysAvailable()) && (
-          <button type="button" class="link link-row" onClick={() => go('keys')}>
-            {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
-          </button>
-        )}
-      </div>
-      {has && (
-        <details class="codes">
-          <summary>Security codes</summary>
-          <p class="hint">
-            To be sure nobody is in the middle, compare these with each contact in person or on a call. Both of
-            you should see the same code next to each name.
-          </p>
-          {me.contacts.some((c) => c.kem_pub == null) && (
-            <p class="hint">
-              A code marked “will change” belongs to someone who has not opened D3Dr0p since its encryption was
-              strengthened. Compare it after they have signed in.
-            </p>
-          )}
-          <dl class="rows">
-            <div class="row"><dt>You</dt><dd class="code code-mine">{me.fingerprint}</dd></div>
-            {me.contacts.map((c) => (
-              <div class="row" key={c.codename}><dt>{c.codename}</dt><dd class="code code-theirs">{c.fingerprint}{c.kem_pub == null ? ' (will change)' : ''}</dd></div>
-            ))}
-          </dl>
-        </details>
+      {inviter && !has && <Btn onClick={() => go('recruit')}>Invite someone</Btn>}
+    </section>
+  );
+}
+
+/** Security codes: what each contact should see next to your name, and you next to theirs. */
+function Codes({ session, go }) {
+  const { me } = session;
+  return (
+    <section class="screen">
+      <h1 class="title">Security codes</h1>
+      <p class="lede">Compare these with each contact in person or on a call. You should both see the same code next to each name.</p>
+      <dl class="rows">
+        <div class="row"><dt>You</dt><dd class="code code-mine">{me.fingerprint}</dd></div>
+        {me.contacts.map((c) => (
+          <div class="row" key={c.codename}><dt>{c.codename}</dt><dd class="code code-theirs">{c.fingerprint}{c.kem_pub == null ? ' (will change)' : ''}</dd></div>
+        ))}
+      </dl>
+      {me.contacts.some((c) => c.kem_pub == null) && (
+        <p class="hint">“Will change” means that person has not opened D3Dr0p since its encryption was strengthened. Compare after they sign in.</p>
       )}
+      <Back go={go} />
+    </section>
+  );
+}
+
+/** Pro Tips: how to get the most out of D3Dr0p. */
+function Tips({ session, go }) {
+  return (
+    <section class="screen">
+      <h1 class="title">Pro Tips</h1>
+      <ul class="points">
+        <li>
+          <strong>Read when you are ready.</strong>{' '}
+          {session.passkey ? `Each message asks for ${UNLOCK} before it opens. ` : ''}
+          Once you open one you have 10 minutes to read it. Then it is deleted for good.
+        </li>
+        <li><strong>Compare security codes once.</strong> Do it in person or on a call (Security codes in the menu). If a contact’s code changes later, ask them why before you send anything.</li>
+        <li><strong>Let messages expire.</strong> Pick a short lifetime when you write: a message nobody has read disappears by itself.</li>
+        <li><strong>Keep names made up.</strong> Choose a username and descriptions that mean something only to you. Real names defeat the point.</li>
+        <li><strong>Guard your PIN.</strong> Nobody can reset it. If you forget it or lose your device, you need a new invitation, so keep it somewhere safe that is not this phone.</li>
+      </ul>
+      <Back go={go} />
     </section>
   );
 }
@@ -1048,7 +1075,7 @@ function Compose({ session, go, alive, refreshMe, to, banner }) {
         let now = null;
         try { now = (await refreshMe()).contacts.find((c) => c.codename === contact.codename); } catch { /* keep the first error */ }
         if (e.code === 'contact_needs_update' && now?.kem_pub != null) {
-          throw new Error(`${contact.codename} has signed in since, and their security code has changed. Compare codes with them (Security codes, on the home screen), then send again.`);
+          throw new Error(`${contact.codename} has signed in since, and their security code has changed. Compare codes with them (Security codes, in the menu under your username), then send again.`);
         }
       }
       throw e;
@@ -1364,7 +1391,7 @@ function Contacts({ session, go, refreshMe, alive }) {
       } finally {
         if (alive(identity)) {
           setDone(organizer
-            ? `${c.codename} is off your list of organizers.`
+            ? `${c.codename} is off your list of hosts.`
             : c.kind === 'agent' ? `${c.codename} was deleted.` : `Your connection with ${c.codename} is deleted.`);
         }
       }
@@ -1408,7 +1435,7 @@ function Contacts({ session, go, refreshMe, alive }) {
   const organizers = me.role === 'admin' ? (me.members ?? []) : [];
   return (
     <section class="screen">
-      <h1 class="title">Your contacts</h1>
+      <h1 class="title">Manage Contacts</h1>
       <Notice>{error}</Notice>
       {done && <p class="info" role="status">{done}</p>}
       {me.contacts.length > 0
@@ -1416,9 +1443,9 @@ function Contacts({ session, go, refreshMe, alive }) {
         : <p class="lede">You have no contacts right now.</p>}
       {organizers.length > 0 && (
         <div class="group">
-          <h2 class="section">Organizers you appointed</h2>
+          <h2 class="section">Hosts you appointed</h2>
           <div class="people">{organizers.map((m) => row(m, true))}</div>
-          <p class="hint">You cannot message an organizer or see who they invite.</p>
+          <p class="hint">You are not connected to a host and cannot see who they invite.</p>
         </div>
       )}
       <Back go={go} />
@@ -1497,9 +1524,9 @@ function Dormant({ session, refreshMe, alive, onBack }) {
 }
 
 const INVITE_KINDS = {
-  person: ['Human contact', 'The two of you can securely message each other. Someone new can bring in three new people of their own.'],
+  person: ['Human', 'The two of you can securely message each other. Someone new can bring in three new people of their own.'],
   agent: ['AI agent', 'A program you can message. Whoever runs it sets it up.'],
-  handler: ['Organizer', 'Gets an account of their own and can bring in up to three new people. You cannot message them or see who they invite.'],
+  handler: ['Host', 'Gets an account of their own and can bring in up to three new people. You are not connected to them and cannot see who they invite.'],
 };
 
 function Recruit({ session, go, refreshMe }) {
@@ -1541,7 +1568,7 @@ function Recruit({ session, go, refreshMe }) {
   return (
     <section class="screen">
       <h1 class="title">Invite</h1>
-      <p class="lede">An invitation is a link that works once and expires after 24 hours. It works for someone new, and for someone who already has an account.</p>
+      <p class="lede">A link that works once and expires after 24 hours.</p>
       {/* once an invitation is made, the form steps aside: one tap makes one invitation */}
       {!fresh && (
       <div class="choices" role="radiogroup" aria-label="Who the invitation is for">
@@ -1556,17 +1583,25 @@ function Recruit({ session, go, refreshMe }) {
       {!fresh && left !== null && (
         <p class="hint">
           {left > 0
-            ? `You can bring in ${left} more new ${left === 1 ? 'person or AI agent' : 'people or AI agents'} (${me.circle.max} in total). An invitation gives its place back if it expires, is cancelled, or is used by someone who already has an account.`
-            : `You have brought in ${me.circle.max} new people or AI agents, which is all one account can (open invitations count; deleting an AI agent you set up gives its place back). You can still invite someone who already has an account.`}
+            ? `${left} of ${me.circle.max} places left for new people or AI agents.`
+            : 'No places left for new people or AI agents. You can still invite someone who already has an account.'}
         </p>
       )}
       {!fresh && (
+        <More title="How invitations work">
+          <p>An invitation works for someone new, and for someone who already has an account.</p>
+          <p>Open invitations count as places. A place comes back if the invitation expires, is cancelled, or is used by someone who already has an account. Deleting an AI agent you set up gives its place back too.</p>
+        </More>
+      )}
+      {!fresh && (
         <Field
-          label="Who is this for? (optional)"
+          label="Description (not required)"
           value={label}
           onInput={setLabel}
           maxLength={40}
-          hint="A hint for you alone, shown next to their username once they join, so you remember who is who. Don't use real names."
+          multiline
+          rows={4}
+          placeholder="A hint for you alone, shown next to their username once they join, so you remember who is who. Don't use real names for absolute secrecy."
         />
       )}
       <Notice>{error}</Notice>
@@ -1610,7 +1645,7 @@ function Recruit({ session, go, refreshMe }) {
           <div class="people">
             {pending.map((i) => (
               <div class="person" key={i.id}>
-                <span>{i.grant === 'handler' ? 'Organizer' : i.kind === 'agent' ? 'AI agent' : i.only === 'member' ? 'Someone with an account' : 'Human contact'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
+                <span>{i.grant === 'handler' ? 'Host' : i.kind === 'agent' ? 'AI agent' : i.only === 'member' ? 'Someone with an account' : 'Human'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
                 <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>Cancel</button>
               </div>
             ))}
@@ -1737,7 +1772,7 @@ function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
     <section class="screen">
       <h1 class="title">{changing ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}</h1>
       <p class="lede">
-        {changing ? 'Unread messages to or from you will be deleted.' : 'Same username and contacts. Unread messages to or from you will be deleted.'}
+        {changing ? 'Unread messages to or from you, and unused invitations, will be deleted.' : 'Same username and contacts. Unread messages to or from you, and unused invitations, will be deleted.'}
       </p>
       {changing
         ? <Field label="Current PIN" value={current} onInput={setCurrent} masked maxLength={MAX_PIN + 4} />

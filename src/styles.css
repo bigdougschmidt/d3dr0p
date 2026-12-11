@@ -68,8 +68,9 @@ button { font: inherit; color: inherit; }
 .bar-account { margin-left: auto; min-width: 0; position: relative; display: flex; }
 .bar-name-button { margin-left: 0; max-width: 100%; min-height: 2.25rem; padding: 0.2rem 0.3rem; background: none; border: 0; border-radius: 8px; font: inherit; font-size: 0.875rem; cursor: pointer; -webkit-tap-highlight-color: transparent; }
 .bar-name-button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-.bar-menu { position: absolute; top: 100%; right: 0; z-index: 2; margin-top: 0.3rem; padding: 0.35rem 0.8rem; background: var(--surface); border: 1px solid var(--edge); border-radius: 10px; white-space: nowrap; }
-.bar-menu .link { min-height: 2.25rem; font-weight: 400; }
+.bar-menu { display: flex; flex-direction: column; align-items: flex-start; position: absolute; top: 100%; right: 0; z-index: 2; margin-top: 0.3rem; padding: 0.35rem 0.8rem; background: var(--surface); border: 1px solid var(--edge); border-radius: 10px; white-space: nowrap; }
+.bar-menu .link { min-height: 2.25rem; font-weight: 400; font-size: 0.9375rem; color: var(--text); text-align: left; }
+.bar-menu-sep { align-self: stretch; margin: 0.25rem 0; border: 0; border-top: 1px solid var(--line); }
 .points { margin: 0; padding-left: 1.1rem; display: flex; flex-direction: column; gap: 0.45rem; font-size: 0.9375rem; }
 .avatar { flex: none; display: block; }
 .solo { display: flex; align-items: center; gap: 0.8rem; }
@@ -150,8 +151,10 @@ a.btn { display: flex; align-items: center; justify-content: center; text-align:
 .info { margin: 0; padding: 0.75rem 0.9rem; border-radius: 10px; background: var(--tint); font-size: 0.9375rem; }
 
 /* ---- home ---- */
-.codes summary { min-height: 2.75rem; padding: 0.6rem 0; font-size: 1rem; cursor: pointer; }
-.codes .hint { margin-bottom: 0.6rem; }
+.more summary { min-height: 2.25rem; padding: 0.4rem 0; font-size: 0.875rem; color: var(--dim); cursor: pointer; }
+.more-body { display: flex; flex-direction: column; gap: 0.5rem; padding-bottom: 0.4rem; font-size: 0.875rem; color: var(--dim); }
+.more-body p { margin: 0; }
+.points strong { font-weight: 600; }
 .code { font-family: var(--mono); font-size: 0.875rem; }
 
 /* ---- contacts on the home screen ---- */
