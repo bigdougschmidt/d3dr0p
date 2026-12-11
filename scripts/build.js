@@ -5,6 +5,7 @@ import { build } from 'esbuild';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fingerprintsOf, listText, pageHtml, releaseCode } from './fingerprints.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const at = (...p) => path.join(root, ...p);
@@ -78,8 +79,14 @@ await build({
   logLevel: 'warning',
 });
 
+// 4. Fingerprints of what was just built (the list is served at /fingerprints; `npm run fingerprints` also keeps a copy in the source)
+const prints = await fingerprintsOf(at('dist'));
+await writeFile(at('dist/fingerprints.txt'), listText(prints));
+await writeFile(at('dist/fingerprints.html'), pageHtml(prints));
+
 const size = async (f) => `${((await readFile(at(f))).length / 1024).toFixed(1)} kB`;
 console.log(`web   ${js} (${await size(`dist${js}`)}), ${css} (${await size(`dist${css}`)})`);
 console.log(`sdk   dist/agent/d3dr0p.mjs (${await size('dist/agent/d3dr0p.mjs')})`);
 console.log(`perry dist/agent/perry.mjs (${await size('dist/agent/perry.mjs')})`);
+console.log(`prints ${prints.length} files, release code ${releaseCode(listText(prints))}`);
 console.log(`edge  supabase/functions/api/index.ts (${await size('supabase/functions/api/index.ts')})`);

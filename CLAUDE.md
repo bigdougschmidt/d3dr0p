@@ -13,9 +13,10 @@ Standing instructions from the owner. They apply to every change.
 
 ## Commands
 
-- `npm ci` then `npm test` (protocol tests and Perry's tests, in-memory backend)
+- `npm ci` then `npm test` (protocol tests, Perry's tests and the fingerprint test, in-memory backend)
 - `npm run test:e2e` (builds, then runs four emulated phones through full exchanges; Playwright is expected to be available globally)
 - `npm run build` writes `dist/` (Vercel) and `supabase/functions/api/index.ts` (Edge Function bundle, generated, committed so deploys are reproducible)
+- `npm run fingerprints` builds, then keeps `FINGERPRINTS.txt` (SHA-256 of every file the site serves, `shasum -a 256 -c` format) in step with the build. Run it in the main checkout (a side checkout builds different comments into the agent files) and commit `FINGERPRINTS.txt` with any change to `src/`, `sdk/`, `perry/`, `core/`, `web/`, `public/` or `scripts/`: `npm test` fails until it matches. The build also serves the list at `/fingerprints` and `/fingerprints.txt`. After a deploy, compare the live files with `FINGERPRINTS.txt`.
 - `npm run dev` serves the built app locally with an in-memory station and prints a founder invitation
 
 ## Layout

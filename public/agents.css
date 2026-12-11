@@ -15,3 +15,4 @@ th, td { text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid var
 th { color: var(--dim); font-weight: 600; }
 .lede { color: var(--dim); margin-top: 0; }
 .back { margin: 0 0 1rem; font-size: 0.9375rem; }
+.hash code { word-break: break-all; }
