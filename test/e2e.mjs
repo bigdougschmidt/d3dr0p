@@ -119,6 +119,7 @@ try {
   await field(chief.page, 'PIN').fill('482915');
   await click(chief.page, 'Sign in with Face ID');
   await chief.page.getByText('Sign-in did not finish.').waitFor();
+  await chief.page.getByText('An account lives on the device it was set up on.').waitFor();
   await snap(chief.page, '01b-gate-not-set-up');
 
   // --- a passphrase still works for those who signed up with one
@@ -137,6 +138,9 @@ try {
   await chief.page.getByText('Your invitation is ready.').waitFor();
   assert.equal(new URL(chief.page.url()).hash, '', 'invitation code is removed from the address bar');
   assert.equal(await field(chief.page, 'Invitation').count(), 0, 'an invitation that came in the link is not asked for again');
+  // before the account is made, the screen says it will live on this device
+  await chief.page.getByText('This account will live on this device.').waitFor();
+  await chief.page.getByText('You cannot add another device later').waitFor();
   await click(chief.page, 'Use a passphrase instead'); // the chief signs up the old way, and switches later
   await field(chief.page, 'Username').fill('Night-Heron');
   await field(chief.page, 'Passphrase').fill(KEY.chief);

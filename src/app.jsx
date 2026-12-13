@@ -439,7 +439,7 @@ function Gate({ flash, onEnter, onEnlist }) {
       // The phone's own sheet (QR code, security key...) is what appears when
       // it holds no D3Dr0p passkey: say so, and point at the way in.
       if (e.cancelled) {
-        throw new Error('Sign-in did not finish. If this device has not been set up yet, tap “New here?” below. The QR code and security key options your device may offer will not work. Otherwise, try again.');
+        throw new Error('Sign-in did not finish. An account lives on the device it was set up on. If yours was set up on another device, it cannot be used here: ask for a new invitation and tap “New here?” below. The QR code and security key options your device may offer will not work. Otherwise, try again.');
       }
       throw e;
     }
@@ -740,6 +740,10 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
           <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} hint={PIN_HINT} />
           <Field label="Repeat PIN" value={pinAgain} onInput={setPinAgain} masked maxLength={MAX_PIN + 4} onEnter={withPasskey} />
           <p class="hint">You sign in with this PIN and {UNLOCK}. Nobody can reset it: if you forget it or lose this device, you need a new invitation.</p>
+          <p class="info">
+            <strong>This account will live on this device.</strong>{' '}
+            You cannot add another device later, so set up on the phone you will use most. It works elsewhere only where this device’s passkeys are synced (an iPhone and a Mac on the same Apple account, say).
+          </p>
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!invite || !codename || !pin || !pinAgain} onClick={withPasskey}>
             {confirm ? `Confirm with ${UNLOCK}` : 'Create account'}
