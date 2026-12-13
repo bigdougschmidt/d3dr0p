@@ -43,9 +43,9 @@ const HAND_IN_WINDOW_MS = 5 * 60 * 1000;
 // or a long one from a short one.
 const DROP_RECORD_BYTES = 6400;
 /** Said to a page or agent file from before the encryption was strengthened (2026-12-09). */
-const OUT_OF_DATE = 'This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs or perry.mjs again), then retry.';
+const OUT_OF_DATE = 'This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs again), then retry.';
 // Likewise every account: with its post-quantum key on file or not yet,
-// active, deactivated or being removed.
+// active or being removed.
 const OPERATIVE_RECORD_BYTES = 3072;
 // And every note that holds an invitation, an account's count of invitations
 // or what waits at a meeting place: open or used, with a hello in it or
@@ -207,15 +207,17 @@ export function createHandler({
   }
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
   /**
-   * An account its owner has deactivated: it keeps its username and keys, has
-   * no contacts, invitations or messages, and may do nothing but come back.
+   * An account that was deactivated before 2026-12-13, when accounts could
+   * still be switched off and on. Since then an account is deleted instead,
+   * and these are deleted too: nobody can sign in to one, nobody is shown
+   * one, and the first sweep after this server starts removes them.
    */
-  const dormant = (op) => op?.off === true;
+  const dormant = (op) => op?.off === true && op.role !== 'admin'; // (never the admin: nobody could make another)
   /** How many invitations lie between an account and the admin. Accounts from before this was recorded were at most two deep. */
   const depthOf = (op) => (Number.isInteger(op?.depth) ? op.depth : op?.role === 'admin' ? 0 : op?.role === 'handler' ? 1 : 2);
   /**
    * Every person in good standing may bring people in, down to a fixed depth.
-   * AI agents, deactivated accounts and accounts being removed may not.
+   * AI agents and accounts being removed may not.
    */
   const recruits = (op) => !dormant(op) && (op?.role === 'admin'
     || ((op?.role === 'handler' || (op?.role === 'operative' && op?.kind === 'human')) && depthOf(op) < MAX_DEPTH));
@@ -372,6 +374,7 @@ export function createHandler({
     return out;
   }
 
+  let dormantGone = false;
   async function sweepAll() {
     await settleRows(await backend.allDrops());
     for (const row of await backend.allStrikes()) {
@@ -381,6 +384,19 @@ export function createHandler({
       const mark = openMark(row); // (one that cannot be read is removed too)
       // (only the note that was read: a new one may be filed under the same index in this very moment)
       if (!mark || !(mark.until > now())) await backend.removeMark(row.ix, row.sealed);
+    }
+    if (!dormantGone) {
+      // Once per start of this server, after everything else: accounts
+      // deactivated before 2026-12-13 are deleted (see `dormant`). One that
+      // cannot be dealt with now is tried again at the next sweep.
+      let all = true;
+      for (const row of await backend.allOperatives()) {
+        let op = null;
+        try { op = openOperative(row); } catch { /* a row that cannot be read is left alone */ }
+        if (!dormant(op) || op.role === 'admin') continue;
+        try { await clearOut(op); await eraseAccount(op); } catch { all = false; }
+      }
+      dormantGone = all;
     }
   }
 
@@ -534,7 +550,7 @@ export function createHandler({
    * this endpoint cannot be used to find out which codenames exist.
    * Known trade-off: while a codename is locked its real owner is refused too.
    */
-  async function requireOperative(req, route, bodyText, { dormantOk = false } = {}) {
+  async function requireOperative(req, route, bodyText) {
     const { codename, sig, fields } = readAuth(req, route, bodyText);
     const me = await operativeByCodename(codename);
     // Unknown codenames are charged against a small fixed set of shared lists,
@@ -543,7 +559,7 @@ export function createHandler({
     const key = me ? own : vault.index('strike-decoy', String(unb64u(own)[0] % STRIKE_DECOY_BUCKETS));
     const strike = await charge(key);
     const valid = verifyRequest(me ? me.sig_pub : DECOY_SIG_PUB, fields, sig); // always the same work
-    const ok = Boolean(me) && me.role !== 'retired' && valid && !strike.locked;
+    const ok = Boolean(me) && me.role !== 'retired' && !dormant(me) && valid && !strike.locked;
     // A good request takes its strike back, and so does one refused by the
     // lock (otherwise the list would grow without bound). A wrong key leaves
     // its strike on file; it deletes nothing, but makes the same call.
@@ -554,37 +570,31 @@ export function createHandler({
     if (!ok) throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
     useOnce(sig);
     await refundPinTry(me, req.headers.get('x-d3-ticket'));
-    // The right keys of a deactivated account: told so (and only they are), and let do nothing else.
-    if (dormant(me) && !dormantOk) throw new HttpError(403, 'deactivated', 'This account is deactivated. Reactivate it to use D3Dr0p again.');
     return me;
   }
 
   // ---- ties between accounts, and leaving -----------------------------------
 
   /**
-   * Mark an account deactivated, or clear the mark. Decided from the row as it
-   * is now, and written only if nothing else changed it meanwhile (a key
-   * change, say), so neither change can undo the other.
+   * Take an account's own records off the station: its contact list, its
+   * row (the username is free from that moment) and its count of
+   * invitations. Its mailboxes, invitations and AI agents are dealt with
+   * before this by whoever calls it. Nothing is kept that says the account
+   * was ever here. Never the admin.
    */
-  async function setDormant(id, on) {
-    for (let attempt = 0; ; attempt++) {
-      const [row] = await backend.operativesByIds([id]);
-      const current = openOperative(row);
-      if (!current || current.role === 'retired') throw new HttpError(401, 'unauthorized', 'Unknown account or wrong credentials.');
-      if (dormant(current) === on) return;
-      // (fields from older records that nothing reads are dropped, as a key change does: every record keeps one sealed length)
-      const { id: _id, off, phone_e164, created_at, ...record } = current;
-      if (await backend.updateOperative(id, sealOperative(id, on ? { ...record, off: true } : record), row.sealed)) return;
-      if (attempt >= 4) throw new HttpError(409, 'conflict', 'Your account changed while this was in progress. Try again.');
-    }
+  async function eraseAccount(me) {
+    if (!me || me.role === 'admin') return;
+    await backend.removeBook(me.id);
+    await backend.removeOperative(me.id);
+    await backend.removeMark(countsIx(me.id));
   }
 
   /**
-   * What is left on the station of a deactivated account's connections: old
+   * What is left on the station of a deleted account's connections: old
    * records from before 2026-12-11 that its device had not taken over. They
    * go, and with them an AI agent such a record says it set up (an agent
    * talks to nobody else). Everything newer is named by the device in the
-   * request that deactivates (see /account/deactivate).
+   * request that deletes the account (see /account/delete).
    */
   async function clearOut(me) {
     const rows = await backend.channelsOf(me.id);
@@ -650,7 +660,7 @@ export function createHandler({
       const joined = inv.used?.how === 'enroll';
       // Used, and the hello in it is the only copy there is: it goes only
       // once the inviter's device says it has it. A key change leaves it
-      // (`unused`); a deactivation takes it (`all`).
+      // (`unused`); deleting the account takes it (`all`).
       const unseen = !inv.closed && typeof inv.used?.hello === 'string' && !collected;
       if (unseen && how === 'unused') return { closed: false, used: placesUsed(await countsOf(me)) };
       if (unseen && how === 'ask') throw new HttpError(409, 'invite_used', 'That invitation has just been used. Look at your contacts again.');
@@ -663,11 +673,12 @@ export function createHandler({
       }
       let counts = await uncount(joined);
       if (how === 'all' && joined && inv.kind === 'agent' && !collected) {
-        // (deactivating: an AI agent that joined a moment ago, which the device has not seen, goes too; nobody else could
+        // (deleting the account: an AI agent that joined a moment ago, which the device has not seen, goes too; nobody else could
         // ever delete it. Its place was counted just now, and comes back as for any agent that is deleted: once.)
         const [stored] = await backend.operativesByIds([accountIdFor(ix, inv.salt)]);
         const agent = stored ? openOperative(stored) : null;
         if (agent && agent.kind === 'agent' && typeof agent.owner === 'string' && sameSecret(agent.owner, refund)) counts = (await dropAgent(me, agent)) ?? counts;
+        // (not on file yet: its sign-up is still on its way, finds the invitation closed, and does not finish: see /enroll)
       }
       await backend.updateMark(ix, sealNote(ix, shutNote(refund, check, joined)), held);
       return { closed: true, joined, used: placesUsed(counts) }; // (`used`: the places the account has in use now)
@@ -833,7 +844,7 @@ export function createHandler({
    * with its own key over the same words (the route, a time, a nonce, `what`
    * and the list). Used to look into them, and to close them: on their own
    * (/box/clear), or in the same step as the change that ends them (a key
-   * change, a deleted connection, a deactivation), where the list comes
+   * change, a deleted connection, a deleted account), where the list comes
    * inside a request the account signed. Resolves to their indexes.
    */
   function requireBoxes(route, list, what = '', most = MAX_BOXES_AT_ONCE, index = boxIx) {
@@ -885,7 +896,7 @@ export function createHandler({
   }
 
   // A mailbox that was emptied for good (one of the two changed keys, the
-  // connection was deleted, an account deactivated) is closed: nothing can be
+  // connection was deleted, an account deleted) is closed: nothing can be
   // started in it again. The two make a new one from a new secret; someone
   // who has not noticed yet is told, instead of leaving a message where
   // nobody will look. The note says "closed" and which way (`gone`: the
@@ -1096,6 +1107,18 @@ export function createHandler({
         await backend.updateMark(inviteIx, failed, used).catch(() => {});
         throw e;
       }
+      if (inv.kind === 'agent') {
+        // The invitation was closed while this was on its way: whoever set
+        // the agent up deleted their account, or their device looked for
+        // the agent before it was on file and found nobody. Either way they
+        // do not have it as a contact, and nobody else could ever delete
+        // it (an AI agent talks to nobody else): it does not stay.
+        const after = await backend.getMark(inviteIx);
+        if ((after ? openMark(after) : null)?.closed === true) {
+          await backend.removeOperative(id);
+          throw badInvite;
+        }
+      }
       return json(201, { codename, role: rec.role, kind: rec.kind, book: stored });
     },
 
@@ -1136,7 +1159,7 @@ export function createHandler({
       const codename = text(body.codename);
       if (!CODENAME_RE.test(codename)) throw badPin();
       const found = await operativeByCodename(codename);
-      return pinTry(found && found.role !== 'retired' ? found : null, codename, tag, blinded);
+      return pinTry(found && found.role !== 'retired' && !dormant(found) ? found : null, codename, tag, blinded);
     },
 
     // The same, asked by someone who is signed in: for the keys an account is
@@ -1157,12 +1180,10 @@ export function createHandler({
     },
 
     async '/whoami'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      const me = await requireOperative(req, route, bodyText);
       // A page or agent file from before connections moved to the devices
       // would show an empty list and say nothing: it is told to reload instead.
       if (body.gen !== GENERATION) throw new HttpError(409, 'needs_update', OUT_OF_DATE);
-      // A deactivated account is told that, and nothing else: it has no contacts and no messages.
-      if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
       const [legacy, bookRow, had] = await Promise.all([legacyOf(me), backend.getBook(me.id), countsOf(me)]);
       // (its count of invitations goes on file the first time it looks in, while the old records it starts from are all still here)
       const counts = had.row ? had : await changeCounts(me, (c) => c, true);
@@ -1227,7 +1248,7 @@ export function createHandler({
 
     // The public keys behind a set of cards. Not signed, and nobody is asked
     // who they are: this is how an account reads its contacts' keys (and
-    // sees that one changed them, deactivated or is gone) without the station
+    // sees that one changed them or is gone) without the station
     // learning whose contacts they are. Only someone who was given a card
     // can ask about it (it is 128 random bits), so this cannot be used to
     // find out which usernames exist.
@@ -1243,14 +1264,12 @@ export function createHandler({
         let op = null;
         try { op = openOperative(row); } catch { /* a tampered row is treated as absent */ }
         // (a row whose index points at another record's card is ignored)
-        if (op && typeof op.card === 'string' && op.role !== 'retired') found.set(op.card, op);
+        if (op && typeof op.card === 'string' && op.role !== 'retired' && !dormant(op)) found.set(op.card, op);
       }
       return json(200, {
         cards: cards.map((card) => {
           const op = found.get(card);
           if (!op) return null;
-          // (a deactivated account is on nobody's list: its contacts' devices drop it when they see this)
-          if (dormant(op)) return { codename: op.codename, kind: op.kind, off: true };
           return { codename: op.codename, kind: op.kind, enc_pub: op.enc_pub, sig_pub: op.sig_pub, kem_pub: op.kem_pub ?? null };
         }),
       });
@@ -1260,7 +1279,7 @@ export function createHandler({
     // PIN to make its keys gets the try back by signing any request with them
     // (see requireOperative); this is the one to send when no other is due.
     async '/account/ping'(req, route, bodyText) {
-      await requireOperative(req, route, bodyText, { dormantOk: true });
+      await requireOperative(req, route, bodyText);
       return json(200, { ok: true });
     },
 
@@ -1497,7 +1516,7 @@ export function createHandler({
 
     // An account that already exists uses an invitation to connect with
     // whoever sent it: this is how two people find each other again after a
-    // connection was deleted or an account was deactivated. It leaves its
+    // connection was deleted. It leaves its
     // hello, exactly as a new account does when it signs up with one. Not
     // signed: the station is not told which account this is, and whoever
     // holds the link may use it. No account is made, so the inviter's place
@@ -1521,6 +1540,31 @@ export function createHandler({
       const used = sealNote(ix, { ...inv, used: { how: 'accept', hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
       if (!(await backend.updateMark(ix, used, row.sealed))) throw bad;
       return json(200, { used: true });
+    },
+
+    // Someone who already has an account looked at an invitation and said
+    // no. It is used up from that moment: the link works for nobody. Not
+    // signed, like /invites/use: the station is not told who declined, and
+    // whoever holds the link may. The inviter's device learns of it when it
+    // next looks (/invites/look), and the place comes back when it closes it.
+    async '/invites/decline'(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get('content-type') ?? '')) throw new HttpError(400, 'bad_request', 'Body must be JSON.');
+      const bad = new HttpError(403, 'invalid_invite', 'That invitation is not valid, already used, or expired.');
+      const { invite } = body;
+      if (typeof invite !== 'string' || !INVITE_CODE_RE.test(invite)) throw bad;
+      const ix = inviteIxOf(invite);
+      const found = await inviteAt(ix);
+      if (!found) throw bad;
+      const { row, inv } = found;
+      // (sent twice: the same answer)
+      if (inv.used?.how === 'decline' && !inv.closed) return json(200, { declined: true });
+      if (!inviteLive(inv)) throw bad;
+      // (one that makes a new account is not for an account that exists to accept or decline)
+      if (inv.kind === 'agent' || inv.grant === 'handler') throw new HttpError(403, 'wrong_invite', 'That invitation is for making a new account. It cannot connect an account that already exists.');
+      // (nothing but the fact: no time, and kept no longer than the invitation would have been)
+      const used = sealNote(ix, { ...inv, used: { how: 'decline' } });
+      if (!(await backend.updateMark(ix, used, row.sealed))) throw bad;
+      return json(200, { declined: true });
     },
 
     // Take one of your own invitations off the books: cancel it while it is
@@ -1551,18 +1595,23 @@ export function createHandler({
       return json(200, { removed: text(body.codename).toLowerCase(), account_deleted: true });
     },
 
-    // Deactivate your own account. Its device names what goes with it (the
-    // station has no list of it): the mailboxes it shares with its contacts,
-    // which are closed and emptied, so each contact's device sees that the
-    // connection is over; its open invitations; and the AI agents it set
-    // up, which are deleted. All of it in this same step, and its contact
-    // list is deleted. Nobody else's account or connections are touched.
-    // The username and keys stay, so the same person can sign in later and
-    // reactivate; they then need new invitations to connect with anyone.
-    // (Asking again finishes a deactivation that failed half way.)
-    async '/account/deactivate'(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
-      if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot deactivate itself. The person who set it up can delete it.');
+    // Delete your own account, for good. Its device names what goes with
+    // it (the station has no list of it): the mailboxes it shares with its
+    // contacts, which are closed and emptied, so each contact's device sees
+    // that the connection is over (and is told nothing else); its open
+    // invitations; and the AI agents it set up, which are deleted. All of
+    // it in this same step. Then its contact list, its row and its count of
+    // invitations go: the username is free, and nothing on file says the
+    // account was here. Nobody else's account or connections are touched,
+    // and whoever invited it does not get the place back. There is no way
+    // back: the same person needs a new invitation and starts a new account.
+    // The admin's account cannot be deleted (nobody could make another).
+    // (Asked again after it failed half way, it finishes; once the row is
+    // gone the keys are not known any more, which is what was asked for.)
+    async '/account/delete'(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      if (me.kind === 'agent') throw new HttpError(403, 'forbidden', 'An AI agent cannot delete itself. The person who set it up can delete it.');
+      if (me.role === 'admin') throw new HttpError(403, 'forbidden', 'The admin account cannot be deleted.');
       const close = boxesToClose(route, body);
       const invites = body.invites ?? [];
       const agents = body.agents ?? [];
@@ -1576,21 +1625,9 @@ export function createHandler({
       await emptyBoxes(close, 'gone');
       for (const entry of invites) await closeInvite(me, entry, 'all');
       for (const entry of agents) await removeAgent(me, entry);
-      await setDormant(me.id, true);
       await clearOut(me);
-      await backend.removeBook(me.id);
-      return json(200, { codename: me.codename, deactivated: true });
-    },
-
-    async '/account/reactivate'(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
-      if (dormant(me)) {
-        // (nothing left over from a deactivation that failed half way comes back with the account)
-        await clearOut(me);
-        await backend.removeBook(me.id);
-        await setDormant(me.id, false);
-      }
-      return json(200, { codename: me.codename, reactivated: true });
+      await eraseAccount(me);
+      return json(200, { codename: me.codename, deleted: true });
     },
 
     // An account's device has taken connections from before 2026-12-11 into
@@ -1618,7 +1655,7 @@ export function createHandler({
       for (const r of rows) {
         const other = ops.get(otherId(r));
         const info = channelInfo(r);
-        // A record of an account that is gone or deactivated, or one that cannot be read, is of no use to anyone.
+        // A record of an account that is gone, or one that cannot be read, is of no use to anyone.
         if (!other || !info || other.role === 'retired' || dormant(other)) {
           // (an AI agent whose deletion failed half way is finished first, for whoever set it up)
           if (other?.role === 'retired' && other.kind === 'agent' && inviterOf(r, me, other) === me.id) await deleteAgent(other);
@@ -1886,7 +1923,7 @@ export function createHandler({
     // new one. `keys_changed`: one of the two has new keys, so what is
     // waiting can never be opened; each message is destroyed and its sender
     // still sees how it went. `gone`: the connection is being deleted or an
-    // account deactivated, and nothing of the mailbox is kept.
+    // account deleted, and nothing of the mailbox is kept.
     async '/box/clear'(req, route, bodyText, body) {
       if (body.how !== 'gone' && body.how !== 'keys_changed') throw new HttpError(400, 'bad_request', 'Say how: keys_changed or gone.');
       const ixs = requireBoxes(route, body, `${body.how}\n`, MAX_BOXES_PER_CLEAR);

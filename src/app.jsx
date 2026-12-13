@@ -19,7 +19,7 @@ const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
 const SENT_SCREEN_MS = 60 * 1000; // how long the "Message sent" confirmation stays before going back
 const MAX_CHARS = 1000;
-const PUBLIC_VIEWS = ['gate', 'enlist', 'out'];
+const PUBLIC_VIEWS = ['gate', 'enlist', 'out', 'deleted'];
 /** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
 const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
 const HOME_REFRESH_MS = 30 * 1000; // how often the home screen asks whether a message has arrived or been read
@@ -153,7 +153,7 @@ export function App() {
     setSession(null);
     setFlash(reason);
     setJoining('');
-    setView({ name: after });
+    setView(typeof after === 'string' ? { name: after } : after);
   }, []);
 
   // Auto-lock: idle too long, or the tab was in the background too long.
@@ -238,9 +238,9 @@ export function App() {
     misses.current = 0;
     setFlash('');
     setSession({ identity, me, passkey });
-    // Signed in to use an invitation: that comes first. (A deactivated account is asked to reactivate before anything else.)
-    setView(next ?? (joining && !me.deactivated ? { name: 'connect', invite: joining } : { name: 'home' }));
-    if (!me.deactivated) setJoining('');
+    // Signed in to use an invitation: that comes first.
+    setView(next ?? (joining ? { name: 'connect', invite: joining } : { name: 'home' }));
+    setJoining('');
   };
   const refreshMe = async () => {
     const identity = session.identity;
@@ -298,9 +298,9 @@ export function App() {
     if (alive(identity)) await refreshMe().catch(() => {});
   };
   const ctx = { session, go, lock, refreshMe, openDropRef, alive, scrubReveal, markRead, toggleFavorite, rekey, proofFailed, proofPassed };
-  // Never a blank or stale screen when locked; and a deactivated account sees one screen only.
-  const shown = !session ? (PUBLIC_VIEWS.includes(view.name) ? view.name : 'gate') : session.me.deactivated ? 'dormant' : view.name;
-  const joinNote = joining ? 'Sign in to connect with the person who sent you the invitation.' : '';
+  // Never a blank or stale screen when locked.
+  const shown = !session ? (PUBLIC_VIEWS.includes(view.name) ? view.name : 'gate') : view.name;
+  const joinNote = joining ? 'Sign in as usual. Nothing is connected until you say so on the next screen.' : '';
 
   let screen;
   switch (shown) {
@@ -322,14 +322,7 @@ export function App() {
     case 'tips': screen = <Tips {...ctx} />; break;
     case 'leave': screen = <Leave {...ctx} />; break;
     case 'out': screen = <SignedOut onSignIn={() => go('gate')} />; break;
-    case 'dormant':
-      screen = (
-        <Dormant
-          {...ctx}
-          onBack={() => { const invite = joining; setJoining(''); go(invite ? 'connect' : 'home', invite ? { invite } : { note: 'Your account is active again. Ask your contacts for new invitations, or invite them.' }); }}
-        />
-      );
-      break;
+    case 'deleted': screen = <Deleted name={view.codename ?? ''} />; break;
     case 'compose': screen = <Compose {...ctx} to={view.to} banner={view.banner} />; break;
     case 'sealed': screen = <Sealed {...ctx} drop={view.drop} />; break;
     case 'revealed': screen = <Revealed {...ctx} drop={view.drop} />; break;
@@ -346,7 +339,7 @@ export function App() {
           <button type="button" class="bar-home" onClick={() => view.name !== 'revealed' && go('home')} aria-label="Home">
             <Logo small />
           </button>
-          {session.me.deactivated || session.me.kind === 'agent' || shown === 'revealed' ? (
+          {session.me.kind === 'agent' || shown === 'revealed' ? (
             <span class="bar-name"><Avatar name={session.me.codename} size={26} /><span>{session.me.codename}</span></span>
           ) : (
             <span class="bar-account">
@@ -367,7 +360,9 @@ export function App() {
                   {session.me.contacts.length > 0 && <button type="button" class="link" onClick={() => pick('codes')}>Security codes</button>}
                   <button type="button" class="link" onClick={() => pick('tips')}>Pro Tips</button>
                   <hr class="bar-menu-sep" />
-                  <button type="button" class="link" onClick={() => pick('leave')}>Deactivate account</button>
+                  {session.me.role === 'admin'
+                    ? <span class="hint">The admin account cannot be deleted.</span>
+                    : <button type="button" class="link" onClick={() => pick('leave')}>Delete account</button>}
                 </nav>
               )}
             </span>
@@ -454,7 +449,7 @@ function Gate({ flash, onEnter, onEnlist }) {
     } catch (e) {
       wipeIdentity(keys?.identity);
       if (e instanceof ApiError && e.code === 'unauthorized') {
-        throw new Error(`Wrong PIN for ${name}. Try again. After 10 wrong tries, sign-in is blocked for 15 minutes.`);
+        throw new Error(`Wrong PIN for ${name}, or that account was deleted. Try again. After 10 wrong tries, sign-in is blocked for 15 minutes.`);
       }
       throw e;
     } finally { secret.fill(0); }
@@ -537,6 +532,8 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   const [invite, setInvite] = useState(initial ?? '');
   // An invitation that arrived in the link needs no field, unless it is refused.
   const [askInvite, setAskInvite] = useState(!initial);
+  // An invitation link asks one thing first: new here, or already have an account? Nothing is suggested before that.
+  const [isNew, setIsNew] = useState(false);
   const [codename, setCodename] = useState(suggestCodename);
   const [key, setKey] = useState('');
   const [again, setAgain] = useState('');
@@ -672,7 +669,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
         <div class="brand"><Logo /></div>
         <h1 class="title">This invitation can no longer be used</h1>
         <p class="lede">
-          It was already used, was cancelled, or has expired. Nothing was created. If you already have an account, sign in.
+          It was already used, was declined or cancelled, or has expired. Nothing was created. If you already have an account, sign in.
           Otherwise ask the person who invited you for a new invitation.
         </p>
         <Btn onClick={onBack}>Sign in</Btn>
@@ -702,17 +699,40 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
       </section>
     );
   }
+  if (link.state === 'ready' && !link.fresh && !isNew) {
+    return (
+      <section class="screen">
+        <div class="brand"><Logo /></div>
+        <h1 class="title">You have an invitation</h1>
+        <p class="lede">Someone wants to connect with you on D3Dr0p. Which one are you?</p>
+        <div class="stack">
+          <button type="button" class="choice" onClick={() => setIsNew(true)}>
+            <strong>I’m new here</strong>
+            <span>Create an account and connect with the person who invited you.</span>
+          </button>
+          <button type="button" class="choice" onClick={() => onMember(initial)}>
+            <strong>I already have an account</strong>
+            <span>Sign in, then accept or decline. Your account stays as it is.</span>
+          </button>
+        </div>
+        <p class="hint">This invitation works once{link.expires ? ` and expires in ${until(link.expires)}` : ''}.</p>
+      </section>
+    );
+  }
   // (an invitation that only makes a new account is not offered to someone who has one)
   const inviteReady = /^[A-Za-z0-9_-]{16,128}$/.test(invite) && !(link.fresh && invite === initial);
   return (
     <section class="screen">
       <div class="brand"><Logo /></div>
-      <h1 class="title">Set up your account</h1>
+      <h1 class="title">Create your account</h1>
       <p class="lede">
         {askInvite
           ? 'Paste the invitation link you were sent, then choose a username.'
           : link.state === 'ready'
-            ? `Your invitation is ready${link.expires ? ` (it expires in ${until(link.expires)})` : ''}. Choose a username.`
+            ? (link.fresh
+              // (a host's invitation, or the very first one: nobody to be connected with)
+              ? `Your invitation is ready${link.expires ? ` (it expires in ${until(link.expires)})` : ''}. Choose a username.`
+              : `You will be connected with the person who invited you${link.expires ? ` (the invitation expires in ${until(link.expires)})` : ''}. Choose a username.`)
             : 'Choose a username.'}
       </p>
       <SafariNote />
@@ -728,7 +748,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
         />
       )}
       <Field
-        label="Username"
+        label="Suggested Username"
         value={codename}
         onInput={(v) => { setCodename(v); setError(''); setConfirm(false); }}
         maxLength={24}
@@ -742,7 +762,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
           <p class="hint">You sign in with this PIN and {UNLOCK}. Nobody can reset it: if you forget it or lose this device, you need a new invitation.</p>
           <p class="info">
             <strong>This account will live on this device.</strong>{' '}
-            You cannot add another device later, so set up on the phone you will use most. It works elsewhere only where this device’s passkeys are synced (an iPhone and a Mac on the same Apple account, say).
+            You cannot add another phone, tablet, or computer later, so set up on the device you will use most. It works elsewhere only where this device’s passkeys are synced (an iPhone and a Mac on the same Apple account, say).
           </p>
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!invite || !codename || !pin || !pinAgain} onClick={withPasskey}>
@@ -781,6 +801,12 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
       </div>
     </section>
   );
+}
+
+/** "Sunday, December 13, 2026 at 2:41 PM": how the text that carries an invitation says when it was made. */
+function inviteStamp(d) {
+  const day = d.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
+  return `${day} at ${d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`;
 }
 
 /** What became of the last message sent to a contact, if that is still worth a line. */
@@ -1128,22 +1154,61 @@ function SignedOut({ onSignIn }) {
       <div class="brand"><Logo /></div>
       <h1 class="title">You are signed out</h1>
       <p class="lede">Nothing is kept on this device.</p>
-      <div class="info">
-        <strong>Want no trace in your browser history?</strong>{' '}
-        Websites cannot erase history. Next time, open D3Dr0p in a private window: the browser then never writes the visit down, and closing the window clears the rest.
-        <More title="Open private window steps">
-          <ol class="points">
-            <li><strong>iPhone Safari:</strong> tap the tabs button, then Private.</li>
-            <li><strong>Android Chrome:</strong> menu, then New Incognito tab.</li>
-            <li><strong>Computer:</strong> Ctrl or Cmd + Shift + N (Chrome), Ctrl or Cmd + Shift + P (Firefox), Cmd + Shift + N (Safari).</li>
-            <li><strong>Already visited?</strong> Open History, find d3dr0p.vercel.app and remove it.</li>
-          </ol>
-        </More>
-      </div>
+      <HistoryNote />
       <div class="stack">
-        <Btn onClick={() => location.replace('about:blank')}>Burn</Btn>
-        <p class="hint">Burn replaces this page with an empty one. The line in your history stays.</p>
+        <BurnScreen />
         <Btn kind="secondary" onClick={onSignIn}>Sign in</Btn>
+      </div>
+    </section>
+  );
+}
+
+/** Said every time someone leaves: a website cannot erase browser history, and a private window is the way to leave none. */
+function HistoryNote() {
+  return (
+    <div class="info">
+      <strong>Want no trace in your browser history?</strong>{' '}
+      Websites cannot erase history. Next time, open D3Dr0p in a private window: the browser then never writes the visit down, and closing the window clears the rest.
+      <More title="Open private window steps">
+        <ol class="points">
+          <li><strong>iPhone Safari:</strong> tap the tabs button, then Private.</li>
+          <li><strong>Android Chrome:</strong> menu, then New Incognito tab.</li>
+          <li><strong>Computer:</strong> Ctrl or Cmd + Shift + N (Chrome), Ctrl or Cmd + Shift + P (Firefox), Cmd + Shift + N (Safari).</li>
+          <li><strong>Already visited?</strong> Open History, find d3dr0p.vercel.app and remove it.</li>
+        </ol>
+      </More>
+    </div>
+  );
+}
+
+/** Swaps the page for the browser's own empty one (no request goes anywhere). It cannot touch the history, and says so. */
+function BurnScreen() {
+  return (
+    <>
+      <Btn onClick={() => location.replace('about:blank')}>Burn this screen</Btn>
+      <p class="hint">Burn this screen replaces this page with an empty one. The line in your history stays.</p>
+    </>
+  );
+}
+
+/** What someone sees once their account is deleted: they are signed out, and there is no way back in. */
+function Deleted({ name }) {
+  return (
+    <section class="screen">
+      <div class="brand"><Logo /></div>
+      <h1 class="title">Your account is deleted</h1>
+      <p class="lede">{name ? `${name} no longer exists. ` : ''}You are signed out and nothing is kept on this device by D3Dr0p.</p>
+      <p class="info">
+        <strong>One thing left for you.</strong>{' '}
+        The passkey or passphrase for {name || 'the account'} may still be in your device’s saved passwords. It opens nothing now. You can remove it there.
+      </p>
+      <p class="info">
+        <strong>Want to use D3Dr0p again?</strong>{' '}
+        Ask someone with an account for a new invitation.
+      </p>
+      <HistoryNote />
+      <div class="stack">
+        <BurnScreen />
       </div>
     </section>
   );
@@ -1281,16 +1346,14 @@ function Revealed({ session, go, alive, drop, openDropRef, scrubReveal, refreshM
         ]);
       } catch (e) {
         // Already gone on the server (its sender deleted the connection or
-        // deactivated), or this account was deactivated somewhere else:
-        // there is nothing left to delete, and the words leave the screen.
-        if (!(e instanceof ApiError && (e.code === 'not_found' || e.code === 'deactivated'))) throw e;
+        // their account): there is nothing left to delete, and the words leave the screen.
+        if (!(e instanceof ApiError && e.code === 'not_found')) throw e;
         gone = e.code;
       }
       if (!alive(session.identity)) return; // signed out meanwhile; that already cleared the screen
       openDropRef.current = null;
       if (gone) {
         go('home', { note: 'That message is deleted.' });
-        if (gone === 'deactivated') refreshMe().catch(() => {});
         return;
       }
       if (thenReply) {
@@ -1421,6 +1484,7 @@ function Ledger({ session, go }) {
 function Connect({ session, go, refreshMe, alive, invite }) {
   const [from, setFrom] = useState('');
   const [failed, setFailed] = useState(false);
+  const [declined, setDeclined] = useState(false);
   const { busy, error, run } = useAction();
   useEffect(() => {
     const identity = session.identity;
@@ -1438,21 +1502,39 @@ function Connect({ session, go, refreshMe, alive, invite }) {
     await refreshMe().catch(() => {});
     go('home', { note: `You are now connected with ${from}.` });
   });
+  const decline = () => run(async () => {
+    const identity = session.identity;
+    await api.declineInvite(identity, invite);
+    if (alive(identity)) setDeclined(true);
+  });
+  if (declined) {
+    return (
+      <section class="screen">
+        <h1 class="title">Not connected</h1>
+        <p class="lede">You are not connected with {from}. The invitation is used up and the link no longer works.</p>
+        <Btn onClick={() => go('home')}>Go to Messages</Btn>
+      </section>
+    );
+  }
   return (
     <section class="screen">
-      <h1 class="title">Connect</h1>
+      <h1 class="title">{from ? `Connect with ${from}?` : 'Connect'}</h1>
       {from ? (
         <>
           <p class="from">
             <Avatar name={from} size={44} />
-            <span><strong>{from}</strong> invited you to connect.</span>
+            <span>This invitation was made by <strong>{from}</strong>.</span>
           </p>
-          <p class="lede">You will be on each other's contact list and can message each other. Either of you can delete the connection later.</p>
+          <p class="lede">If you connect, you each appear in the other’s contacts and can send each other messages. Either of you can delete the connection later.</p>
+          <p class="info">A username does not tell you who the person is. Connect only if you know who sent you this link.</p>
+          <p class="hint">Declining uses this invitation up. To connect later you would need a new one.</p>
         </>
       ) : !failed && <p class="lede">Looking at the invitation…</p>}
       <Notice>{error}</Notice>
-      {from && <Btn busy={busy} onClick={connect}>{`Connect with ${from}`}</Btn>}
-      <Btn kind="secondary" onClick={() => go('home')}>{from ? 'Not now' : 'Back to Messages'}</Btn>
+      {from && <Btn busy={busy} onClick={connect}>Connect</Btn>}
+      {from
+        ? <Btn kind="secondary" disabled={busy} onClick={decline}>Decline</Btn>
+        : <Btn kind="secondary" onClick={() => go('home')}>Back to Messages</Btn>}
     </section>
   );
 }
@@ -1551,8 +1633,8 @@ function Contacts({ session, go, refreshMe, alive, toggleFavorite }) {
   );
 }
 
-/** Deactivate this account: what it means, asked for twice in two different places (and with a glance, where there is a passkey). */
-function Leave({ session, go, refreshMe, alive }) {
+/** Delete this account: what it means, asked for twice in two different places (and with a glance, where there is a passkey). */
+function Leave({ session, go, lock, alive }) {
   const [sure, setSure] = useState(false);
   const askedAt = useRef(0);
   const { busy, error, run } = useAction();
@@ -1568,55 +1650,46 @@ function Leave({ session, go, refreshMe, alive }) {
       if (glance.codename !== identity.codename) throw new Error('That is not the passkey of this account.');
       if (!alive(identity)) return;
     }
-    await api.deactivate(identity);
+    try {
+      await api.deleteAccount(identity);
+    } catch (e) {
+      // (these keys were good a moment ago: if they are not known now, the account went and only the answer was lost)
+      if (!(e instanceof ApiError && e.code === 'unauthorized')) throw e;
+    }
     if (!alive(identity)) return;
-    await refreshMe(); // the account now reads as deactivated, and the app shows only that
+    // The account is gone: signed out at once, onto a screen that says so.
+    lock('', { name: 'deleted', codename: name });
   }));
   return (
     <section class="screen">
-      <h1 class="title">Deactivate account</h1>
-      <p class="lede">This takes {name} off D3Dr0p until you come back.</p>
-      <ul class="points">
-        <li>You disappear from the contact list of everyone you are connected with.</li>
-        <li>Messages waiting to or from you, your open invitations and any AI agents you set up are deleted.</li>
-        <li>Nobody else is affected: the people you invited keep their accounts and their own contacts.</li>
-        <li>To come back, sign in and choose Reactivate. Your username is kept. Your connections are not: you will need new invitations.</li>
-      </ul>
+      <h1 class="title">Delete account</h1>
+      <p class="lede">This deletes <strong>{name}</strong> for good. There is no undo and no way to reactivate.</p>
+      {!sure && (
+        <>
+          <ul class="points">
+            <li>Your contacts stop seeing you. They are not told why.</li>
+            <li>Messages waiting to or from you are deleted, unread.</li>
+            <li>Your open invitations and any AI agents you set up are deleted.</li>
+            <li>The username {name} becomes free for anyone to take.</li>
+            <li>To use D3Dr0p again you need a new invitation. You start as a new person with no contacts.</li>
+          </ul>
+          <p class="info">
+            <strong>What the app cannot remove.</strong>{' '}
+            The passkey or passphrase saved on this device, invitation links sitting in text messages, your browser history, and anything a contact already read.
+          </p>
+        </>
+      )}
       <Notice>{error}</Notice>
       {sure ? (
         <div class="person-ask">
-          <span>Deactivate {name}? Your connections, waiting messages, open invitations and AI agents are deleted and do not come back.</span>
+          <span>Delete {name} for good? Your contacts, waiting messages, open invitations and AI agents are deleted and do not come back.</span>
           <span class="waiting-ask-row">
             <button type="button" class="link" disabled={busy} onClick={() => setSure(false)}>Keep my account</button>
-            <button type="button" class="link link-danger" disabled={busy} onClick={leave}>{busy ? 'Deactivating…' : 'Yes, deactivate'}</button>
+            <button type="button" class="link link-danger" disabled={busy} onClick={leave}>{busy ? 'Deleting…' : 'Yes, delete'}</button>
           </span>
         </div>
-      ) : <Btn kind="danger" onClick={ask}>Deactivate my account</Btn>}
+      ) : <Btn kind="danger" onClick={ask}>Delete my account</Btn>}
       <Btn kind="secondary" onClick={() => go('home')}>Cancel</Btn>
-    </section>
-  );
-}
-
-/** The only screen a deactivated account sees. */
-function Dormant({ session, refreshMe, alive, onBack }) {
-  const { busy, error, run } = useAction();
-  const reactivate = () => run(async () => {
-    const identity = session.identity;
-    await api.reactivate(identity);
-    if (!alive(identity)) return;
-    await refreshMe();
-    onBack();
-  });
-  return (
-    <section class="screen">
-      <h1 class="title">This account is deactivated</h1>
-      <p class="lede">
-        Nobody can see {session.me.codename} or send it messages. Reactivate it to use D3Dr0p again. Your earlier
-        connections are gone: you will need new invitations to connect with people.
-      </p>
-      <Notice>{error}</Notice>
-      <Btn busy={busy} onClick={reactivate}>Reactivate account</Btn>
-      <p class="hint">Or sign out and leave it deactivated: it stays that way until you reactivate it.</p>
     </section>
   );
 }
@@ -1647,12 +1720,17 @@ function Recruit({ session, go, refreshMe }) {
   const forge = () => (making.current || !settled()) ? undefined : run(async () => {
     making.current = true;
     try {
-      setFresh(await api.createInvite(session.identity, what === 'handler' ? { grant: 'handler', label } : { kind: what === 'agent' ? 'agent' : 'human', label }));
+      const made = await api.createInvite(session.identity, what === 'handler' ? { grant: 'handler', label } : { kind: what === 'agent' ? 'agent' : 'human', label });
+      setFresh(made && { ...made, at: Date.now() });
     } finally { making.current = false; }
     setLabel('');
     await reload();
   });
   const link = fresh && `${location.origin}/#join=${fresh.code}`;
+  // What goes by text with the link: when it was made (this device's own clock and wording), and what it is for.
+  const linkText = fresh && `${inviteStamp(new Date(fresh.at))} -- ${fresh.grant === 'handler'
+    ? 'You have been invited as a Host on D3Dr0p. Sign up and create anonymous connections with humans and AI agents.'
+    : 'You have been invited to connect with someone anonymously on D3Dr0p.'} Invitation expires in 24 hours.\n${link}`;
   const agentSetup = fresh && [
     `# How to use it: ${location.origin}/agents`,
     `curl -fsSO ${location.origin}/agent/d3dr0p.mjs`,
@@ -1690,7 +1768,7 @@ function Recruit({ session, go, refreshMe }) {
       {!fresh && (
         <More title="How invitations work">
           <p>An invitation works for someone new, and for someone who already has an account.</p>
-          <p>Open invitations count as places. A place comes back if the invitation expires, is cancelled, or is used by someone who already has an account. Deleting an AI agent you set up gives its place back too.</p>
+          <p>Open invitations count as places. A place comes back if the invitation expires, is cancelled or declined, or is used by someone who already has an account. Deleting an AI agent you set up gives its place back too.</p>
         </More>
       )}
       {!fresh && (
@@ -1713,7 +1791,7 @@ function Recruit({ session, go, refreshMe }) {
               ? 'Invitation created. It works only for someone who already has a D3Dr0p account. Text this link to them now: it is shown only once.'
               : 'Invitation created. Text this link to them now: it is shown only once.'}
           </p>
-          <TextButton text={link}>Send by text</TextButton>
+          <TextButton text={linkText}>Send by text</TextButton>
           <CopyButton text={link} kind="secondary">Copy link</CopyButton>
           <pre class="linkbox">{link}</pre>
         </div>
@@ -1745,8 +1823,12 @@ function Recruit({ session, go, refreshMe }) {
           <div class="people">
             {pending.map((i) => (
               <div class="person" key={i.id}>
-                <span>{i.grant === 'handler' ? 'Host' : i.kind === 'agent' ? 'AI agent' : i.only === 'member' ? 'Someone with an account' : 'Human'}{i.label ? `: ${i.label}` : ''}<small>expires in {until(i.expires_at)}</small></span>
-                <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>Cancel</button>
+                <span>{i.grant === 'handler' ? 'Host' : i.kind === 'agent' ? 'AI agent' : i.only === 'member' ? 'Someone with an account' : 'Human'}{i.label ? `: ${i.label}` : ''}
+                  {i.declined
+                    ? <small><strong class="declined">Declined.</strong> The link no longer works.</small>
+                    : <small>expires in {until(i.expires_at)}</small>}
+                </span>
+                <button type="button" class="link" onClick={() => run(async () => { await api.revokeInvite(session.identity, i.id); await reload(); })}>{i.declined ? 'Remove' : 'Cancel'}</button>
               </div>
             ))}
           </div>

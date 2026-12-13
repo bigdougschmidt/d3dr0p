@@ -5231,7 +5231,7 @@ var DEFAULT_TTL_S = 24 * 3600;
 var MAX_LIVE_DROPS = 20;
 var HAND_IN_WINDOW_MS = 5 * 60 * 1e3;
 var DROP_RECORD_BYTES = 6400;
-var OUT_OF_DATE = "This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs or perry.mjs again), then retry.";
+var OUT_OF_DATE = "This copy of the app is out of date. Close the page and open D3Dr0p again (an AI agent: download d3dr0p.mjs again), then retry.";
 var OPERATIVE_RECORD_BYTES = 3072;
 var NOTE_RECORD_BYTES = 3072;
 var MAX_TRACKED_DROPS = 60;
@@ -5350,7 +5350,7 @@ ${salt}`);
     }
   }
   const byCodename = (a, b) => a.codename.localeCompare(b.codename);
-  const dormant = (op) => op?.off === true;
+  const dormant = (op) => op?.off === true && op.role !== "admin";
   const depthOf = (op) => Number.isInteger(op?.depth) ? op.depth : op?.role === "admin" ? 0 : op?.role === "handler" ? 1 : 2;
   const recruits = (op) => !dormant(op) && (op?.role === "admin" || (op?.role === "handler" || op?.role === "operative" && op?.kind === "human") && depthOf(op) < MAX_DEPTH);
   const roleBefore = (op) => op?.role !== "retired" ? op?.role : op.retired_from === "operative" ? "operative" : "handler";
@@ -5482,6 +5482,7 @@ ${salt}`);
     }
     return out;
   }
+  let dormantGone = false;
   async function sweepAll() {
     await settleRows(await backend.allDrops());
     for (const row of await backend.allStrikes()) {
@@ -5490,6 +5491,24 @@ ${salt}`);
     for (const row of await backend.allMarks()) {
       const mark = openMark(row);
       if (!mark || !(mark.until > now())) await backend.removeMark(row.ix, row.sealed);
+    }
+    if (!dormantGone) {
+      let all = true;
+      for (const row of await backend.allOperatives()) {
+        let op = null;
+        try {
+          op = openOperative(row);
+        } catch {
+        }
+        if (!dormant(op) || op.role === "admin") continue;
+        try {
+          await clearOut(op);
+          await eraseAccount(op);
+        } catch {
+          all = false;
+        }
+      }
+      dormantGone = all;
     }
   }
   const countsIx = (id) => vault.index("invite-count", id);
@@ -5587,33 +5606,27 @@ ${ix}`).slice(0, 22);
     }
     return { id, locked: live > THROTTLE_MAX_FAILURES };
   }
-  async function requireOperative(req, route, bodyText, { dormantOk = false } = {}) {
+  async function requireOperative(req, route, bodyText) {
     const { codename, sig, fields } = readAuth(req, route, bodyText);
     const me = await operativeByCodename(codename);
     const own = vault.index("strike", codename);
     const key = me ? own : vault.index("strike-decoy", String(unb64u(own)[0] % STRIKE_DECOY_BUCKETS));
     const strike = await charge(key);
     const valid = verifyRequest(me ? me.sig_pub : DECOY_SIG_PUB, fields, sig);
-    const ok = Boolean(me) && me.role !== "retired" && valid && !strike.locked;
+    const ok = Boolean(me) && me.role !== "retired" && !dormant(me) && valid && !strike.locked;
     const refund = ok || strike.locked ? strike.id : crypto.randomUUID();
     await backend.removeStrike(refund).catch(() => backend.removeStrike(refund)).catch(() => {
     });
     if (!ok) throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
     useOnce(sig);
     await refundPinTry(me, req.headers.get("x-d3-ticket"));
-    if (dormant(me) && !dormantOk) throw new HttpError(403, "deactivated", "This account is deactivated. Reactivate it to use D3Dr0p again.");
     return me;
   }
-  async function setDormant(id, on) {
-    for (let attempt = 0; ; attempt++) {
-      const [row] = await backend.operativesByIds([id]);
-      const current = openOperative(row);
-      if (!current || current.role === "retired") throw new HttpError(401, "unauthorized", "Unknown account or wrong credentials.");
-      if (dormant(current) === on) return;
-      const { id: _id, off, phone_e164, created_at, ...record } = current;
-      if (await backend.updateOperative(id, sealOperative(id, on ? { ...record, off: true } : record), row.sealed)) return;
-      if (attempt >= 4) throw new HttpError(409, "conflict", "Your account changed while this was in progress. Try again.");
-    }
+  async function eraseAccount(me) {
+    if (!me || me.role === "admin") return;
+    await backend.removeBook(me.id);
+    await backend.removeOperative(me.id);
+    await backend.removeMark(countsIx(me.id));
   }
   async function clearOut(me) {
     const rows = await backend.channelsOf(me.id);
@@ -5994,6 +6007,13 @@ ${me.id}`);
         });
         throw e;
       }
+      if (inv.kind === "agent") {
+        const after = await backend.getMark(inviteIx);
+        if ((after ? openMark(after) : null)?.closed === true) {
+          await backend.removeOperative(id);
+          throw badInvite;
+        }
+      }
       return json(201, { codename, role: rec.role, kind: rec.kind, book: stored });
     },
     // The station's part in a server-checked PIN. Not signed: whoever asks
@@ -6024,7 +6044,7 @@ ${inviteIx}`;
       const codename = text(body.codename);
       if (!CODENAME_RE.test(codename)) throw badPin();
       const found = await operativeByCodename(codename);
-      return pinTry(found && found.role !== "retired" ? found : null, codename, tag, blinded);
+      return pinTry(found && found.role !== "retired" && !dormant(found) ? found : null, codename, tag, blinded);
     },
     // The same, asked by someone who is signed in: for the keys an account is
     // about to change to, with the `epoch` the device has just picked for
@@ -6043,9 +6063,8 @@ ${inviteIx}`;
       return json(200, { evaluated: pinAnswer(me.id, tag, epoch, blinded) });
     },
     async "/whoami"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
+      const me = await requireOperative(req, route, bodyText);
       if (body.gen !== GENERATION) throw new HttpError(409, "needs_update", OUT_OF_DATE);
-      if (dormant(me)) return json(200, { codename: me.codename, kind: me.kind, deactivated: true, server_time: iso(now()) });
       const [legacy, bookRow, had] = await Promise.all([legacyOf(me), backend.getBook(me.id), countsOf(me)]);
       const counts = had.row ? had : await changeCounts(me, (c) => c, true);
       const inviter = recruits(me);
@@ -6106,7 +6125,7 @@ ${inviteIx}`;
     },
     // The public keys behind a set of cards. Not signed, and nobody is asked
     // who they are: this is how an account reads its contacts' keys (and
-    // sees that one changed them, deactivated or is gone) without the station
+    // sees that one changed them or is gone) without the station
     // learning whose contacts they are. Only someone who was given a card
     // can ask about it (it is 128 random bits), so this cannot be used to
     // find out which usernames exist.
@@ -6123,13 +6142,12 @@ ${inviteIx}`;
           op = openOperative(row);
         } catch {
         }
-        if (op && typeof op.card === "string" && op.role !== "retired") found.set(op.card, op);
+        if (op && typeof op.card === "string" && op.role !== "retired" && !dormant(op)) found.set(op.card, op);
       }
       return json(200, {
         cards: cards.map((card) => {
           const op = found.get(card);
           if (!op) return null;
-          if (dormant(op)) return { codename: op.codename, kind: op.kind, off: true };
           return { codename: op.codename, kind: op.kind, enc_pub: op.enc_pub, sig_pub: op.sig_pub, kem_pub: op.kem_pub ?? null };
         })
       });
@@ -6138,7 +6156,7 @@ ${inviteIx}`;
     // PIN to make its keys gets the try back by signing any request with them
     // (see requireOperative); this is the one to send when no other is due.
     async "/account/ping"(req, route, bodyText) {
-      await requireOperative(req, route, bodyText, { dormantOk: true });
+      await requireOperative(req, route, bodyText);
       return json(200, { ok: true });
     },
     // An account from before contact lists puts the key of its list on file,
@@ -6364,7 +6382,7 @@ ${me.id}`));
     },
     // An account that already exists uses an invitation to connect with
     // whoever sent it: this is how two people find each other again after a
-    // connection was deleted or an account was deactivated. It leaves its
+    // connection was deleted. It leaves its
     // hello, exactly as a new account does when it signs up with one. Not
     // signed: the station is not told which account this is, and whoever
     // holds the link may use it. No account is made, so the inviter's place
@@ -6385,6 +6403,27 @@ ${me.id}`));
       const used = sealNote(ix, { ...inv, used: { how: "accept", hello, at: iso(now()) }, until: now() + COUNTS_KEPT_MS });
       if (!await backend.updateMark(ix, used, row.sealed)) throw bad;
       return json(200, { used: true });
+    },
+    // Someone who already has an account looked at an invitation and said
+    // no. It is used up from that moment: the link works for nobody. Not
+    // signed, like /invites/use: the station is not told who declined, and
+    // whoever holds the link may. The inviter's device learns of it when it
+    // next looks (/invites/look), and the place comes back when it closes it.
+    async "/invites/decline"(req, route, bodyText, body) {
+      if (!/^application\/json\b/i.test(req.headers.get("content-type") ?? "")) throw new HttpError(400, "bad_request", "Body must be JSON.");
+      const bad = new HttpError(403, "invalid_invite", "That invitation is not valid, already used, or expired.");
+      const { invite } = body;
+      if (typeof invite !== "string" || !INVITE_CODE_RE.test(invite)) throw bad;
+      const ix = inviteIxOf(invite);
+      const found = await inviteAt(ix);
+      if (!found) throw bad;
+      const { row, inv } = found;
+      if (inv.used?.how === "decline" && !inv.closed) return json(200, { declined: true });
+      if (!inviteLive(inv)) throw bad;
+      if (inv.kind === "agent" || inv.grant === "handler") throw new HttpError(403, "wrong_invite", "That invitation is for making a new account. It cannot connect an account that already exists.");
+      const used = sealNote(ix, { ...inv, used: { how: "decline" } });
+      if (!await backend.updateMark(ix, used, row.sealed)) throw bad;
+      return json(200, { declined: true });
     },
     // Take one of your own invitations off the books: cancel it while it is
     // open, give up one that expired, or clear one that was used once the
@@ -6412,18 +6451,23 @@ ${me.id}`));
       if (!await removeAgent(me, body, emptied)) throw new HttpError(404, "no_such_contact", "You have no AI agent with that username.");
       return json(200, { removed: text(body.codename).toLowerCase(), account_deleted: true });
     },
-    // Deactivate your own account. Its device names what goes with it (the
-    // station has no list of it): the mailboxes it shares with its contacts,
-    // which are closed and emptied, so each contact's device sees that the
-    // connection is over; its open invitations; and the AI agents it set
-    // up, which are deleted. All of it in this same step, and its contact
-    // list is deleted. Nobody else's account or connections are touched.
-    // The username and keys stay, so the same person can sign in later and
-    // reactivate; they then need new invitations to connect with anyone.
-    // (Asking again finishes a deactivation that failed half way.)
-    async "/account/deactivate"(req, route, bodyText, body) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
-      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot deactivate itself. The person who set it up can delete it.");
+    // Delete your own account, for good. Its device names what goes with
+    // it (the station has no list of it): the mailboxes it shares with its
+    // contacts, which are closed and emptied, so each contact's device sees
+    // that the connection is over (and is told nothing else); its open
+    // invitations; and the AI agents it set up, which are deleted. All of
+    // it in this same step. Then its contact list, its row and its count of
+    // invitations go: the username is free, and nothing on file says the
+    // account was here. Nobody else's account or connections are touched,
+    // and whoever invited it does not get the place back. There is no way
+    // back: the same person needs a new invitation and starts a new account.
+    // The admin's account cannot be deleted (nobody could make another).
+    // (Asked again after it failed half way, it finishes; once the row is
+    // gone the keys are not known any more, which is what was asked for.)
+    async "/account/delete"(req, route, bodyText, body) {
+      const me = await requireOperative(req, route, bodyText);
+      if (me.kind === "agent") throw new HttpError(403, "forbidden", "An AI agent cannot delete itself. The person who set it up can delete it.");
+      if (me.role === "admin") throw new HttpError(403, "forbidden", "The admin account cannot be deleted.");
       const close = boxesToClose(route, body);
       const invites = body.invites ?? [];
       const agents = body.agents ?? [];
@@ -6440,19 +6484,9 @@ ${me.id}`));
       await emptyBoxes(close, "gone");
       for (const entry of invites) await closeInvite(me, entry, "all");
       for (const entry of agents) await removeAgent(me, entry);
-      await setDormant(me.id, true);
       await clearOut(me);
-      await backend.removeBook(me.id);
-      return json(200, { codename: me.codename, deactivated: true });
-    },
-    async "/account/reactivate"(req, route, bodyText) {
-      const me = await requireOperative(req, route, bodyText, { dormantOk: true });
-      if (dormant(me)) {
-        await clearOut(me);
-        await backend.removeBook(me.id);
-        await setDormant(me.id, false);
-      }
-      return json(200, { codename: me.codename, reactivated: true });
+      await eraseAccount(me);
+      return json(200, { codename: me.codename, deleted: true });
     },
     // An account's device has taken connections from before 2026-12-11 into
     // its own contact list (`contacts`: their usernames), or its owner
@@ -6714,7 +6748,7 @@ ${me.id}`));
     // new one. `keys_changed`: one of the two has new keys, so what is
     // waiting can never be opened; each message is destroyed and its sender
     // still sees how it went. `gone`: the connection is being deleted or an
-    // account deactivated, and nothing of the mailbox is kept.
+    // account deleted, and nothing of the mailbox is kept.
     async "/box/clear"(req, route, bodyText, body) {
       if (body.how !== "gone" && body.how !== "keys_changed") throw new HttpError(400, "bad_request", "Say how: keys_changed or gone.");
       const ixs = requireBoxes(route, body, `${body.how}
@@ -6901,6 +6935,9 @@ function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
     async updateOperative(id, sealed, expected, cardIx) {
       const change = cardIx == null ? { sealed } : { sealed, card_ix: cardIx };
       return (await rest("PATCH", `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, change)).length > 0;
+    },
+    async allOperatives() {
+      return readAll("/operatives", "id");
     },
     async removeOperative(id) {
       await rest("DELETE", `/operatives?id=eq.${q(id)}`, void 0, { returning: false });

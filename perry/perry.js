@@ -282,7 +282,7 @@ export function createPerry({
       info = await api.whoami(me);
     } catch (e) {
       if (e instanceof ApiError && e.status === 401) {
-        note('the server does not accept my keys: the account was deleted (its owner deleted the connection or deactivated), or the username is locked for a while after wrong guesses by someone. Looking again later; to end this, run: node perry.mjs stop');
+        note('the server does not accept my keys: the account was deleted (its owner deleted the connection or their own account), or the username is locked for a while after wrong guesses by someone. Looking again later; to end this, run: node perry.mjs stop');
         return 'refused';
       }
       throw e;

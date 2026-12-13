@@ -260,3 +260,10 @@ p.from { font-size: 1rem; }
 .star-on svg { fill: currentColor; }
 .star:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
 .list-label { margin: 0.4rem 0 -0.5rem; font-size: 0.6875rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--dim); }
+
+/* the two answers to an invitation link */
+.choice { display: block; width: 100%; text-align: left; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--edge); border-radius: 14px; padding: 0.95rem 1rem; cursor: pointer; }
+.choice strong { display: block; font-size: 1.05rem; }
+.choice span { color: var(--dim); font-size: 0.92rem; }
+.choice:hover, .choice:focus-visible { border-color: var(--ink); }
+.declined { color: var(--red); }

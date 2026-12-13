@@ -47,6 +47,9 @@ export function createMemoryBackend() {
       return true;
     },
     /** Remove an operative and everything that refers to them (FK cascade in Postgres). */
+    async allOperatives() {
+      return [...operatives.values()].map(copy);
+    },
     async removeOperative(id) {
       operatives.delete(id);
       for (const [k, c] of channels) if (c.a === id || c.b === id) channels.delete(k);

@@ -349,8 +349,8 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
   /**
    * The public keys behind a set of cards (see "connections" in
    * core/crypto.js), asked without saying who asks. Resolves to a map: card
-   * -> `{ codename, kind, enc_pub, sig_pub, kem_pub }`, `{ codename, kind,
-   * off: true }` for a deactivated account, or null where there is none.
+   * -> `{ codename, kind, enc_pub, sig_pub, kem_pub }`, or null where there
+   * is none (a deleted account's card answers like one nobody ever had).
    */
   async function lookCards(cards) {
     const out = new Map();
@@ -380,7 +380,10 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
   //           was not left at the meeting place yet), fav (starred as a
   //           favorite: only this device's own list knows) }
   // invites   invitations this account has out: { link, keep, label, kind,
-  //           grant, expires, collected (taken in; only closing is left) }
+  //           grant, expires, collected (taken in; only closing is left),
+  //           declined (someone with an account said no to it), shut (and
+  //           it is closed on the server: only this note of it is left,
+  //           until its owner removes it or it would have expired) }
   // members   (the admin) organizers it appointed: { codename, hint, card }
   // pending   invitations of others it is in the middle of using:
   //           { code, hello, name, mark }
@@ -394,6 +397,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
   const KEEP_RE = /^[A-Za-z0-9_-]{22}$/;
   const INVITE_CODE_RE = /^[A-Za-z0-9_-]{24}$/;
   const LEGACY_UNTIL = Date.UTC(2027, 1, 1); // connections from before 2026-12-11 are taken over until then, and never after
+  const MAX_DECLINED_NOTES = 10;
   const newKeep = () => b64u(randomBytes(16));
   const blankContact = () => ({ tie: null, card: null, mine: false, hint: null, keep: null, w: false, fav: false });
   function readBook(raw) {
@@ -416,7 +420,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       }
       for (const i of arr(raw.invites)) {
         if (!isInviteLink(i?.l) || typeof i.k !== 'string' || !KEEP_RE.test(i.k)) continue;
-        B.invites.push({ link: i.l, keep: i.k, label: cleanHint(i.h), kind: i.a === 1 ? 'agent' : 'human', grant: i.g === 1 ? 'handler' : 'contact', expires: Number.isFinite(i.e) ? i.e : 0, collected: i.c === 1, only: i.o === 1 });
+        B.invites.push({ link: i.l, keep: i.k, label: cleanHint(i.h), kind: i.a === 1 ? 'agent' : 'human', grant: i.g === 1 ? 'handler' : 'contact', expires: Number.isFinite(i.e) ? i.e : 0, collected: i.c === 1, only: i.o === 1, declined: i.d === 1, shut: i.s === 1 });
       }
       for (const m of arr(raw.members)) {
         if (CODENAME_RE.test(String(m?.n ?? ''))) B.members.push({ codename: m.n, hint: cleanHint(m.h), card: isSoundCard(m.c) ? m.c : null });
@@ -443,7 +447,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       v: 2,
       ...(B.legacyDone ? { x: 1 } : {}),
       contacts,
-      ...(B.invites.length ? { invites: B.invites.map((i) => ({ l: i.link, k: i.keep, ...(i.label ? { h: i.label } : {}), ...(i.kind === 'agent' ? { a: 1 } : {}), ...(i.grant === 'handler' ? { g: 1 } : {}), e: i.expires, ...(i.collected ? { c: 1 } : {}), ...(i.only ? { o: 1 } : {}) })) } : {}),
+      ...(B.invites.length ? { invites: B.invites.map((i) => ({ l: i.link, k: i.keep, ...(i.label ? { h: i.label } : {}), ...(i.kind === 'agent' ? { a: 1 } : {}), ...(i.grant === 'handler' ? { g: 1 } : {}), e: i.expires, ...(i.collected ? { c: 1 } : {}), ...(i.only ? { o: 1 } : {}), ...(i.declined ? { d: 1 } : {}), ...(i.shut ? { s: 1 } : {}) })) } : {}),
       ...(B.members.length ? { members: B.members.map((m) => ({ n: m.codename, ...(m.hint ? { h: m.hint } : {}), ...(m.card ? { c: m.card } : {}) })) } : {}),
       ...(B.pending.length ? { pending: B.pending.map((p) => ({ c: p.code, h: p.hello, n: p.name, m: p.mark })) } : {}),
       ...(B.was.length ? { was: B.was } : {}),
@@ -478,7 +482,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
    *  - invitations of this account that were used are collected: the hello
    *    says who used it and holds the secret the two now share;
    *  - every contact's public keys are looked up by their card. A contact
-   *    whose account is gone or deactivated is dropped;
+   *    whose account is gone is dropped;
    *  - a shared secret is good for the pair of keys it was made between. If
    *    either side's keys changed, or its mailboxes were closed for a key
    *    change, the two agree on a new one at their meeting place: the first
@@ -498,19 +502,15 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     // An account from before post-quantum keys has none on file. Its keys
     // already hold one (it comes from the same PIN or passphrase), so it is
     // put on file here, once, the first time the account looks in.
-    if (!me.deactivated && me.kem_pub == null) {
+    if (me.kem_pub == null) {
       // (refused as "already there": another of this account's devices got in first, and the check below says whether with the same key)
       await call(identity, '/identity/kem', { kem_pub: mine.kem_pub }).catch((e) => { if (!(e instanceof ApiError && e.status === 409)) throw e; });
       me = await call(identity, '/whoami', { gen: GENERATION });
     }
-    if (!me.deactivated && me.kem_pub !== mine.kem_pub) {
+    if (me.kem_pub !== mine.kem_pub) {
       throw new ApiError(409, 'key_mismatch', 'The server holds a different encryption key for this account than this device makes, so nothing was opened or sent. Tell whoever runs the server.');
     }
     const st = stateOf(identity);
-    if (me.deactivated) {
-      Object.assign(st, { ties: new Map(), contacts: [], members: [], invites: [], inboxes: new Map(), was: [] });
-      return { me, key: null, B: readBook(null), rev: 0 };
-    }
     const retry = (e, code) => {
       if (e instanceof ApiError && e.code === code && !again) return openAccount(identity, undefined, edit, true);
       throw e;
@@ -641,8 +641,11 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     // ---- this account's own invitations ----
     const toClose = [];
     const hellos = [];
-    if (B.invites.length) {
-      const codes = B.invites.map((i) => codeOf(i.link));
+    // (a declined one that is closed is only a note for its owner: the server is not asked about it again)
+    B.invites = B.invites.filter((i) => !i.shut || i.expires > at); // (its note runs out when the invitation would have)
+    const out = B.invites.filter((i) => !i.shut);
+    if (out.length) {
+      const codes = out.map((i) => codeOf(i.link));
       let states = [];
       for (let i = 0; i < codes.length; i += INVITES_AT_ONCE) {
         const some = codes.slice(i, i + INVITES_AT_ONCE);
@@ -650,13 +653,16 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
         if (!Array.isArray(data?.invites) || data.invites.length !== some.length) throw senseless();
         states = states.concat(data.invites);
       }
-      B.invites.forEach((inv, i) => {
+      out.forEach((inv, i) => {
         const s = states[i];
         // (a used one is closed as collected: what its hello held is on the list, saved, before the server is asked)
         const close = () => toClose.push({ inv, code: codes[i], collected: inv.collected || s?.state === 'used' });
         if (inv.collected || !s || s.state === 'expired') { close(); return; }
-        if (s.state === 'open') { if (Number.isFinite(Date.parse(s.expires_at))) inv.expires = Date.parse(s.expires_at); inv.only = s.only === 'member'; return; }
+        // (the time it runs out is never later than this device was first told: a note of it cannot be kept alive from outside)
+        if (s.state === 'open') { if (Number.isFinite(Date.parse(s.expires_at))) inv.expires = Math.min(inv.expires, Date.parse(s.expires_at)); inv.only = s.only === 'member'; return; }
         if (s.state !== 'used') throw senseless();
+        // (someone who has an account said no: nobody to connect with; it is closed, and the list keeps a note of it)
+        if (s.how === 'decline') { inv.declined = true; close(); return; }
         if (s.how !== 'failed' && typeof s.hello === 'string') {
           try { hellos.push({ inv, who: openHello(inv.link, s.hello) }); } catch { /* not made with this invitation: nobody to connect with */ }
         }
@@ -707,7 +713,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     const live = new Map(); // username -> public keys
     for (const [name, e] of [...B.contacts]) {
       const keys = e.card ? cards.get(e.card) : legacyKeys.get(name);
-      // Gone, deactivated, or a connection the server no longer lists and this device never had a card for.
+      // Gone, or a connection the server no longer lists and this device never had a card for.
       if (!keys || keys.off) {
         // An AI agent this account set up, and its account is gone: if its
         // deletion stopped half way, asking again finishes it (and changes
@@ -837,7 +843,12 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     for (const { inv, code, collected } of toClose) {
       try {
         const done = await call(identity, '/invites/close', { code, keep: inv.keep, ...(collected ? { collected: true } : {}) });
-        B.invites = B.invites.filter((i) => i !== inv);
+        if (inv.declined) {
+          inv.shut = true;
+          // (a few notes of declined invitations at most: the oldest go first)
+          const notes = B.invites.filter((i) => i.shut);
+          if (notes.length > MAX_DECLINED_NOTES) B.invites = B.invites.filter((i) => !notes.slice(0, notes.length - MAX_DECLINED_NOTES).includes(i));
+        } else B.invites = B.invites.filter((i) => i !== inv);
         // (a place that came back shows at once, not at the next look)
         if (me.circle && Number.isInteger(done?.used)) me.circle.used = done.used;
       } catch (err) { if (identity?.wiped) throw err; }
@@ -882,8 +893,9 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
         };
       }).sort((x, y) => x.codename.localeCompare(y.codename));
       st.members = B.members.map((m) => ({ codename: m.codename, ...(m.hint ? { hint: m.hint } : {}) })).sort((x, y) => x.codename.localeCompare(y.codename));
-      st.invites = B.invites.filter((i) => !i.collected && i.expires > at).map((i) => ({
+      st.invites = B.invites.filter((i) => (i.declined || !i.collected) && i.expires > at).map((i) => ({
         id: codeOf(i.link), kind: i.kind, grant: i.grant, label: i.label, expires_at: new Date(i.expires).toISOString(), ...(i.only ? { only: 'member' } : {}),
+        ...(i.declined ? { declined: true } : {}),
       }));
       // (what was found waiting, for the mailboxes still in use)
       st.inboxes = new Map([...inboxes].filter(([name, v]) => st.ties.get(name) === v.tie).map(([name, v]) => [name, v.list]));
@@ -933,7 +945,6 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     return {
       ...rest,
       fingerprint: keyFingerprint(mine.enc_pub, mine.sig_pub, mine.kem_pub),
-      // (a deactivated account is told only that: it has no contacts and nothing waiting)
       // A contact with no post-quantum key on file yet (`kem_pub: null`) cannot be written to until they sign in once.
       contacts: st.contacts.map((c) => ({ ...c, fingerprint: keyFingerprint(c.enc_pub, c.sig_pub, c.kem_pub ?? null) })),
       // the admin sees which organizers they appointed, and nothing of those organizers' own contacts
@@ -1187,7 +1198,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       let made = null;
       await change(identity, (B, { card, at, save }) => {
         if (made) return null; // (a second look, after the first had made it)
-        if (B.invites.length >= MAX_OPEN_INVITES) throw new ApiError(429, 'too_many', 'Too many open invitations. Cancel one first.');
+        if (B.invites.filter((i) => !i.shut).length >= MAX_OPEN_INVITES) throw new ApiError(429, 'too_many', 'Too many open invitations. Cancel one first.');
         const fresh = newInvite(card);
         const inv = {
           link: fresh.link, keep: fresh.keep, label: cleanHint(label), kind: grant !== 'handler' && kind === 'agent' ? 'agent' : 'human',
@@ -1221,7 +1232,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       await whoami(identity);
       return { invites: stateOf(identity).invites.map((i) => ({ ...i })) };
     },
-    /** Cancel an invitation (`id` from createInvite or listInvites). */
+    /** Cancel an invitation (`id` from createInvite or listInvites), or remove the note of one that was declined. */
     async revokeInvite(identity, id) {
       let revoked = false;
       let used = false;
@@ -1229,6 +1240,8 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       await change(identity, (B, { save }) => {
         const inv = B.invites.find((i) => codeOf(i.link) === id);
         if (!inv) return null;
+        // (declined and closed already: only the note goes, and the server is not asked)
+        if (inv.shut) { B.invites = B.invites.filter((i) => i !== inv); revoked = true; return null; }
         // Used before this look, which has just taken in whoever used it: too late to cancel, and said so.
         if (inv.collected) { used = true; return null; }
         return async () => {
@@ -1258,8 +1271,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
         done = true;
         return null;
       });
-      // (a deactivated account has no list to change: say so rather than pretend)
-      if (!done) throw new ApiError(409, 'deactivated', 'This account is deactivated. Reactivate it first.');
+      if (!done) throw new ApiError(503, 'busy', 'That was not saved. Try again.');
     },
     /**
      * Delete the connection with one contact, and every message either way.
@@ -1388,31 +1400,37 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
       return { connected };
     },
     /**
-     * Deactivate the account. The request names what goes with it, since
-     * the server has no list of it: the mailboxes shared with its contacts,
-     * its open invitations and the AI agents it set up. The server deals
-     * with all of it in the same step, and deletes the contact list.
+     * An account that already exists says no to an invitation. It is used
+     * up from that moment. Not signed: the server is not told who declined.
      */
-    async deactivate(identity) {
+    async declineInvite(identity, invite) {
+      const { code } = await memberInvite(identity, invite);
+      const tell = () => ask('/invites/decline', { invite: code }, false);
+      // (no answer is not a no: asked again, the server answers as it did the first time)
+      await tell().catch((e) => { if (identity?.wiped || !noAnswer(e)) throw e; return tell(); });
+      return { declined: true };
+    },
+    /**
+     * Delete the account, for good. The request names what goes with it,
+     * since the server has no list of it: the mailboxes shared with its
+     * contacts, its open invitations and the AI agents it set up. The server
+     * deals with all of it in the same step, and then deletes the account,
+     * its contact list and its count of invitations. There is no way back.
+     */
+    async deleteAccount(identity) {
       const done = await inTurn(identity, async () => {
-        const { me, key, B } = await openAccount(identity);
+        const { key, B } = await openAccount(identity);
         key?.fill(0);
-        // (asked again to finish a deactivation: there is nothing left to name)
-        if (me.deactivated) return call(identity, '/account/deactivate', {});
         const boxes = [...[...B.contacts].filter(([, e]) => e.tie).map(([name, e]) => [name, e.tie]), ...B.was].flatMap(([name, tie]) => bothBoxes(identity, name, tie));
         const kinds = new Map(stateOf(identity).contacts.map((c) => [c.codename, c.kind]));
-        return call(identity, '/account/deactivate', {
-          ...closing('/account/deactivate', boxes),
-          invites: B.invites.map((i) => ({ code: codeOf(i.link), keep: i.keep, ...(i.collected ? { collected: true } : {}) })),
+        return call(identity, '/account/delete', {
+          ...closing('/account/delete', boxes),
+          invites: B.invites.filter((i) => !i.shut).map((i) => ({ code: codeOf(i.link), keep: i.keep, ...(i.collected ? { collected: true } : {}) })),
           agents: [...B.contacts].filter(([name, e]) => e.keep && kinds.get(name) === 'agent').map(([name, e]) => ({ codename: name, keep: e.keep })),
         });
       });
       accounts.delete(identity.codename);
       return done;
-    },
-    async reactivate(identity) {
-      accounts.delete(identity.codename);
-      return call(identity, '/account/reactivate');
     },
 
     /**
@@ -1431,7 +1449,6 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
     async rotateKeys(identity, next, { tag, epoch, ticket } = {}) {
       const done = await inTurn(identity, async () => {
         const { key, B } = await openAccount(identity);
-        if (!key) throw new ApiError(403, 'deactivated', 'This account is deactivated. Reactivate it to use D3Dr0p again.');
         let wrapped;
         try { wrapped = wrapBookKey(next, key); } finally { key.fill(0); }
         // (the ones in use, and the few that were replaced lately, which are closed already)
@@ -1439,7 +1456,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
         // Its open invitations are cancelled in the same step: their links are
         // on the list, which whoever held the old keys could read. (One used a
         // moment ago stays for the look below, which collects its hello.)
-        const invites = B.invites.map((i) => ({ code: codeOf(i.link), keep: i.keep, ...(i.collected ? { collected: true } : {}) }));
+        const invites = B.invites.filter((i) => !i.shut).map((i) => ({ code: codeOf(i.link), keep: i.keep, ...(i.collected ? { collected: true } : {}) }));
         const ts = String(Date.now() + clockOffset);
         const { enc_pub, sig_pub, kem_pub } = publicIdentity(next);
         try {
@@ -1548,7 +1565,7 @@ export function createClient({ baseUrl = '', fetchImpl, transport, relayKey, tim
           let back = null;
           let gone = false;
           try { back = await takeBack(); } catch (e) { gone = e instanceof ApiError && e.status === 404; }
-          // Nothing there to take back: the server removed it (the connection was deleted, an account deactivated, or the hand-in came too late).
+          // Nothing there to take back: the server removed it (the connection was deleted, an account deleted, or the hand-in came too late).
           // Only a refusal of the first hand-in says for certain that it never arrived.
           if (gone) {
             throw new Error(first instanceof ApiError && first.status < 500

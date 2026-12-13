@@ -78,6 +78,9 @@ export function createSupabaseBackend({ url, serviceKey, fetchImpl = fetch }) {
       const change = cardIx == null ? { sealed } : { sealed, card_ix: cardIx };
       return (await rest('PATCH', `/operatives?id=eq.${q(id)}&sealed=eq.${q(expected)}`, change)).length > 0;
     },
+    async allOperatives() {
+      return readAll('/operatives', 'id');
+    },
     async removeOperative(id) {
       await rest('DELETE', `/operatives?id=eq.${q(id)}`, undefined, { returning: false });
     },

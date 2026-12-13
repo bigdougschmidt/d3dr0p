@@ -43,7 +43,7 @@ export function explain(e) {
     switch (e.code) {
       case 'unauthorized': return 'That username and passphrase do not match an account. Check both and try again. After 10 wrong tries, sign-in is blocked for 15 minutes.';
       case 'clock_skew': return "Your device's clock is off. Turn on automatic date and time, then try again.";
-      case 'invalid_invite': return 'This invitation was already used, was cancelled, or has expired. Ask for a new one.';
+      case 'invalid_invite': return 'This invitation was already used, was declined or cancelled, or has expired. Ask for a new one.';
       case 'codename_taken': return 'That username is taken. Choose another.';
       case 'burned': {
         const why = GONE[e.data?.burn_method] ?? 'deleted';
@@ -63,7 +63,6 @@ export function explain(e) {
       case 'forbidden': return 'Your account is not allowed to do that.';
       case 'circle_full': return 'You have brought in three new people or AI agents, which is all one account can (open invitations count). Cancel an invitation, or delete an AI agent you set up, first. You can still invite someone who already has an account.';
       case 'not_ready': return e.message;
-      case 'deactivated': return 'This account is deactivated. Sign in again to reactivate it.';
       case 'own_invite':
       case 'wrong_invite':
       case 'already_connected':
