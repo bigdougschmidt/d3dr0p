@@ -242,7 +242,7 @@ export function App() {
     misses.current = 0;
     setFlash('');
     setSession({ identity, me, passkey });
-    setRemind(me.role === 'admin' && Boolean(passkey?.checked));
+    setRemind(me.role === 'admin' && Boolean(passkey));
     // Signed in to use an invitation: that comes first.
     setView(next ?? (joining ? { name: 'connect', invite: joining } : { name: 'home' }));
     setJoining('');
@@ -366,7 +366,7 @@ export function App() {
                       {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
                     </button>
                   )}
-                  {session.passkey?.checked && <button type="button" class="link" onClick={() => pick('recovery')}>Recovery code</button>}
+                  {session.passkey && <button type="button" class="link" onClick={() => pick('recovery')}>Recovery code</button>}
                   {session.me.contacts.length > 0 && <button type="button" class="link" onClick={() => pick('codes')}>Security codes</button>}
                   <button type="button" class="link" onClick={() => pick('tips')}>Pro Tips</button>
                   <hr class="bar-menu-sep" />
@@ -2097,7 +2097,8 @@ function RecoveryCode({ session, go, rekey, alive, proofFailed, proofPassed, bac
     };
   }, [mode]);
 
-  if (!session.passkey?.checked) {
+  // (any passkey: every passkey account's keys are made with the server's part now, whenever its passkey was made)
+  if (!session.passkey) {
     return (
       <section class="screen">
         <h1 class="title">Recovery code</h1>

@@ -460,6 +460,13 @@ try {
   // --- a wrong PIN is told apart from a right one. (Until 2026-12-09 an
   // account from before the server checked PINs was moved over at this
   // point; that older way of making keys is gone from the app.)
+  // a passkey from before the app marked them has a recovery code like any other
+  await menu(third.page, 'Recovery code');
+  await field(third.page, 'PIN').fill(PIN.organizer);
+  await click(third.page, 'Show my recovery code');
+  await third.page.getByRole('heading', { name: 'Your recovery code', exact: true }).waitFor();
+  assert.equal(await third.page.locator('.recovery span').count(), 13);
+  await click(third.page, 'Done');
   await click(third.page, 'Sign out');
   await third.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
   await click(third.page, 'Sign in');
