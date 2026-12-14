@@ -1160,7 +1160,16 @@ function Tips({ session, go }) {
         <li><strong>Compare security codes once.</strong> Do it in person or on a call (Security codes in the menu). If a contact’s code changes later, ask them why before you send anything.</li>
         <li><strong>Let messages expire.</strong> Pick a short lifetime when you write: a message nobody has read disappears by itself.</li>
         <li><strong>Keep names made up.</strong> Choose a username and descriptions that mean something only to you. Real names defeat the point.</li>
-        <li><strong>Guard your PIN.</strong> Nobody can reset it. If you forget it or lose your device, you need a new invitation, so keep it somewhere safe that is not this phone.</li>
+        <li><strong>Guard your PIN.</strong> Nobody can reset it. If you forget it, you need a new invitation, so keep it somewhere safe that is not this phone. A long PIN with letters is much harder to guess.</li>
+        <li><strong>One account, one device.</strong> Your account lives on the device you set it up on. You cannot add a second phone, tablet, or computer.</li>
+        {session.passkey && (
+          <li><strong>Save a recovery code if you want a way back.</strong> If your passkey is deleted, the code and your PIN get you back in (Recovery code in the menu). Keep the code away from your PIN.</li>
+        )}
+        <li><strong>Changing your PIN clears the slate.</strong> Unread messages and unused invitations are deleted, and your security code changes. Tell your contacts.</li>
+        <li><strong>Invitations work once and last 24 hours.</strong> Send each one to one person. If they decline it, the link stops working.</li>
+        <li><strong>A missing contact left.</strong> If someone is gone from your list, they deleted their account or their connection with you. Either of you can delete the connection under Manage contacts.</li>
+        <li><strong>Deleting your account is for good.</strong> There is no way to bring it back, and your username becomes free for anyone.</li>
+        <li><strong>Use a private window, and sign out when you are done.</strong> No website can erase your browser history; a private window keeps nothing once you close it. The app signs you out after 5 minutes without activity.</li>
       </ul>
       <Back go={go} />
     </section>

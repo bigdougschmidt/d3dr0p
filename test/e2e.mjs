@@ -229,10 +229,11 @@ try {
   // nothing of the account's pages is left on the Messages screen, nor the reading rules
   for (const gone of ['Manage contacts', 'Change PIN', 'Security codes']) assert.equal(await asset.page.getByRole('button', { name: gone, exact: true }).count(), 0, gone);
   assert.equal(await asset.page.getByText('you have 10 minutes to read it').count(), 0);
-  // Pro Tips: five tips, and Back returns to Messages
+  // Pro Tips: twelve tips at most, and Back returns to Messages
   await menu(asset.page, 'Pro Tips');
   await asset.page.getByRole('heading', { name: 'Pro Tips', exact: true }).waitFor();
-  assert.equal(await asset.page.locator('.points li').count(), 5);
+  assert.equal(await asset.page.locator('.points li').count(), 12);
+  await asset.page.getByText('Save a recovery code if you want a way back.').waitFor();
   await asset.page.getByText('you have 10 minutes to read it').waitFor();
   await asset.page.getByText('asks for Face ID before it opens').waitFor();
   await snap(asset.page, '05e-pro-tips');
