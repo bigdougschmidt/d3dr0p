@@ -47,7 +47,9 @@ async function phone(name) {
   });
   const faceId = (ok) => cdp.send('WebAuthn.setUserVerified', { authenticatorId, isUserVerified: ok });
   const passkeys = async () => (await cdp.send('WebAuthn.getCredentials', { authenticatorId })).credentials;
-  return { ctx, page, faceId, passkeys };
+  /** The passkeys are deleted from the phone, by accident or on purpose. */
+  const losePasskeys = () => cdp.send('WebAuthn.clearCredentials', { authenticatorId });
+  return { ctx, page, faceId, passkeys, losePasskeys };
 }
 const KEY = {
   chief: 'https://en.wikipedia.org/wiki/Dead_drop#Considerations-chief-edition-1961',
@@ -219,7 +221,7 @@ try {
   // the menu under the username holds the account's pages, in this order, and Delete account sits below a separator
   await asset.page.getByRole('button', { name: /^Account options for / }).click();
   assert.deepEqual(await accountMenu(asset.page).getByRole('button').allInnerTexts(),
-    ['Invite', 'Manage contacts', 'Change PIN', 'Security codes', 'Pro Tips', 'Delete account']);
+    ['Invite', 'Manage contacts', 'Change PIN', 'Recovery code', 'Security codes', 'Pro Tips', 'Delete account']);
   assert.equal(await accountMenu(asset.page).locator('hr').count(), 1);
   await snap(asset.page, '05d-account-menu');
   await asset.page.keyboard.press('Escape');
@@ -786,13 +788,138 @@ try {
   await click(asset.page, 'Sign in with Face ID');
   await home(asset.page).waitFor();
 
+  // --- the recovery code: off unless asked for, shown after a glance, and the way back in when the passkey is gone
+  const RECOVERY = /^([A-Z2-7]{4} ){12}[A-Z2-7]{4}$/;
+  const recoveryShown = async (page) => {
+    await page.getByRole('heading', { name: 'Your recovery code', exact: true }).waitFor();
+    const code = (await page.locator('.recovery span').allTextContents()).join(' ');
+    assert.match(code, RECOVERY);
+    return code;
+  };
+  await home(chief.page).waitFor();
+  // the only admin is reminded on Messages; nobody else is
+  await chief.page.getByText('You are the only admin. If this passkey is lost, nobody can ever invite a Host again.').waitFor();
+  assert.equal(await asset.page.getByText('You are the only admin.').count(), 0);
+  await snap(chief.page, '15p-admin-reminder');
+  await click(chief.page, 'Save a recovery code');
+  await chief.page.getByRole('heading', { name: 'Recovery code', exact: true }).waitFor();
+  await chief.page.getByText('The risk you take on.').waitFor();
+  await snap(chief.page, '15q-recovery-intro');
+  assert.equal(await chief.page.locator('.recovery').count(), 0, 'no code on the screen until it is asked for');
+  // a glance is not enough: the PIN is asked for too
+  await field(chief.page, 'PIN').fill('915274');
+  await click(chief.page, 'Show my recovery code');
+  await chief.page.getByText('That is not your PIN.').waitFor();
+  assert.equal(await chief.page.locator('.recovery').count(), 0);
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Show my recovery code');
+  const code1 = await recoveryShown(chief.page);
+  await snap(chief.page, '15r-recovery-shown');
+  await click(chief.page, 'Copy');
+  await chief.page.getByRole('button', { name: 'Copied', exact: true }).waitFor();
+  assert.equal(await chief.page.evaluate(() => navigator.clipboard.readText()), code1);
+  await chief.page.evaluate(() => navigator.clipboard.writeText(''));
+  // put away, the code leaves the screen; asked for again, it is the same code
+  await putAway(chief.page);
+  await chief.page.getByRole('heading', { name: 'Recovery code', exact: true }).waitFor();
+  assert.equal(await chief.page.locator('.recovery').count(), 0);
+  assert.equal((await chief.page.content()).includes(code1.slice(0, 9)), false);
+  assert.equal(await field(chief.page, 'PIN').inputValue(), '', 'the PIN is asked for again');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Show my recovery code');
+  assert.equal(await recoveryShown(chief.page), code1);
+  await click(chief.page, 'Done');
+  // a code somebody may have seen: a new passkey on this device ends it. The PIN is asked for first.
+  await chief.page.getByText('Think someone has seen your code?').click();
+  await chief.page.getByRole('button', { name: 'Make a new passkey', exact: true }).click();
+  await field(chief.page, 'PIN').fill('915274');
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('That is not your PIN.').waitFor();
+  assert.equal((await chief.passkeys()).length, 1, 'no passkey is made for a wrong PIN');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('PIN checked.').waitFor();
+  await withFaceId(chief.page, 'Make the new passkey', chief.page.getByRole('heading', { name: 'New passkey made' }));
+  await snap(chief.page, '15s-recovery-renewed');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Show my new recovery code');
+  const code2 = await recoveryShown(chief.page);
+  assert.notEqual(code2, code1, 'a new passkey has a new code');
+  await click(chief.page, 'Done');
+  await click(chief.page, 'Back');
+  await home(chief.page).waitFor();
+  // the reminder was not dismissed, so it is still there; dismissed, it stays away until the next sign-in
+  await click(chief.page, 'I have saved it');
+  assert.equal(await chief.page.getByText('You are the only admin.').count(), 0);
+  await click(chief.page, 'Sign out');
+  await chief.page.getByRole('heading', { name: 'You are signed out' }).waitFor();
+  await click(chief.page, 'Sign in');
+  // the passkeys are deleted from the phone: the code, the username and the PIN are the way back
+  await chief.losePasskeys();
+  await click(chief.page, 'Lost your passkey? Use a recovery code');
+  await chief.page.getByRole('heading', { name: 'Recover your account' }).waitFor();
+  await snap(chief.page, '15t-recover');
+  await field(chief.page, 'Username').fill('Night-Heron');
+  await field(chief.page, 'Recovery code').fill('not a code');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('A recovery code has 52 letters and digits.').waitFor();
+  // the code of the passkey that was replaced opens nothing, and neither does the right code with a wrong PIN
+  await field(chief.page, 'Recovery code').fill(code1);
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('That did not work. Check the username, the recovery code and the PIN.').waitFor();
+  await field(chief.page, 'Recovery code').fill(code2);
+  await field(chief.page, 'PIN').fill('915274');
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('That did not work. Check the username, the recovery code and the PIN.').waitFor();
+  // typed in small letters with dashes, it is the same code
+  await field(chief.page, 'Recovery code').fill(code2.toLowerCase().replace(/ /g, '-'));
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Continue');
+  await chief.page.getByRole('heading', { name: 'Make a new passkey' }).waitFor();
+  await snap(chief.page, '15u-recover-new-passkey');
+  // nobody is in yet, and cancelling changes nothing
+  assert.equal(await chief.page.getByRole('button', { name: /^Account options for / }).count(), 0);
+  await click(chief.page, 'Cancel: change nothing');
+  await chief.page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
+  assert.equal((await chief.passkeys()).length, 0);
+  await click(chief.page, 'Lost your passkey? Use a recovery code');
+  await field(chief.page, 'Username').fill('night-heron');
+  await field(chief.page, 'Recovery code').fill(code2);
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Continue');
+  await withFaceId(chief.page, 'Make a new passkey', chief.page.getByRole('heading', { name: 'You are back in' }));
+  assert.equal((await chief.passkeys()).length, 1, 'one new passkey on the phone');
+  await snap(chief.page, '15v-recovered');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Save a new recovery code');
+  const code3 = await recoveryShown(chief.page);
+  assert.notEqual(code3, code2, 'the code that was used is finished');
+  await click(chief.page, 'Done');
+  await click(chief.page, 'Back');
+  await home(chief.page).waitFor();
+  await chief.page.getByRole('button', { name: 'New message to velvet-otter' }).waitFor(); // the contact list came along
+  await click(chief.page, 'I have saved it');
+  // the new passkey and the same PIN sign in; the used code does not
+  await click(chief.page, 'Sign out');
+  await click(chief.page, 'Sign in');
+  await click(chief.page, 'Lost your passkey? Use a recovery code');
+  await field(chief.page, 'Username').fill('night-heron');
+  await field(chief.page, 'Recovery code').fill(code2);
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Continue');
+  await chief.page.getByText('That did not work.').waitFor();
+  await click(chief.page, 'Back to sign in');
+  await field(chief.page, 'PIN').fill(PIN.chief);
+  await click(chief.page, 'Sign in with Face ID');
+  await home(chief.page).waitFor();
+  await click(chief.page, 'I have saved it');
+
   // --- someone else's face opens nothing, and the server is never asked
   // (last passkey step of the test: the emulated sensor stays refused afterwards)
-  // (the reader changed PIN since the chief last looked: refused once, then it goes through with the new key)
+  // (the reader changed PIN a while ago; the chief has signed in since, with new keys of their own, and has the reader's new key)
   await writeTo(chief.page, 'velvet-otter');
   await field(chief.page, 'Your message').fill('For the right face only.');
-  await click(chief.page, 'Send message');
-  await chief.page.getByText('Your contact has a new PIN or a new phone').waitFor();
   await click(chief.page, 'Send message');
   await chief.page.getByRole('heading', { name: 'Message sent' }).waitFor();
   await click(chief.page, 'Done');
@@ -887,7 +1014,8 @@ try {
   // went when the sender's own PIN change replaced the next mailbox.
   const left = [...backend._tables.drops.values()].map((row) => vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`));
   assert.equal(left.filter((d) => !d.burned_at).length, 1, 'one message still waiting');
-  assert.ok(left.length >= 5 && left.length <= 9, `${left.length} records left`);
+  // (the chief's two key changes for the recovery code closed the mailboxes the earlier records were in)
+  assert.ok(left.length >= 1 && left.length <= 9, `${left.length} records left`);
   for (const row of backend._tables.drops.values()) {
     const left = vault.open('drop', row.id_ix, row.sealed, `box|${row.box}`);
     if (left.burned_at) assert.deepEqual([left.body, left.fragment], [null, null], 'nothing of a message outlives it');

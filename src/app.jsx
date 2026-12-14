@@ -9,6 +9,7 @@ import {
 import { OTHER_IOS_BROWSER, UNLOCK, createPasskey, forgetPasskey, passkeysAvailable, usePasskey } from './passkey.js';
 import { Btn, CopyButton, Field, Logo, Notice, PasteButton, Rows, TextButton } from './kit.jsx';
 import { explain, goneReason, suggestCodename, until, when } from './words.js';
+import { recoveryCode, secretFromCode } from './recovery.js';
 import { Avatar } from './avatar.jsx';
 
 const api = createClient();
@@ -19,7 +20,8 @@ const FORGET_AWAY_MS = 60 * 1000;
 const BURN_WINDOW_MS = 10 * 60 * 1000;
 const SENT_SCREEN_MS = 60 * 1000; // how long the "Message sent" confirmation stays before going back
 const MAX_CHARS = 1000;
-const PUBLIC_VIEWS = ['gate', 'enlist', 'out', 'deleted'];
+const RECOVERY_SHOWN_MS = 60 * 1000; // how long a recovery code stays on the screen
+const PUBLIC_VIEWS = ['gate', 'enlist', 'recover', 'out', 'deleted'];
 /** "Face ID" on an iPhone; elsewhere "your passkey" reads badly after "switch to". */
 const UNLOCK_A = UNLOCK === 'Face ID' ? UNLOCK : 'a passkey';
 const HOME_REFRESH_MS = 30 * 1000; // how often the home screen asks whether a message has arrived or been read
@@ -133,6 +135,8 @@ export function App() {
   // An invitation that someone who already has an account is about to use: kept while they sign in.
   const [joining, setJoining] = useState('');
   const [menu, setMenu] = useState(false); // the small menu under the username
+  // The only admin is reminded at every sign-in to keep a recovery code; "I have saved it" hides that until the next one.
+  const [remind, setRemind] = useState(false);
   const sessionRef = useRef(null);
   const openDropRef = useRef(null); // id of a revealed, not yet burned drop
   sessionRef.current = session;
@@ -238,6 +242,7 @@ export function App() {
     misses.current = 0;
     setFlash('');
     setSession({ identity, me, passkey });
+    setRemind(me.role === 'admin' && Boolean(passkey?.checked));
     // Signed in to use an invitation: that comes first.
     setView(next ?? (joining ? { name: 'connect', invite: joining } : { name: 'home' }));
     setJoining('');
@@ -315,7 +320,7 @@ export function App() {
         />
       );
       break;
-    case 'home': screen = <Home {...ctx} note={view.note} />; break;
+    case 'home': screen = <Home {...ctx} note={view.note} remind={remind} onReminded={() => setRemind(false)} />; break;
     case 'connect': screen = <Connect key={view.invite} {...ctx} invite={view.invite} />; break;
     case 'contacts': screen = <Contacts {...ctx} />; break;
     case 'codes': screen = <Codes {...ctx} />; break;
@@ -329,7 +334,11 @@ export function App() {
     case 'burned': screen = <Burned {...ctx} receipt={view.receipt} from={view.from} />; break;
     case 'recruit': screen = <Recruit {...ctx} />; break;
     case 'keys': screen = <Rekey {...ctx} />; break;
-    default: screen = <Gate flash={joinNote || flash} onEnter={enter} onEnlist={() => { setJoining(''); go('enlist', { invite: '' }); }} />;
+    case 'recovery': screen = <RecoveryCode {...ctx} back={view.back} />; break;
+    case 'recover':
+      screen = <Recover onEnter={enter} onBack={(note = '') => { setFlash(note); go('gate'); }} />;
+      break;
+    default: screen = <Gate flash={joinNote || flash} onEnter={enter} onEnlist={() => { setJoining(''); go('enlist', { invite: '' }); }} onRecover={() => { setFlash(''); go('recover'); }} />;
   }
 
   return (
@@ -357,6 +366,7 @@ export function App() {
                       {session.passkey ? 'Change PIN' : `Switch to ${UNLOCK_A} and a PIN`}
                     </button>
                   )}
+                  {session.passkey?.checked && <button type="button" class="link" onClick={() => pick('recovery')}>Recovery code</button>}
                   {session.me.contacts.length > 0 && <button type="button" class="link" onClick={() => pick('codes')}>Security codes</button>}
                   <button type="button" class="link" onClick={() => pick('tips')}>Pro Tips</button>
                   <hr class="bar-menu-sep" />
@@ -413,7 +423,7 @@ const Back = ({ go, children = 'Back' }) => (
   </div>
 );
 
-function Gate({ flash, onEnter, onEnlist }) {
+function Gate({ flash, onEnter, onEnlist, onRecover }) {
   const [mode, setMode] = useState(passkeysAvailable() ? 'passkey' : 'passphrase');
   const [codename, setCodename] = useState('');
   const [key, setKey] = useState('');
@@ -465,6 +475,10 @@ function Gate({ flash, onEnter, onEnlist }) {
   });
 
   const setUp = <button type="button" class="link link-row" onClick={onEnlist}>New here? Set up with your invitation</button>;
+  // (a recovery ends with a new passkey on this device, so it is only offered where one can be made)
+  const lost = passkeysAvailable()
+    ? <button type="button" class="link link-row" onClick={onRecover}>Lost your passkey? Use a recovery code</button>
+    : null;
   return (
     <section class="screen">
       <div class="brand"><Logo /></div>
@@ -479,6 +493,7 @@ function Gate({ flash, onEnter, onEnlist }) {
           <div class="links">
             {setUp}
             <button type="button" class="link link-row" onClick={() => { setMode('passphrase'); setError(''); }}>Sign in with a passphrase instead</button>
+            {lost}
           </div>
         </>
       ) : (
@@ -820,7 +835,7 @@ function sentNote(d) {
   return null;
 }
 
-function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, toggleFavorite, note }) {
+function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, toggleFavorite, note, remind, onReminded }) {
   const { me } = session;
   const { error, run } = useAction();
   const star = (c) => <Star name={c.codename} on={Boolean(c.favorite)} onToggle={() => run(() => toggleFavorite(c.codename, !c.favorite))} />;
@@ -1040,6 +1055,15 @@ function Home({ session, go, lock, refreshMe, alive, openDropRef, markRead, togg
         </p>
       )}
       {note && <p class="info" role="status">{note}</p>}
+      {remind && (
+        <div class="info remind" role="note">
+          <p>You are the only admin. If this passkey is lost, nobody can ever invite a Host again. Save a recovery code and keep it somewhere safe.</p>
+          <div class="remind-row">
+            <Btn compact wide={false} onClick={() => go('recovery')}>Save a recovery code</Btn>
+            <Btn kind="secondary" compact wide={false} onClick={onReminded}>I have saved it</Btn>
+          </div>
+        </div>
+      )}
       <Notice>{error}</Notice>
       {only && (
         <>
@@ -1844,6 +1868,411 @@ function Recruit({ session, go, refreshMe }) {
  * onto a passkey and PIN, or give a passkey account a new PIN. Either way the
  * keys themselves change, so the server deletes every unread message.
  */
+/** Tell the device to drop a passkey that was made and never used. Never one the account may have moved to. */
+const dropUnused = (made) => {
+  if (made.current && !made.current.unsure) forgetPasskey(made.current.credentialId);
+  made.current = null;
+};
+/**
+ * Move an account to a passkey made just now, keeping its PIN. `prover`: the
+ * keys in force, made a moment ago from what the person holds and knows.
+ * `made` remembers the new passkey between taps, so a second try never makes
+ * a second one. Resolves to { next, ticket, credentialId, destroyed }, or to
+ * null when the device wants one more tap before it hands the secret over.
+ */
+async function moveToNewPasskey(prover, pin, made, proverTicket = null) {
+  if (!made.current) made.current = await createPasskey(prover.codename);
+  const { credentialId } = made.current;
+  const secret = await freshSecret(made.current);
+  if (!secret) return null;
+  let next = null;
+  let moved = false;
+  try {
+    if (made.current.unsure) {
+      // An earlier try got no answer: the account may be on this passkey
+      // already. Ask the way a sign-in would; if so, there is nothing left to change.
+      const there = await api.passkeyIdentity({ codename: prover.codename }, secret, pin).catch(() => null);
+      if (there?.known) {
+        next = there.identity;
+        try { await api.whoami(next, { ticket: there.ticket }); moved = true; } catch { /* not the account's keys after all */ }
+        if (moved) {
+          made.current = null;
+          return { next, ticket: null, credentialId, destroyed: 0 };
+        }
+      }
+      wipeIdentity(there?.identity);
+      next = null;
+    }
+    const fresh = await api.passkeyIdentity({ as: prover, ticket: proverTicket }, secret, pin);
+    next = fresh.identity;
+    let res;
+    // From here on the server may take the new keys whatever this device hears back:
+    // the passkey is never again treated as one that was made and not used.
+    made.current.unsure = true;
+    try {
+      res = await api.rotateKeys(prover, next, { tag: fresh.tag, epoch: fresh.epoch });
+    } catch (e) {
+      // If the answer was lost on the way back, the server may already have
+      // the new keys (the old ones then stop working). Ask with the new ones.
+      if (e instanceof ApiError && e.code !== 'unauthorized') throw e;
+      try { await api.whoami(next, { ticket: fresh.ticket }); } catch { throw e; }
+      res = { destroyed: 0 };
+    }
+    moved = true;
+    made.current = null;
+    return { next, ticket: fresh.ticket, credentialId, destroyed: res?.destroyed ?? 0 };
+  } finally {
+    secret.fill(0);
+    if (!moved) wipeIdentity(next);
+  }
+}
+
+const lostUnread = (n) => (n > 0 ? ` ${n === 1 ? 'One unread message was' : `${n} unread messages were`} deleted. Send again if it mattered.` : '');
+
+/**
+ * Back into an account whose passkey is gone, with its recovery code: the
+ * username, the code and the PIN make the keys, checked by the server like
+ * any sign-in. Nobody gets in on the code alone: the account then moves to a
+ * new passkey made on this device, which ends the old passkey and the code.
+ */
+function Recover({ onEnter, onBack }) {
+  const [name, setName] = useState('');
+  const [code, setCode] = useState('');
+  const [pin, setPin] = useState('');
+  const [step, setStep] = useState('ask'); // 'ask', then 'make'
+  const [confirm, setConfirm] = useState(false);
+  const prover = useRef(null); // the keys the code and PIN gave, once the server has accepted them
+  const made = useRef(null);
+  const { busy, error, run: runAction, setError } = useAction();
+  const working = useRef(false); // one thing at a time, and nothing is forgotten under a request that is on its way
+  const run = async (fn) => {
+    if (working.current) return undefined;
+    working.current = true;
+    try { return await runAction(fn); } finally { working.current = false; }
+  };
+  const drop = () => {
+    // (nobody is signed in: what the keys opened does not stay in memory either)
+    if (prover.current) api.forget(prover.current);
+    wipeIdentity(prover.current);
+    prover.current = null;
+    dropUnused(made);
+  };
+  // Left alone, the screen forgets everything typed and goes back to its start.
+  useForgetful(() => {
+    if (working.current) return;
+    drop(); setCode(''); setPin(''); setStep('ask'); setConfirm(false); setError('');
+  });
+  useEffect(() => drop, []);
+
+  const check = () => run(async () => {
+    const who = normalizeCodename(name);
+    if (!CODENAME_RE.test(who)) throw new Error('Enter your username.');
+    const typed = normalizePin(pin);
+    if (!PIN_SHAPE.test(typed) || pinProblem(typed)) throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} letters or digits).`);
+    const secret = secretFromCode(code);
+    if (!secret) throw new Error('A recovery code has 52 letters and digits. Check it and try again.');
+    let keys = null;
+    try {
+      keys = await keysAtDoor(who, secret, typed);
+      await api.whoami(keys.identity, { ticket: keys.ticket });
+      drop();
+      prover.current = keys.identity;
+      keys = null;
+      setCode('');
+      setStep('make');
+    } catch (e) {
+      if (e instanceof ApiError && e.code === 'unauthorized') {
+        throw new Error('That did not work. Check the username, the recovery code and the PIN. After 10 wrong tries, sign-in is blocked for 15 minutes.');
+      }
+      throw e;
+    } finally {
+      if (keys) api.forget(keys.identity);
+      wipeIdentity(keys?.identity);
+      secret.fill(0);
+    }
+  });
+
+  const make = () => run(async () => {
+    const old = prover.current;
+    if (!old) { setStep('ask'); return; }
+    const out = await moveToNewPasskey(old, normalizePin(pin), made);
+    if (!out) {
+      setConfirm(true);
+      throw new Error(`Almost done. Tap “Confirm with ${UNLOCK}” to finish.`);
+    }
+    prover.current = null;
+    wipeIdentity(old);
+    setPin('');
+    let me;
+    try {
+      me = await api.whoami(out.next, { ticket: out.ticket });
+    } catch {
+      api.forget(out.next);
+      wipeIdentity(out.next);
+      onBack('Your account has moved to the new passkey on this device. Sign in with it and your PIN.');
+      return;
+    }
+    onEnter(out.next, me, { name: 'recovery', back: { destroyed: out.destroyed } }, { credentialId: out.credentialId, checked: true });
+  });
+
+  if (step === 'make') {
+    return (
+      <section class="screen">
+        <h1 class="title">Make a new passkey</h1>
+        <p class="lede">The recovery code and PIN are right. To finish, the account moves to a new passkey on this device.</p>
+        <ul class="points">
+          <li>Your username, your contacts and your PIN stay the same.</li>
+          <li>Unread messages to or from you, and unused invitations, are deleted.</li>
+          <li>Your old passkey and this recovery code stop working.</li>
+        </ul>
+        <Notice>{error}</Notice>
+        <Btn busy={busy} onClick={make}>{confirm ? `Confirm with ${UNLOCK}` : 'Make a new passkey'}</Btn>
+        <Btn kind="secondary" disabled={busy} onClick={() => { drop(); onBack(); }}>Cancel: change nothing</Btn>
+      </section>
+    );
+  }
+  return (
+    <section class="screen">
+      <h1 class="title">Recover your account</h1>
+      <p class="lede">For an account whose passkey is gone, if you saved a recovery code for it.</p>
+      <Field label="Username" value={name} onInput={setName} maxLength={24} />
+      <Field label="Recovery code" value={code} onInput={setCode} mono multiline rows={3} maxLength={120} hint="52 letters and digits. Spaces and capitals do not matter." action={<PasteButton onPaste={setCode} />} />
+      <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={check} />
+      <p class="hint">After 10 wrong tries, sign-in is blocked for 15 minutes.</p>
+      <Notice>{error}</Notice>
+      <Btn busy={busy} disabled={!name || !code || !pin} onClick={check}>Continue</Btn>
+      <Back go={() => onBack()}>Back to sign in</Back>
+    </section>
+  );
+}
+
+/**
+ * The recovery code of a passkey account: shown only when asked for, after a
+ * glance at the passkey, and never kept by the app or told to the server. The
+ * same screen replaces the passkey (and with it the code) for someone who
+ * thinks theirs has been seen, and greets an account that has just been recovered.
+ */
+function RecoveryCode({ session, go, rekey, alive, proofFailed, proofPassed, back }) {
+  const [mode, setMode] = useState(back ? 'back' : 'intro'); // 'intro', 'shown', 'renew', 'renewed', 'back'
+  const [code, setCode] = useState('');
+  const [pin, setPin] = useState('');
+  const [proved, setProved] = useState(false);
+  const [confirm, setConfirm] = useState(false);
+  const [destroyed, setDestroyed] = useState(back?.destroyed ?? 0);
+  const prover = useRef(null); // the keys in force, made again from the passkey and the PIN
+  const ticket = useRef(null);
+  const made = useRef(null);
+  const { busy, error, run: runAction, setError } = useAction();
+  const working = useRef(false); // one thing at a time, and nothing is forgotten under a request that is on its way
+  const run = async (fn) => {
+    if (working.current) return undefined;
+    working.current = true;
+    try { return await runAction(fn); } finally { working.current = false; }
+  };
+  const name = session.me.codename;
+  /** A PIN try that was counted and came out right is given back with the next signed request. */
+  const giveBack = (t) => { if (t) api.whoami(session.identity, { ticket: t }).catch(() => {}); };
+  const drop = () => {
+    wipeIdentity(prover.current);
+    prover.current = null;
+    giveBack(ticket.current);
+    ticket.current = null;
+    dropUnused(made);
+  };
+  const unprove = () => { drop(); setPin(''); setProved(false); setConfirm(false); };
+  useForgetful(() => { if (!working.current) unprove(); });
+  useEffect(() => drop, []);
+  // The code leaves the screen by itself: after a minute, or when the app is put away.
+  useEffect(() => {
+    if (mode !== 'shown') return undefined;
+    const hide = () => { setCode(''); setMode('intro'); };
+    const onVisibility = () => { if (document.hidden) hide(); };
+    const timer = setTimeout(hide, RECOVERY_SHOWN_MS);
+    document.addEventListener('visibilitychange', onVisibility);
+    addEventListener('pagehide', hide);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisibility);
+      removeEventListener('pagehide', hide);
+    };
+  }, [mode]);
+
+  if (!session.passkey?.checked) {
+    return (
+      <section class="screen">
+        <h1 class="title">Recovery code</h1>
+        <p class="lede">Only an account that signs in with a passkey and a PIN has a recovery code.</p>
+        <Back go={go} />
+      </section>
+    );
+  }
+
+  // A glance is not enough to see the code (a phone's passcode can stand in
+  // for a face): the PIN is asked for too, and checked by making the keys in force again.
+  const show = () => run(async () => {
+    const identity = session.identity;
+    const typed = normalizePin(pin);
+    if (!PIN_SHAPE.test(typed)) throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} letters or digits).`);
+    const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
+    let keys = null;
+    try {
+      try {
+        keys = await keysAgain(session, secret, typed);
+      } catch (e) {
+        if (refusal(e)) throw e; // out of tries, or no connection: not a wrong PIN
+      }
+      if (!alive(identity)) return;
+      if (!keys || !sameKeys(keys.identity, identity)) {
+        const refused = proofFailed('That is not your PIN.');
+        if (refused) throw refused;
+        return; // third miss: signed out
+      }
+      proofPassed();
+      giveBack(keys.ticket);
+      setPin('');
+      setCode(recoveryCode(secret));
+      setMode('shown');
+    } finally {
+      secret.fill(0);
+      wipeIdentity(keys?.identity);
+    }
+  });
+
+  // First tap: the PIN is checked, by making the keys in force again.
+  const prove = () => run(async () => {
+    const identity = session.identity;
+    const typed = normalizePin(pin);
+    if (!PIN_SHAPE.test(typed)) throw new Error(`Enter your PIN (${MIN_PIN} to ${MAX_PIN} letters or digits).`);
+    const { secret } = await usePasskey({ credentialId: session.passkey.credentialId });
+    let keys = null;
+    try {
+      try {
+        keys = await keysAgain(session, secret, typed);
+      } catch (e) {
+        if (refusal(e)) throw e; // out of tries, or no connection: not a wrong PIN
+      }
+      if (!alive(identity)) return;
+      if (!keys || !sameKeys(keys.identity, identity)) {
+        const refused = proofFailed('That is not your PIN.');
+        if (refused) throw refused;
+        return; // third miss: signed out
+      }
+      proofPassed();
+      drop();
+      prover.current = keys.identity;
+      ticket.current = keys.ticket;
+      keys = null;
+      setProved(true);
+    } finally {
+      secret.fill(0);
+      wipeIdentity(keys?.identity);
+    }
+  });
+
+  // Second tap: the new passkey is made and the account moves to it.
+  const make = () => run(async () => {
+    const old = prover.current;
+    if (!old) { unprove(); return; }
+    const before = session.passkey.credentialId;
+    const out = await moveToNewPasskey(old, normalizePin(pin), made, ticket.current);
+    if (!out) {
+      setConfirm(true);
+      throw new Error(`Almost done. Tap “Confirm with ${UNLOCK}” to finish.`);
+    }
+    ticket.current = null;
+    prover.current = null;
+    wipeIdentity(old);
+    await rekey(out.next, { credentialId: out.credentialId, checked: true }, out.ticket);
+    forgetPasskey(before); // (where the device can be told: it opens nothing now)
+    setPin(''); setProved(false); setConfirm(false);
+    setDestroyed(out.destroyed);
+    setMode('renewed');
+  });
+
+  if (mode === 'shown') {
+    return (
+      <section class="screen">
+        <h1 class="title">Your recovery code</h1>
+        <p class="recovery" aria-label="Recovery code">
+          {code.split(' ').map((group, i) => <span key={i}>{group}</span>)}
+        </p>
+        <CopyButton text={code} kind="secondary" />
+        <p class="hint">
+          Write it down, or copy it into a password manager. Keep it away from your PIN. It leaves this screen after one minute, or when you switch apps.
+          Copying puts it on this device’s clipboard: paste it where you keep it, then copy something else.
+        </p>
+        <Btn onClick={() => { setCode(''); setMode('intro'); }}>Done</Btn>
+      </section>
+    );
+  }
+  if (mode === 'back' || mode === 'renewed') {
+    return (
+      <section class="screen">
+        <h1 class="title">{mode === 'back' ? 'You are back in' : 'New passkey made'}</h1>
+        <p class="lede">
+          {mode === 'back'
+            ? `${name} now signs in with the new passkey on this device and the same PIN. The recovery code you used no longer works.`
+            : 'Your old recovery code no longer works, and neither does your old passkey. If this device still lists the old passkey, it opens nothing and you can delete it.'}
+          {' '}Your security code has changed too: tell your contacts, so they can compare it again.
+          {lostUnread(destroyed)}
+        </p>
+        <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={show} hint="To show the new code." />
+        <Notice>{error}</Notice>
+        <Btn busy={busy} disabled={!pin} onClick={show}>{mode === 'back' ? 'Save a new recovery code' : 'Show my new recovery code'}</Btn>
+        <Btn kind="secondary" disabled={busy} onClick={() => go('home')}>Go to Messages</Btn>
+      </section>
+    );
+  }
+  if (mode === 'renew') {
+    return (
+      <section class="screen">
+        <h1 class="title">Make a new passkey</h1>
+        <p class="lede">Your account moves to a new passkey on this device. The recovery code you have now stops working, and you can save a new one.</p>
+        <ul class="points">
+          <li>Your username, your contacts and your PIN stay the same.</li>
+          <li>Unread messages to or from you, and unused invitations, are deleted.</li>
+          <li>Your security code changes: tell your contacts.</li>
+        </ul>
+        {proved
+          ? <p class="info" role="status">PIN checked. One more tap makes the new passkey.</p>
+          : <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={prove} />}
+        <Notice>{error}</Notice>
+        {proved
+          ? <Btn busy={busy} onClick={make}>{confirm ? `Confirm with ${UNLOCK}` : 'Make the new passkey'}</Btn>
+          : <Btn busy={busy} disabled={!pin} onClick={prove}>Continue</Btn>}
+        <Btn kind="secondary" disabled={busy} onClick={() => { unprove(); setError(''); setMode('intro'); }}>Cancel: change nothing</Btn>
+      </section>
+    );
+  }
+  return (
+    <section class="screen">
+      <h1 class="title">Recovery code</h1>
+      <p class="lede">
+        A recovery code is a copy of your passkey’s secret, written as 52 letters and digits. If your passkey is ever deleted, the code and your PIN get you back into {name}.
+      </p>
+      <ul class="points">
+        <li>Keep it on paper or in a password manager, away from this device.</li>
+        <li>It does not work without your PIN, so never keep the two together.</li>
+        <li>The app does not save it, and the server is never told that you have one. You can show it again whenever you are signed in.</li>
+        <li>Changing your PIN does not change the code.</li>
+      </ul>
+      <p class="info">
+        <strong>The risk you take on.</strong> Anyone who has the code and your PIN can read your messages and act as you, possibly without you noticing.
+        And with the code, your PIN is the only lock left: someone who finds the code can try PINs from anywhere, a few hundred a day. Use a long PIN with letters.
+        If you would rather not carry that risk, go back: nothing has been made.
+      </p>
+      <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={show} />
+      <Notice>{error}</Notice>
+      <Btn busy={busy} disabled={!pin} onClick={show}>Show my recovery code</Btn>
+      <More title="Think someone has seen your code?">
+        <p>Make a new passkey. The code you have now stops working, and you can save a new one.</p>
+        <button type="button" class="link" onClick={() => { setError(''); setPin(''); setMode('renew'); }}>Make a new passkey</button>
+      </More>
+      <Back go={go} />
+    </section>
+  );
+}
+
 function Rekey({ session, go, rekey, alive, proofFailed, proofPassed }) {
   // fixed when the screen opens: after a switch-over the session has a passkey too
   const [changing] = useState(() => Boolean(session.passkey));
