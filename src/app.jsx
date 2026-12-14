@@ -327,7 +327,7 @@ export function App() {
     case 'tips': screen = <Tips {...ctx} />; break;
     case 'leave': screen = <Leave {...ctx} />; break;
     case 'out': screen = <SignedOut onSignIn={() => go('gate')} />; break;
-    case 'deleted': screen = <Deleted name={view.codename ?? ''} />; break;
+    case 'deleted': screen = <Deleted name={view.codename ?? ''} onSignIn={() => go('gate')} />; break;
     case 'compose': screen = <Compose {...ctx} to={view.to} banner={view.banner} />; break;
     case 'sealed': screen = <Sealed {...ctx} drop={view.drop} />; break;
     case 'revealed': screen = <Revealed {...ctx} drop={view.drop} />; break;
@@ -398,6 +398,13 @@ const More = ({ title, children }) => (
     <summary>{title}</summary>
     <div class="more-body">{children}</div>
   </details>
+);
+
+/** The logo at the top of every signed-out screen: tapping it goes back to the main sign-in screen. */
+const Brand = ({ onHome }) => (
+  <div class="brand">
+    <button type="button" class="bar-home" onClick={onHome} aria-label="D3Dr0p: back to the sign-in screen"><Logo /></button>
+  </div>
 );
 
 /** The star next to a contact's name: gold when they are a favorite. One tap switches it. */
@@ -481,7 +488,7 @@ function Gate({ flash, onEnter, onEnlist, onRecover }) {
     : null;
   return (
     <section class="screen">
-      <div class="brand"><Logo /></div>
+      <Brand onHome={() => { setMode(passkeysAvailable() ? 'passkey' : 'passphrase'); setCodename(''); setKey(''); setPin(''); setError(''); }} />
       <h1 class="title">Sign in</h1>
       {flash && <p class="info" role="status">{flash}</p>}
       <SafariNote />
@@ -509,11 +516,13 @@ function Gate({ flash, onEnter, onEnlist, onRecover }) {
             <summary>Options</summary>
             <div class="links">
               {setUp}
-              {passkeysAvailable() && (
-                <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setError(''); }}>{`Sign in with ${UNLOCK} instead`}</button>
-              )}
             </div>
           </details>
+          {passkeysAvailable() && (
+            <div class="links">
+              <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setKey(''); setError(''); }}>{`Back to sign in with ${UNLOCK}`}</button>
+            </div>
+          )}
         </>
       )}
     </section>
@@ -675,7 +684,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   if (link.state === 'checking') {
     return (
       <section class="screen">
-        <div class="brand"><Logo /></div>
+        <Brand onHome={onBack} />
         <h1 class="title">Set up your account</h1>
         <p class="lede" role="status">Checking your invitation…</p>
         <div class="links">
@@ -687,7 +696,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   if (link.state === 'dead') {
     return (
       <section class="screen">
-        <div class="brand"><Logo /></div>
+        <Brand onHome={onBack} />
         <h1 class="title">This invitation can no longer be used</h1>
         <p class="lede">
           It was already used, was declined or cancelled, or has expired. Nothing was created. If you already have an account, sign in.
@@ -705,7 +714,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   if (link.state === 'member') {
     return (
       <section class="screen">
-        <div class="brand"><Logo /></div>
+        <Brand onHome={onBack} />
         <h1 class="title">This invitation is for someone who already has an account</h1>
         <p class="lede">
           Sign in, and you can connect with the person who sent it. It cannot be used to make a new account:
@@ -723,7 +732,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   if (link.state === 'ready' && !link.fresh && !isNew) {
     return (
       <section class="screen">
-        <div class="brand"><Logo /></div>
+        <Brand onHome={onBack} />
         <h1 class="title">You have an invitation</h1>
         <p class="lede">Someone wants to connect with you on D3Dr0p. Which one are you?</p>
         <div class="stack">
@@ -744,7 +753,7 @@ function Enlist({ invite: initial, onDone, onBack, onMember }) {
   const inviteReady = /^[A-Za-z0-9_-]{16,128}$/.test(invite) && !(link.fresh && invite === initial);
   return (
     <section class="screen">
-      <div class="brand"><Logo /></div>
+      <Brand onHome={onBack} />
       <h1 class="title">Create your account</h1>
       <p class="lede">
         {askInvite
@@ -1190,7 +1199,7 @@ function Tips({ session, go }) {
 function SignedOut({ onSignIn }) {
   return (
     <section class="screen">
-      <div class="brand"><Logo /></div>
+      <Brand onHome={onSignIn} />
       <h1 class="title">You are signed out</h1>
       <p class="lede">Nothing is kept on this device.</p>
       <HistoryNote />
@@ -1231,10 +1240,10 @@ function BurnScreen() {
 }
 
 /** What someone sees once their account is deleted: they are signed out, and there is no way back in. */
-function Deleted({ name }) {
+function Deleted({ name, onSignIn }) {
   return (
     <section class="screen">
-      <div class="brand"><Logo /></div>
+      <Brand onHome={onSignIn} />
       <h1 class="title">Your account is deleted</h1>
       <p class="lede">{name ? `${name} no longer exists. ` : ''}You are signed out and nothing is kept on this device by D3Dr0p.</p>
       <p class="info">
@@ -2034,6 +2043,7 @@ function Recover({ onEnter, onBack }) {
   if (step === 'make') {
     return (
       <section class="screen">
+        <Brand onHome={() => { if (!busy) { drop(); onBack(); } }} />
         <h1 class="title">Make a new passkey</h1>
         <p class="lede">The recovery code and PIN are right. To finish, the account moves to a new passkey on this device.</p>
         <ul class="points">
@@ -2049,6 +2059,7 @@ function Recover({ onEnter, onBack }) {
   }
   return (
     <section class="screen">
+      <Brand onHome={() => { if (!busy) { drop(); onBack(); } }} />
       <h1 class="title">Recover your account</h1>
       <p class="lede">For an account whose passkey is gone, if you saved a recovery code for it.</p>
       <Field label="Username" value={name} onInput={setName} maxLength={24} />

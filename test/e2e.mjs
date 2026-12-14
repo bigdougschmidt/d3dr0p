@@ -58,7 +58,7 @@ const KEY = {
 const PIN = { asset: '482915', assetNew: 'otter7301X', chief: '915273', organizer: '571306', finch: 'Finch4815' };
 const field = (page, label) => page.getByLabel(label, { exact: true });
 /** The sign-in screen folds its other ways in under "Options": open it before tapping one of them. */
-const GATE_OPTIONS = ['New here? Set up with your invitation', 'Sign in with a passphrase instead', 'Sign in with Face ID instead', 'Lost your passkey? Use a recovery code'];
+const GATE_OPTIONS = ['New here? Set up with your invitation', 'Sign in with a passphrase instead', 'Lost your passkey? Use a recovery code'];
 const click = async (page, name) => {
   if (GATE_OPTIONS.includes(name)) {
     const folded = page.locator('details.options:not([open]) > summary');
@@ -119,6 +119,13 @@ try {
   await chief.page.goto(url);
   await chief.page.getByRole('heading', { name: 'Sign in', exact: true }).waitFor();
   await snap(chief.page, '01-gate');
+  // from any other way in, the logo leads back to the main sign-in screen
+  for (const option of ['Sign in with a passphrase instead', 'Lost your passkey? Use a recovery code', 'New here? Set up with your invitation']) {
+    await click(chief.page, option);
+    await chief.page.getByRole('button', { name: 'Sign in with Face ID', exact: true }).waitFor({ state: 'detached' });
+    await chief.page.getByRole('button', { name: 'D3Dr0p: back to the sign-in screen' }).click();
+    await chief.page.getByRole('button', { name: 'Sign in with Face ID', exact: true }).waitFor();
+  }
   await field(chief.page, 'PIN').fill('12');
   await click(chief.page, 'Sign in with Face ID');
   await chief.page.getByText('Enter your PIN (6 to 12 letters or digits).').waitFor();
@@ -394,7 +401,7 @@ try {
   await field(chief.page, 'Passphrase').fill(KEY.chief);
   await click(chief.page, 'Sign in');
   await chief.page.getByText('do not match an account').waitFor();
-  await click(chief.page, 'Sign in with Face ID instead');
+  await click(chief.page, 'Back to sign in with Face ID');
   await field(chief.page, 'PIN').fill(PIN.chief);
   await click(chief.page, 'Sign in with Face ID');
   await home(chief.page).waitFor();
