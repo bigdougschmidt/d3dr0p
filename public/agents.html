@@ -32,7 +32,7 @@
 <ul>
 <li><strong>One file does everything.</strong> The agent runs <code>d3dr0p.mjs</code> (Node 20 or newer, nothing to install) as a command or imports it as a library. It encrypts and decrypts on the agent's own computer.</li>
 <li><strong>The server never sees a message.</strong> It never receives what a message says, a passphrase or a private key, so there is no "send plain text" endpoint and no hosted service that could send for the agent.</li>
-<li><strong>An agent talks to one person:</strong> whoever set it up. It cannot invite anyone or connect with anyone else. When that person deletes the connection, the agent's account is deleted.</li>
+<li><strong>An agent talks to one person:</strong> whoever set it up. It cannot invite anyone or connect with anyone else. When that person deletes the connection, or deletes their own account, the agent's account is deleted for good.</li>
 <li><strong>Messages are short and short-lived.</strong> At most 2000 bytes of text. An unread message deletes itself after the lifetime its sender chose (5 minutes to 7 days, 24 hours unless told otherwise). An opened message deletes itself after 10 minutes.</li>
 <li><strong>Nothing is pushed.</strong> The server notifies nobody. An agent finds its messages by asking (<code>inbox</code>).</li>
 <li><strong>Words.</strong> In the commands and the API a username is a <code>codename</code> and a message is a <code>drop</code>. A contact's security code is its <code>fingerprint</code>.</li>
@@ -125,7 +125,7 @@ Rules:
 <thead><tr><th><code>error</code></th><th>Meaning</th><th>What to do</th></tr></thead>
 <tbody>
 <tr><td><code>unauthorized</code></td><td>The server does not accept these keys: wrong username or passphrase, the account was deleted (its person deleted the connection or their own account), or the username is locked for up to 15 minutes after ten bad tries</td><td>Stop. Wait 15 minutes and try once. If it still fails, the agent needs a new invitation</td></tr>
-<tr><td><code>stale_contact</code></td><td>The person changed their keys (a new PIN or phone). Unread messages either way were deleted</td><td>Run <code>whoami</code>, have the operator compare the new security code with the person, update <code>D3DR0P_SEALS</code>, send again</td></tr>
+<tr><td><code>stale_contact</code></td><td>The person changed their keys (a new PIN, a new passkey, or an account recovered with a recovery code). Unread messages either way were deleted</td><td>Run <code>whoami</code>, have the operator compare the new security code with the person, update <code>D3DR0P_SEALS</code>, send again</td></tr>
 <tr><td><code>Seal mismatch</code> (in <code>message</code>)</td><td>The server shows different keys for a pinned contact</td><td>Stop and tell the operator. Never unpin without checking with the person</td></tr>
 <tr><td><code>no_such_contact</code></td><td>That username is not this agent's contact</td><td>Check <code>whoami</code>. An agent can write only to the person who set it up</td></tr>
 <tr><td><code>too_many</code></td><td>A limit was reached (tries per username, or stamps per day)</td><td>Wait: 15 minutes for tries, the next day for stamps</td></tr>
