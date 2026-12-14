@@ -57,7 +57,16 @@ const KEY = {
 };
 const PIN = { asset: '482915', assetNew: 'otter7301X', chief: '915273', organizer: '571306', finch: 'Finch4815' };
 const field = (page, label) => page.getByLabel(label, { exact: true });
-const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
+/** The sign-in screen folds its other ways in under "Options": open it before tapping one of them. */
+const GATE_OPTIONS = ['New here? Set up with your invitation', 'Sign in with a passphrase instead', 'Sign in with Face ID instead', 'Lost your passkey? Use a recovery code'];
+const click = async (page, name) => {
+  if (GATE_OPTIONS.includes(name)) {
+    const folded = page.locator('details.options:not([open]) > summary');
+    await page.locator('details.options').waitFor();
+    if (await folded.count()) await folded.click();
+  }
+  await page.getByRole('button', { name, exact: true }).click();
+};
 
 /** Tap a button that needs the passkey; some devices ask for a second glance before they hand over the secret. */
 async function withFaceId(page, button, done) {

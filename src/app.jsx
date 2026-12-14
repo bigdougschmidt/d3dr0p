@@ -444,7 +444,7 @@ function Gate({ flash, onEnter, onEnlist, onRecover }) {
       // The phone's own sheet (QR code, security key...) is what appears when
       // it holds no D3Dr0p passkey: say so, and point at the way in.
       if (e.cancelled) {
-        throw new Error('Sign-in did not finish. An account lives on the device it was set up on. If yours was set up on another device, it cannot be used here: ask for a new invitation and tap “New here?” below. The QR code and security key options your device may offer will not work. Otherwise, try again.');
+        throw new Error('Sign-in did not finish. An account lives on the device it was set up on. If yours was set up on another device, it cannot be used here: ask for a new invitation and open Options below and tap “New here?”. The QR code and security key options your device may offer will not work. Otherwise, try again.');
       }
       throw e;
     }
@@ -490,11 +490,14 @@ function Gate({ flash, onEnter, onEnlist, onRecover }) {
           <Field label="PIN" value={pin} onInput={setPin} masked maxLength={MAX_PIN + 4} onEnter={unlock} />
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!pin} onClick={unlock}>{`Sign in with ${UNLOCK}`}</Btn>
-          <div class="links">
-            {setUp}
-            <button type="button" class="link link-row" onClick={() => { setMode('passphrase'); setError(''); }}>Sign in with a passphrase instead</button>
-            {lost}
-          </div>
+          <details class="more options">
+            <summary>Options</summary>
+            <div class="links">
+              {setUp}
+              <button type="button" class="link link-row" onClick={() => { setMode('passphrase'); setError(''); }}>Sign in with a passphrase instead</button>
+              {lost}
+            </div>
+          </details>
         </>
       ) : (
         <>
@@ -502,12 +505,15 @@ function Gate({ flash, onEnter, onEnlist, onRecover }) {
           <Field label="Passphrase" value={key} onInput={setKey} masked maxLength={2000} onEnter={submit} action={<PasteButton onPaste={setKey} />} />
           <Notice>{error}</Notice>
           <Btn busy={busy} disabled={!codename || !key} onClick={submit}>Sign in</Btn>
-          <div class="links">
-            {setUp}
-            {passkeysAvailable() && (
-              <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setError(''); }}>{`Sign in with ${UNLOCK} instead`}</button>
-            )}
-          </div>
+          <details class="more options">
+            <summary>Options</summary>
+            <div class="links">
+              {setUp}
+              {passkeysAvailable() && (
+                <button type="button" class="link link-row" onClick={() => { setMode('passkey'); setError(''); }}>{`Sign in with ${UNLOCK} instead`}</button>
+              )}
+            </div>
+          </details>
         </>
       )}
     </section>
