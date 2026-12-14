@@ -547,6 +547,7 @@ try {
   await snap(asset.page, '15h2-favorites');
   // the star is on the contacts screen too, and can be taken off there
   await menu(asset.page, 'Manage contacts');
+  await asset.page.getByText('Someone missing from this list? They deleted their account, or deleted their connection with you.').waitFor();
   await asset.page.getByRole('heading', { name: 'Manage Contacts' }).waitFor();
   assert.equal(await asset.page.getByRole('button', { name: 'Remove amber-finch from favorites', exact: true }).getAttribute('aria-pressed'), 'true');
   assert.equal(await asset.page.getByRole('button', { name: 'Make night-heron a favorite', exact: true }).getAttribute('aria-pressed'), 'false');

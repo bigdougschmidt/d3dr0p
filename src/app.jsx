@@ -1645,6 +1645,7 @@ function Contacts({ session, go, refreshMe, alive, toggleFavorite }) {
       {me.contacts.length > 0
         ? <div class="people">{me.contacts.map((c) => row(c, false))}</div>
         : <p class="lede">You have no contacts right now.</p>}
+      <p class="hint">Someone missing from this list? They deleted their account, or deleted their connection with you. The app is not told which.</p>
       {organizers.length > 0 && (
         <div class="group">
           <h2 class="section">Hosts you appointed</h2>
